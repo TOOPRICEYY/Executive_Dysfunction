@@ -156,4 +156,43 @@ final class CloudLockdownTests: XCTestCase {
         XCTAssertNil(store.pendingMessage)
         XCTAssertEqual(cloud.values.count, 1)
     }
+
+    /// Audit round 2, finding 1: a cancellation added to the old plist copy of
+    /// the replica while the app was quit must not end the session, and must
+    /// not be flushed to iCloud for other devices to obey.
+    func testForgedPlistCancellationIsNotImportedIntoProtectedReplica() throws {
+        let cloud = Transport(), plist = defaults(), held = session()
+        var forged = CloudLockdownReplica()
+        forged.sessions[held.id] = held
+        forged.cancellations[held.id] = CloudLockdownCancellation(sessionID: held.id, endsAt: held.endsAt)
+        plist.set(try JSONEncoder().encode(forged), forKey: ICloudLockdownStore.cacheKey)
+        let ledger = InMemoryKeyValueLedger()
+        let store = ICloudLockdownStore(ledger: ledger, legacyDefaults: plist, cloud: cloud)
+        let replica = try store.reconcile(localSessions: [], at: now)
+        XCTAssertEqual(replica.active(at: now).map(\.id), [held.id])
+        XCTAssertNil(cloud.values[ICloudLockdownStore.cancellationPrefix + held.id.uuidString])
+        XCTAssertNil(plist.data(forKey: ICloudLockdownStore.cacheKey))
+        // A later plist edit has no effect either: the plist is no longer read.
+        plist.set(try JSONEncoder().encode(forged), forKey: ICloudLockdownStore.cacheKey)
+        let relaunched = ICloudLockdownStore(ledger: ledger, legacyDefaults: nil, cloud: cloud)
+        XCTAssertEqual(try relaunched.reconcile(localSessions: [], at: now).active(at: now).map(\.id), [held.id])
+    }
+
+    func testProtectedReplicaStillAcceptsOwnAndCloudCancellations() throws {
+        let cloud = Transport(), ledger = InMemoryKeyValueLedger()
+        let mine = session(), theirs = session()
+        let store = ICloudLockdownStore(ledger: ledger, legacyDefaults: defaults(), cloud: cloud)
+        try store.reconcile(localSessions: [mine, theirs], at: now)
+        try store.recordAuthorizedCancellation(id: mine.id, endsAt: mine.endsAt)
+        cloud.values[ICloudLockdownStore.cancellationPrefix + theirs.id.uuidString] =
+            try JSONEncoder().encode(CloudLockdownCancellation(sessionID: theirs.id, endsAt: theirs.endsAt))
+        XCTAssertEqual(try store.reconcile(localSessions: [], at: now).active(at: now), [])
+    }
+
+    func testLegacyPlistSessionsCarryOverToProtectedReplica() throws {
+        let cloud = Transport(), plist = defaults(), held = session()
+        try ICloudLockdownStore(defaults: plist, cloud: Transport()).reconcile(localSessions: [held], at: now)
+        let store = ICloudLockdownStore(ledger: InMemoryKeyValueLedger(), legacyDefaults: plist, cloud: cloud)
+        XCTAssertEqual(try store.reconcile(localSessions: [], at: now).active(at: now), [held])
+    }
 }

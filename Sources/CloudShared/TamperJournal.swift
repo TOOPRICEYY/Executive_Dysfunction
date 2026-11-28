@@ -34,6 +34,12 @@ enum TamperEventKind: String, CaseIterable, Sendable {
     case removalRequested
     case safetyDisable
     case screenTimeReset
+    case localStateEdited
+    case groupRemovedFromDevice
+    case deviceSetupAnswered
+    case protectedLedgerUnavailable
+    case timeZoneChanged
+    case temporaryDisable
 
     var title: String {
         switch self {
@@ -47,6 +53,12 @@ enum TamperEventKind: String, CaseIterable, Sendable {
         case .removalRequested: "Filter removal requested"
         case .safetyDisable: "Web filter turned off without a passage"
         case .screenTimeReset: "All Screen Time restrictions cleared"
+        case .localStateEdited: "Holdfast's saved state was edited outside the app; ignored"
+        case .groupRemovedFromDevice: "Blocking Group removed from this device"
+        case .deviceSetupAnswered: "Device group setup answered"
+        case .protectedLedgerUnavailable: "Protected lock storage unavailable"
+        case .timeZoneChanged: "Time zone changed"
+        case .temporaryDisable: "Web blocking paused; returns on its own"
         }
     }
 }

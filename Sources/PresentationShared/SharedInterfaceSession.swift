@@ -1117,7 +1117,7 @@ final class SharedInterfaceSession: ObservableObject {
     static let deviceName = "iPhone"
     #endif
     /// Which groups this device enforces. Adding is free; removing is checked
-    /// by the model against the app-wide and the group's own unlock. Nil when
+    /// by the model against the group's own unlock. Nil when
     /// `type` is not one of these commands.
     private func performDeviceRules(_ type: String, _ c: [String: Any]) throws -> [String: Any]? {
         switch type {
@@ -1134,6 +1134,10 @@ final class SharedInterfaceSession: ObservableObject {
             let ids = Set(texts.compactMap(UUID.init(uuidString:)))
             guard ids.count == texts.count else { throw SharedInterfaceError("Invalid setup answer.") }
             try ensure(model.completeDeviceRuleSetup(included: ids, addsNewGroups: adds))
+            generation += 1; challenges.removeAll()
+            // A locked group the answer asked to leave off stays on; say so.
+            if let notice = model.deviceSetupNotice { return ["snapshot": try snapshot(), "message": notice] }
+            return ["snapshot": try snapshot()]
         default:
             return nil
         }

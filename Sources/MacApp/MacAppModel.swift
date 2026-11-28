@@ -23,7 +23,10 @@ final class MacAppModel: ObservableObject {
     let enforcement = MacEnforcementController()
 
     private let store = ICloudPreferencesStore()
-    private let lockdownCloudStore = ICloudLockdownStore()
+    /// The replica lives in the protected ledger: a cancellation written into
+    /// the preferences plist while the app was quit must not end a lockdown
+    /// here and then, through iCloud, on every other device.
+    private let lockdownCloudStore = ICloudLockdownStore(ledger: MacLockLedger.shared, legacyDefaults: .standard)
     /// Spend replicates between devices even though a pause itself does not, so
     /// a session maximum is a budget for the person rather than one per machine.
     private let temporaryAccessCloudStore = ICloudTemporaryAccessStore(ledger: MacLockLedger.shared)
@@ -437,14 +440,19 @@ final class MacAppModel: ObservableObject {
     }
 
     /// The Mac has no app-wide settings lock, so the group's own change
-    /// unlock decides. A group without change protection is already unlocked.
+    /// unlock decides. A group without change protection is already unlocked;
+    /// one this Mac cannot resolve counts as locked.
     func canRemoveGroupFromDevice(_ id: UUID) -> Bool {
         let unlocked: Bool
-        if (ruleEditPolicy(id)?.severity ?? "none") == "none" { unlocked = true }
+        guard let policy = ruleEditPolicy(id) else { return false }
+        if policy.severity == "none" { unlocked = true }
         else if case .unlocked = ruleEditPhase(id) { unlocked = true }
         else { unlocked = false }
-        return DeviceRuleRemovalGate.canRemove(appSettingsUnlocked: false, groupUnlocked: unlocked)
+        return DeviceRuleRemovalGate.canRemove(groupUnlocked: unlocked)
     }
+
+    /// Set by the setup answer when it could not leave every chosen group off.
+    private(set) var deviceSetupNotice: String?
 
     @discardableResult
     func addGroupToDevice(_ id: UUID) -> Bool {
@@ -476,6 +484,7 @@ final class MacAppModel: ObservableObject {
             DeviceRuleSelectionStore.save(previous, to: MacLockLedger.shared)
             return false
         }
+        TamperJournal.shared.record(.groupRemovedFromDevice, detail: "group=\(id.uuidString)")
         return true
     }
 
@@ -487,15 +496,14 @@ final class MacAppModel: ObservableObject {
     /// this is the setup answer). `expiresAt` is nil when nothing weakens.
     private func deviceRemovalAuthorization(
         removing ids: Set<UUID>,
-        after next: DeviceRuleSelection,
-        requireUnlock: Bool = true
+        after next: DeviceRuleSelection
     ) -> DeviceRemovalAuthorization? {
         guard let existing = lastPublishedPolicy else { return DeviceRemovalAuthorization(expiresAt: nil) }
         let sessions = lockdownSessions.isEmpty ? nil : lockdownSessions
         let candidate = DesktopEnforcementPolicy(blockProfile: DesktopBlockProfile(cloudRules: next.enforced(rules, id: \.id)),
             revision: 1, lockdownSessions: sessions)
         if DesktopPolicyRestrictionEvaluator.canReplace(existing: existing, with: candidate) { return DeviceRemovalAuthorization(expiresAt: nil) }
-        if requireUnlock, !ids.allSatisfy(canRemoveGroupFromDevice) { return nil }
+        if !ids.allSatisfy(canRemoveGroupFromDevice) { return nil }
         // Put the leaving groups back: what remains must be same-or-stronger.
         var comparison = candidate
         comparison.rules.removeAll { ids.contains($0.id) }
@@ -513,22 +521,23 @@ final class MacAppModel: ObservableObject {
         DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
     }
 
-    /// The one-time setup answer. Free, because until it is answered every
-    /// group is enforced here.
+    /// The one-time setup answer. Only groups that are not locked can be
+    /// left off by it; a locked group stays on until its own unlock is done.
     @discardableResult
     func completeDeviceRuleSetup(included: Set<UUID>, addsNewGroups: Bool) -> Bool {
         guard !uiPreviewMode else { return false }
         let available = baseline.blockingGroups.map(\.id)
         let previous = deviceRules
         var next = deviceRules
-        guard next.completeSetup(available: available, included: included, addsNewGroups: addsNewGroups) else {
+        guard let leftOff = next.completeSetup(available: available, included: included,
+                                               addsNewGroups: addsNewGroups, removable: canRemoveGroupFromDevice) else {
             errorMessage = "This Mac's groups were already chosen. Change them in Settings."
             return false
         }
-        let leftOff = Set(available).subtracting(included)
-        // Setup is the one free removal, but the filter still only accepts a
-        // weaker policy that carries an authorization.
-        guard let authorization = deviceRemovalAuthorization(removing: leftOff, after: next, requireUnlock: false) else {
+        let kept = Set(available).subtracting(included).subtracting(leftOff)
+        // The filter still only accepts a weaker policy that carries an
+        // authorization, and every group leaving must be unlocked.
+        guard let authorization = deviceRemovalAuthorization(removing: leftOff, after: next) else {
             errorMessage = "Something else in this Mac's policy changed. Sync, then answer again."
             return false
         }
@@ -539,6 +548,10 @@ final class MacAppModel: ObservableObject {
             DeviceRuleSelectionStore.save(previous, to: MacLockLedger.shared)
             return false
         }
+        deviceSetupNotice = DeviceRuleRemovalGate.keptLockedMessage(
+            names: baseline.blockingGroups.filter { kept.contains($0.id) }.map(\.name), device: "Mac")
+        TamperJournal.shared.record(.deviceSetupAnswered,
+            detail: "left_off=\(leftOff.count) kept_locked=\(kept.count) adds_new=\(addsNewGroups)")
         return true
     }
 
@@ -918,15 +931,17 @@ final class MacAppModel: ObservableObject {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
         baseline = document.baseline
-        if !uiPreviewMode, deviceRules.observe(baseline.blockingGroups.map(\.id)) {
-            DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
-        }
         retreats = document.retreats.sorted { $0.modifiedAt > $1.modifiedAt }
         timeWindowTemplates = document.timeWindowTemplates.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
         rules = document.rules.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        // After `rules`, so a new group's own lock is known when deciding
+        // whether "don't add new groups" may leave it off.
+        if !uiPreviewMode, deviceRules.observe(baseline.blockingGroups.map(\.id), removable: canRemoveGroupFromDevice) {
+            DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
         }
     }
 

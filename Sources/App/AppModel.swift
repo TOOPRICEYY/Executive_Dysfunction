@@ -931,14 +931,18 @@ final class AppModel: ObservableObject {
         DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
     }
 
-    /// Either the app-wide settings unlock or this group's own change unlock.
-    /// A group without change protection is already unlocked.
+    /// Only this group's own change unlock. A group without change
+    /// protection is already unlocked; the app-wide lock being off or unlocked
+    /// does not unlock a group that has its own lock. A group not yet compiled
+    /// here counts as locked.
     func canRemoveGroupFromDevice(_ id: UUID) -> Bool {
         DeviceRuleRemovalGate.canRemove(
-            appSettingsUnlocked: !isEditingLocked,
-            groupUnlocked: !isRuleEditingLocked(id)
+            groupUnlocked: rules.contains(where: { $0.id == id }) && !isRuleEditingLocked(id)
         )
     }
+
+    /// Set by the setup answer when it could not leave every chosen group off.
+    private(set) var deviceSetupNotice: String?
 
     @discardableResult
     func addGroupToDevice(_ id: UUID) -> Bool {
@@ -959,6 +963,7 @@ final class AppModel: ObservableObject {
         }
         deviceRules.remove(id)
         DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+        TamperJournal.shared.record(.groupRemovedFromDevice, detail: "group=\(id.uuidString)")
         synchronize()
         return true
     }
@@ -969,16 +974,22 @@ final class AppModel: ObservableObject {
         DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
     }
 
-    /// The one-time setup answer. Free, because until it is answered every
-    /// group is enforced here.
+    /// The one-time setup answer. Only groups that are not locked can be
+    /// left off by it; a locked group stays on until its own unlock is done.
     @discardableResult
     func completeDeviceRuleSetup(included: Set<UUID>, addsNewGroups: Bool) -> Bool {
-        guard deviceRules.completeSetup(available: baseline.blockingGroups.map(\.id),
-                                        included: included, addsNewGroups: addsNewGroups) else {
+        let available = baseline.blockingGroups.map(\.id)
+        guard let leftOff = deviceRules.completeSetup(available: available, included: included,
+                                                      addsNewGroups: addsNewGroups, removable: canRemoveGroupFromDevice) else {
             errorMessage = "This iPhone's groups were already chosen. Change them in Settings."
             return false
         }
         DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+        let kept = Set(available).subtracting(included).subtracting(leftOff)
+        deviceSetupNotice = DeviceRuleRemovalGate.keptLockedMessage(
+            names: baseline.blockingGroups.filter { kept.contains($0.id) }.map(\.name), device: "iPhone")
+        TamperJournal.shared.record(.deviceSetupAnswered,
+            detail: "left_off=\(leftOff.count) kept_locked=\(kept.count) adds_new=\(addsNewGroups)")
         synchronize()
         return true
     }
@@ -1350,14 +1361,16 @@ final class AppModel: ObservableObject {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
         baseline = document.baseline
-        if deviceRules.observe(baseline.blockingGroups.map(\.id)) {
-            DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
-        }
         retreats = document.retreats.sorted { $0.modifiedAt > $1.modifiedAt }
         timeWindowTemplates = document.timeWindowTemplates.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
         rules = projectedRules ?? localRuleProjection(from: document)
+        // After `rules`, so a new group's own lock is known when deciding
+        // whether "don't add new groups" may leave it off.
+        if deviceRules.observe(baseline.blockingGroups.map(\.id), removable: canRemoveGroupFromDevice) {
+            DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+        }
     }
 
     private func captureOwnedSelections(in document: CloudPreferencesDocument) {
