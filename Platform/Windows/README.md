@@ -8,7 +8,18 @@ WebView2 host connected to a trusted workspace service; the shared WebKit wrappe
 in `Platform/AppleSharedUI`. See `../../SharedUI/README.md` for exact scope,
 tests and migration requirements. Group editing, schedules, passage-protected
 changes, temporary access/backoff, intent/reflection history and global control
-are connected. The existing installed Apple apps remain unchanged.
+are connected. The rules the service enforces are summarized in `SPEC.md`:
+
+- Temporary access is granted for 10, 30 or 60 minutes within the group's
+  session maximum. With a wait (`waitMinutes`, 0–1440) access opens only after
+  the wait; the group keeps blocking until then (`now.state` "waiting",
+  `accessOpensAt`), a pending grant can be cancelled without a passage, and
+  shortening the wait is a loosening that needs an unlock. The snapshot lists
+  the durations the host accepts right now in `temporaryPolicy.durations` and
+  each group's unlock progress in `unlock`.
+- Turning enforcement off always remains possible, but needs a passage of at
+  least 80 words (longer if an enabled group's change passage is longer) and
+  is recorded in bypass history.
 Build with `scripts/Build.ps1 -SharedUI` after building `SharedUI/dist`, or use
 `scripts/Build-SharedUI-UTM.zsh` from macOS. This opt-in developer package does
 not install anything until `Install.ps1` is explicitly run. The installer copies
@@ -100,9 +111,8 @@ runtime-verified on native x64 Windows. Verified in the ARM64 VM:
   persistence, schedule and backoff checks. Full live workspace save/block/pause/
   history/unlock/delete/disable test passed with independent watchdog cleanup.
 
-Connected packages and the final detailed native test report are retained under
-`.build/WindowsArtifacts/2026-10-02-connected/` in the repository. An earlier
-Microsoft homepage probe timed out/returned partial content even while idle;
+Those packages and test reports were kept outside the repository (`.build/` is
+gitignored); none are tracked. An earlier Microsoft homepage probe timed out/returned partial content even while idle;
 the workspace test now uses a small HEAD request and records curl exit codes.
 
 IPv6 internet connectivity was unavailable and is **not verified**. The independent
@@ -134,6 +144,16 @@ checks PE machine types and refuses a native-architecture mismatch.
   in a **dynamic WFP session**. Service death or shutdown releases them. No
   catch-all, DNS, IP-wide or proxy settings are changed. Unchanged snapshots do
   not rebuild filters. Periodic health checks detect lost filters.
+- An application path that no longer resolves to the same file (moved,
+  deleted, replaced by a link) is left out of the filters and logged; every
+  other application stays blocked, and only the groups containing it report
+  that they are not blocking. It is re-checked every 5 seconds.
+- The service manager restarts the service 1 s, 5 s and 30 s after a crash or
+  an error exit (counter reset daily), because a dead service holds no
+  filters. Each save also writes `workspace.json.bak`; if `workspace.json`
+  cannot be loaded the service restores that copy and says so in the
+  interface, and if neither loads it refuses every change rather than starting
+  empty.
 - Expiry is evaluated every second even without a file rewrite. Invalid input
   retains prior intent only until its original deadline. This prioritizes
   recovery, not tamper-proof enforcement when the service is stopped.
@@ -238,16 +258,16 @@ Stop-Service HoldfastEnforcement
 .\scripts\Uninstall.ps1
 ```
 
-Uninstall removes service registration/owned filters but retains files and
-diagnostics for recovery. `enforcement.log` rotates at 1 MiB; logs contain counts,
+Uninstall removes the service registration, owned filters and the Start menu
+shortcut, but retains files and diagnostics for recovery. `enforcement.log` rotates at 1 MiB; logs contain counts,
 revisions, stages and error codes, not destinations or executable paths.
 `status.json` reports capability (`application-network-only`), phase, revision,
 deadline, counts and heartbeat. A stale heartbeat is not proof of enforcement.
 
 ## Work still required before production
 
-- Complete the desktop app, scheduling, passage policies, shared lockdowns and
-  authenticated sync bridge. Windows does not read Apple's KVS session records.
+- Retreats, all-device lockdowns, usage budgets and an authenticated sync
+  bridge with the Apple apps. Windows does not read Apple's session records.
 - Implement and verify domain-aware enforcement without substituting hosts-file
   edits or presenting proxy-only filtering as system-wide protection.
 - Test on physical ARM64 and native x64 Windows, including BFE restart,
@@ -257,3 +277,35 @@ deadline, counts and heartbeat. A stale heartbeat is not proof of enforcement.
   Microsoft signing. Use a signed installer and documented owner recovery.
 
 Portable tests on macOS do not exercise Win32, SCM, WFP, PowerShell or the driver.
+
+## Known limitations
+
+These are design limits of the current service, not bugs fixed by a later
+setting. Holdfast does not claim more than this on Windows.
+
+- **Blocking is by exact executable path.** WFP filters match the application
+  ID of the listed `.exe`. A copy or renamed copy of the same program, a
+  portable build in another folder, or a program that does its networking
+  through another process (a broker, updater, browser helper, WebView2 host
+  or a Windows service) is not blocked. Windows system executables and known
+  networking/recovery tools cannot be selected at all.
+- **Applications only.** No website, domain or category filtering; a group
+  with websites is refused rather than saved as if it filtered them.
+- **Schedules follow the system time zone, and the clock is trusted.** Windows
+  lets standard users change the time zone, which shifts every schedule
+  window. An administrator who moves the clock forward ends delay unlocks,
+  waits and temporary access early. The guard against moving the clock back
+  lasts only while the service process runs; it resets when the service
+  restarts.
+- **Administrators can remove enforcement.** Stopping or deleting the service,
+  editing `%ProgramData%\Holdfast` or running `HoldfastService --recover` all
+  end blocking. Only standard users are held by the lock.
+- **The crash-recovery test sees a restart.** With the recovery actions above,
+  `Test-Connectivity.ps1 -CrashTest` now sees the service come back about one
+  second after it is killed; its filter-release probe runs before that.
+- **Kernel driver prototype.** `driver/HoldfastGuard.c` is unbuilt and
+  unsigned. It also compares the NT-form image path from process creation
+  (`\??\C:\…`) with DOS-form rule paths (`C:\…`), so as written it would
+  match nothing; this must be fixed before it is ever built.
+- **Not verified:** IPv6 blocking (no IPv6 in the test VM), native x64
+  runtime behaviour, sleep/resume, BFE restarts and VPNs.
