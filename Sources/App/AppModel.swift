@@ -18,6 +18,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var retreatUnlockPhases: [UUID: UnlockPhase] = [:]
     @Published private(set) var cloudSyncStatus = "Not synced"
     @Published private(set) var pendingCloudRuleIDs: Set<UUID> = []
+    /// Which Baseline groups this iPhone enforces. Device-local; never synced.
+    @Published private(set) var deviceRules = DeviceRuleSelection()
     @Published private(set) var ruleTimeAllowances: [UUID: RuleTimeAllowance]
     @Published private(set) var pendingTemporaryAccessRequest: PendingTemporaryAccessRequest?
     @Published var errorMessage: String?
@@ -124,6 +126,13 @@ final class AppModel: ObservableObject {
         retreatUnlockProcesses = SharedConfiguration.loadRetreatUnlockProcesses()
         ruleTimeAllowances = SharedConfiguration.loadRuleTimeAllowances()
         pendingTemporaryAccessRequest = ShieldTemporaryAccessCoordinator.loadPendingRequest()
+        // An iPhone that already holds compiled rules was enforcing every group
+        // before per-device selection existed; it keeps them and skips setup.
+        deviceRules = DeviceRuleSelectionStore.loadOrCreate(
+            from: Self.deviceRuleLedger,
+            existingInstall: !rules.isEmpty,
+            currentGroups: []
+        )
         bootstrapPortableArchitecture()
         refreshLockdown()
         refreshRuleLockdowns()
@@ -660,7 +669,7 @@ final class AppModel: ObservableObject {
         }
         if merged != stored {
             for (id, previous) in stored where merged[id] == nil && previous.restoreUsageShield {
-                if let rule = rules.first(where: { $0.id == id && $0.isEnabled && $0.usageLimitEnabled }) {
+                if let rule = deviceEnforcedRules.first(where: { $0.id == id && $0.isEnabled && $0.usageLimitEnabled }) {
                     EnforcementEngine.apply(rule,
                         to: ManagedSettingsStore(named: MonitorDescriptor.usage(ruleID: id).storeName))
                 }
@@ -861,7 +870,7 @@ final class AppModel: ObservableObject {
         for allowance in expired {
             ruleTimeAllowances[allowance.ruleID] = nil
             if allowance.restoreUsageShield,
-               let rule = rules.first(where: { $0.id == allowance.ruleID && $0.isEnabled && $0.usageLimitEnabled }) {
+               let rule = deviceEnforcedRules.first(where: { $0.id == allowance.ruleID && $0.isEnabled && $0.usageLimitEnabled }) {
                 EnforcementEngine.apply(
                     rule,
                     to: ManagedSettingsStore(named: MonitorDescriptor.usage(ruleID: rule.id).storeName)
@@ -894,7 +903,7 @@ final class AppModel: ObservableObject {
             backoffStartedAt: history?.startedAt ?? Date()
         )
         if removed.restoreUsageShield,
-           let rule = rules.first(where: { $0.id == ruleID && $0.isEnabled && $0.usageLimitEnabled }) {
+           let rule = deviceEnforcedRules.first(where: { $0.id == ruleID && $0.isEnabled && $0.usageLimitEnabled }) {
             EnforcementEngine.apply(
                 rule,
                 to: ManagedSettingsStore(named: MonitorDescriptor.usage(ruleID: ruleID).storeName)
@@ -924,7 +933,8 @@ final class AppModel: ObservableObject {
 
     func synchronize() {
         guard isAuthorized else { return }
-        let failures = scheduler.rebuildMonitoring(for: rules)
+        let failures = scheduler.rebuildMonitoring(for: deviceEnforcedRules)
+        clearShieldsOfGroupsOffThisDevice()
         timedLockdowns = SharedConfiguration.loadTimedLockdowns()
         lockdownMonitoringFailures = scheduler.unmonitoredLockdowns(at: Date())
         // Groups that were switched off, and every group belonging to a Retreat
@@ -935,6 +945,87 @@ final class AppModel: ObservableObject {
         if !failures.isEmpty {
             errorMessage = failures.joined(separator: "\n")
         }
+    }
+
+    // MARK: - Groups on this iPhone
+
+    private static var deviceRuleLedger: UserDefaults {
+        UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard
+    }
+
+    /// `rules` stays complete so every lock comparison still sees groups that
+    /// are off this device; only what Screen Time is asked to enforce shrinks.
+    var deviceEnforcedRules: [BlockingRule] { deviceRules.enforced(rules, id: \.id) }
+
+    /// Rebuilding monitoring stops the monitors of a group left off this
+    /// device, but a shield already applied by its window or usage limit
+    /// stays until something clears its store.
+    private func clearShieldsOfGroupsOffThisDevice() {
+        for rule in rules where !deviceRules.enforces(rule.id) {
+            var stores = rule.windows.map { MonitorDescriptor.window(ruleID: rule.id, windowID: $0.id).storeName }
+            stores.append(MonitorDescriptor.usage(ruleID: rule.id).storeName)
+            for store in stores where EnforcementEngine.shieldIsConfigured(storeNamed: store) {
+                EnforcementEngine.clear(storeNamed: store)
+            }
+        }
+    }
+
+    private func markLocallyCreated(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        ids.forEach { deviceRules.observeLocalCreation($0) }
+        DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+    }
+
+    /// Either the app-wide settings unlock or this group's own change unlock.
+    /// A group without change protection is already unlocked.
+    func canRemoveGroupFromDevice(_ id: UUID) -> Bool {
+        DeviceRuleRemovalGate.canRemove(
+            appSettingsUnlocked: !isEditingLocked,
+            groupUnlocked: !isRuleEditingLocked(id)
+        )
+    }
+
+    @discardableResult
+    func addGroupToDevice(_ id: UUID) -> Bool {
+        guard baseline.blockingGroups.contains(where: { $0.id == id }) else { return false }
+        deviceRules.add(id)
+        DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+        synchronize()
+        return true
+    }
+
+    @discardableResult
+    func removeGroupFromDevice(_ id: UUID) -> Bool {
+        guard baseline.blockingGroups.contains(where: { $0.id == id }) else { return false }
+        guard deviceRules.enforces(id) else { return true }
+        guard canRemoveGroupFromDevice(id) else {
+            errorMessage = DeviceRuleRemovalGate.refusal
+            return false
+        }
+        deviceRules.remove(id)
+        DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+        synchronize()
+        return true
+    }
+
+    /// Only decides what happens to groups this iPhone has not seen yet.
+    func setAddsNewGroupsToDevice(_ enabled: Bool) {
+        deviceRules.addsNewGroups = enabled
+        DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+    }
+
+    /// The one-time setup answer. Free, because until it is answered every
+    /// group is enforced here.
+    @discardableResult
+    func completeDeviceRuleSetup(included: Set<UUID>, addsNewGroups: Bool) -> Bool {
+        guard deviceRules.completeSetup(available: baseline.blockingGroups.map(\.id),
+                                        included: included, addsNewGroups: addsNewGroups) else {
+            errorMessage = "This iPhone's groups were already chosen. Change them in Settings."
+            return false
+        }
+        DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+        synchronize()
+        return true
     }
 
     // MARK: - Portable activity architecture
@@ -989,7 +1080,9 @@ final class AppModel: ObservableObject {
     @discardableResult
     func installPreset(_ preset: HoldfastPresets.BlockingPreset) -> Bool {
         var document = cloudDocument
+        let before = Set(document.baseline.blockingGroups.map(\.id))
         HoldfastPresets.install(preset, into: &document)
+        markLocallyCreated(Set(document.baseline.blockingGroups.map(\.id)).subtracting(before))
         return commitArchitectureDocument(document, status: "\(preset.name) added")
     }
 
@@ -1005,6 +1098,7 @@ final class AppModel: ObservableObject {
             return false
         }
         let isNew = !document.baseline.blockingGroups.contains { $0.id == group.id }
+        if isNew { markLocallyCreated([group.id]) }
         if let index = document.baseline.blockingGroups.firstIndex(where: { $0.id == group.id }) {
             document.baseline.blockingGroups[index] = group
         } else {
@@ -1336,6 +1430,9 @@ final class AppModel: ObservableObject {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
         baseline = document.baseline
+        if deviceRules.observe(baseline.blockingGroups.map(\.id)) {
+            DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+        }
         retreats = document.retreats.sorted { $0.modifiedAt > $1.modifiedAt }
         timeWindowTemplates = document.timeWindowTemplates.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
