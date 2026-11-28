@@ -273,7 +273,8 @@ enum TrustedClock {
         wall: Date,
         clock: SystemClockReading,
         anchor: TrustedTimeAnchor?,
-        confirmedNetworkTime: Date? = nil
+        confirmedNetworkTime: Date? = nil,
+        trustsWallAheadAfterRestart: Bool = false
     ) -> Evaluation {
         guard let anchor else {
             return Evaluation(
@@ -328,6 +329,12 @@ enum TrustedClock {
             return Evaluation(trustedNow: lower, tampered: true, anchor: anchored(lower))
         }
         if wall <= lower.addingTimeInterval(tolerance) {
+            return Evaluation(trustedNow: wall, tampered: false, anchor: anchored(wall))
+        }
+        if trustsWallAheadAfterRestart {
+            // The web filter: it can never ask network time, and holding it on
+            // the lower bound would make it enforce schedules shifted by every
+            // power-off until the next restart. It keeps the earlier rule.
             return Evaluation(trustedNow: wall, tampered: false, anchor: anchored(wall))
         }
         if let network = confirmedNetworkTime {
@@ -418,6 +425,7 @@ final class ClockTamperGuard: @unchecked Sendable {
     private var lastPersist = Date.distantPast
     private var wasTampered = false
     private var awaiting = false
+    private var trustsWallAheadAfterRestart = false
     private var lastConfirmationAttempt = Date.distantPast
     private let logger = Logger(
         subsystem: "com.GabrielPrice.ExecutiveDysfunction.WebFilter",
@@ -429,9 +437,12 @@ final class ClockTamperGuard: @unchecked Sendable {
     /// The filter runs as root, so its defaults domain is not writable by the
     /// signed-in user. The app installs it over the protected ledger so that
     /// unlock waits use the same notion of time.
-    func install(defaults: any KeyValueLedger = UserDefaults.standard) {
+    /// `trustsWallAheadAfterRestart`: the web filter only (see
+    /// `TrustedClock.evaluate`). The apps use the lower bound.
+    func install(defaults: any KeyValueLedger = UserDefaults.standard, trustsWallAheadAfterRestart: Bool = false) {
         lock.lock()
         self.defaults = defaults
+        self.trustsWallAheadAfterRestart = trustsWallAheadAfterRestart
         anchor = defaults.data(forKey: Self.anchorKey).flatMap {
             try? JSONDecoder().decode(TrustedTimeAnchor.self, from: $0)
         }
@@ -507,7 +518,8 @@ final class ClockTamperGuard: @unchecked Sendable {
 
     func refresh(wall: Date, clock: SystemClockReading, force: Bool, confirmedNetworkTime: Date? = nil) {
         lock.lock()
-        let evaluation = TrustedClock.evaluate(wall: wall, clock: clock, anchor: anchor, confirmedNetworkTime: confirmedNetworkTime)
+        let evaluation = TrustedClock.evaluate(wall: wall, clock: clock, anchor: anchor, confirmedNetworkTime: confirmedNetworkTime,
+                                               trustsWallAheadAfterRestart: trustsWallAheadAfterRestart)
         anchor = evaluation.anchor
         let wasAwaiting = awaiting
         awaiting = evaluation.awaitingConfirmation

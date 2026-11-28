@@ -117,4 +117,14 @@ final class TamperJournalTests: XCTestCase {
         XCTAssertNil(TrustedTimeDiagnostics.sentence(awaitingNetwork: false, secondsBehind: 30))
         XCTAssertTrue(TrustedTimeDiagnostics.sentence(awaitingNetwork: true, secondsBehind: 3_600)?.contains("never earlier") == true)
     }
+
+    func testFilterModeKeepsTheEarlierRuleAfterARestart() {
+        let wall = t0.addingTimeInterval(8 * 3_600)
+        let evaluation = TrustedClock.evaluate(wall: wall, clock: newBoot, anchor: anchorFromOtherBoot(), trustsWallAheadAfterRestart: true)
+        XCTAssertEqual(evaluation.trustedNow, wall)
+        XCTAssertFalse(evaluation.tampered)
+        // A clock moved back is still caught in filter mode.
+        XCTAssertTrue(TrustedClock.evaluate(wall: t0.addingTimeInterval(-86_400), clock: newBoot, anchor: anchorFromOtherBoot(),
+                                            trustsWallAheadAfterRestart: true).tampered)
+    }
 }
