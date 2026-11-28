@@ -28,6 +28,16 @@ enum SharedConfiguration {
         defaults.set(data, forKey: rulesKey)
     }
 
+    /// Groups left off this device (`DeviceRuleSelection.excluded`, same key).
+    /// Read here so the extensions, which do not compile the full selection
+    /// type, never reapply a shield the app has taken off this device.
+    static var groupsOffThisDevice: Set<UUID> {
+        struct Excluded: Decodable { var excluded: Set<UUID> }
+        guard let data = defaults.data(forKey: "device.rule-selection.v1"),
+              let value = try? JSONDecoder().decode(Excluded.self, from: data) else { return [] }
+        return value.excluded
+    }
+
     static var antiUninstallEnabled: Bool {
         get { defaults.bool(forKey: antiUninstallKey) }
         set { defaults.set(newValue, forKey: antiUninstallKey) }

@@ -90,6 +90,11 @@ final class DeviceRuleSelectionTests: XCTestCase {
         XCTAssertFalse(DeviceRuleSelectionStore.loadOrCreate(from: fresh, existingInstall: false, currentGroups: []).setupComplete)
     }
 
+    func testLedgerKeyMatchesTheMonitorExtensionReader() {
+        // SharedConfiguration.groupsOffThisDevice reads this key directly.
+        XCTAssertEqual(DeviceRuleSelection.ledgerKey, "device.rule-selection.v1")
+    }
+
     func testPersistenceRoundTrip() {
         let ledger = InMemoryKeyValueLedger()
         var selection = DeviceRuleSelection.upgradedInstall(known: [a, b])

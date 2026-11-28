@@ -507,14 +507,46 @@ final class MacAppModel: ObservableObject {
             return false
         }
         let previous = deviceRules
-        deviceRules.remove(id)
+        var next = deviceRules
+        next.remove(id)
+        guard let authorization = deviceRemovalAuthorization(removing: [id], after: next) else {
+            errorMessage = DeviceRuleRemovalGate.refusal
+            return false
+        }
+        deviceRules = next
         DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
-        guard publishDesktopPolicy(authorizedRuleIDs: [id]) else {
+        guard publishDesktopPolicy(weakeningAuthorizationExpiresAt: authorization.expiresAt, authorizedRuleIDs: [id]) else {
             deviceRules = previous
             DeviceRuleSelectionStore.save(previous, to: MacLockLedger.shared)
             return false
         }
         return true
+    }
+
+    struct DeviceRemovalAuthorization { let expiresAt: Date? }
+
+    /// The filter refuses a weaker policy unless it carries a short
+    /// authorization, as group saves and deletes do. Grant one only when the
+    /// change is exactly these groups leaving this Mac (each unlocked, unless
+    /// this is the setup answer). `expiresAt` is nil when nothing weakens.
+    private func deviceRemovalAuthorization(
+        removing ids: Set<UUID>,
+        after next: DeviceRuleSelection,
+        requireUnlock: Bool = true
+    ) -> DeviceRemovalAuthorization? {
+        guard let existing = lastPublishedPolicy else { return DeviceRemovalAuthorization(expiresAt: nil) }
+        let sessions = lockdownSessions.isEmpty ? nil : lockdownSessions
+        let candidate = DesktopEnforcementPolicy(blockProfile: DesktopBlockProfile(cloudRules: next.enforced(rules, id: \.id)),
+            revision: 1, lockdownSessions: sessions)
+        if DesktopPolicyRestrictionEvaluator.canReplace(existing: existing, with: candidate) { return DeviceRemovalAuthorization(expiresAt: nil) }
+        if requireUnlock, !ids.allSatisfy(canRemoveGroupFromDevice) { return nil }
+        // Put the leaving groups back: what remains must be same-or-stronger.
+        var comparison = candidate
+        comparison.rules.removeAll { ids.contains($0.id) }
+        comparison.rules += existing.rules.filter { ids.contains($0.id) }
+        guard comparison.lockdownSessions == existing.lockdownSessions,
+              DesktopPolicyRestrictionEvaluator.canReplace(existing: existing, with: comparison) else { return nil }
+        return DeviceRemovalAuthorization(expiresAt: Date().addingTimeInterval(120))
     }
 
     /// Only changes what happens to groups this Mac has not seen yet, so it
@@ -532,12 +564,21 @@ final class MacAppModel: ObservableObject {
         guard !uiPreviewMode else { return false }
         let available = baseline.blockingGroups.map(\.id)
         let previous = deviceRules
-        guard deviceRules.completeSetup(available: available, included: included, addsNewGroups: addsNewGroups) else {
+        var next = deviceRules
+        guard next.completeSetup(available: available, included: included, addsNewGroups: addsNewGroups) else {
             errorMessage = "This Mac's groups were already chosen. Change them in Settings."
             return false
         }
+        let leftOff = Set(available).subtracting(included)
+        // Setup is the one free removal, but the filter still only accepts a
+        // weaker policy that carries an authorization.
+        guard let authorization = deviceRemovalAuthorization(removing: leftOff, after: next, requireUnlock: false) else {
+            errorMessage = "Something else in this Mac's policy changed. Sync, then answer again."
+            return false
+        }
+        deviceRules = next
         DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
-        guard publishDesktopPolicy(authorizedRuleIDs: Set(available).subtracting(included)) else {
+        guard publishDesktopPolicy(weakeningAuthorizationExpiresAt: authorization.expiresAt, authorizedRuleIDs: leftOff) else {
             deviceRules = previous
             DeviceRuleSelectionStore.save(previous, to: MacLockLedger.shared)
             return false
