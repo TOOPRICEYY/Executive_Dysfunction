@@ -14,6 +14,9 @@
     --warning: #785515;
     --orange: #ff9500;
     --accent-ink: color-mix(in srgb, var(--accent) 50%, #000);
+    /* The light theme's accents (yellow on cream is about 1.25:1) cannot carry
+       a focus ring; ink can. Dark themes keep the accent. */
+    --focus: var(--ink);
     --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     font-size: 13px;
@@ -23,6 +26,7 @@
   :root[data-theme="dark"] {
     color-scheme: dark;
     --accent-ink: var(--accent);
+    --focus: var(--accent);
     --bg: #090b0b;
     --surface: #111313;
     --ink: #e8e8e8;
@@ -37,6 +41,7 @@
     :root[data-theme="system"] {
       color-scheme: dark;
       --accent-ink: var(--accent);
+      --focus: var(--accent);
       --bg: #090b0b;
       --surface: #111313;
       --ink: #e8e8e8;
@@ -99,7 +104,7 @@
     cursor: not-allowed;
   }
   :focus-visible {
-    outline: 3px solid var(--accent);
+    outline: 3px solid var(--focus);
     outline-offset: 3px;
   }
   input,
@@ -1988,17 +1993,37 @@
     border: 1px solid var(--line);
     background: var(--surface);
   }
-  .painter-head .key i.on {
-    background: var(--accent);
+  /* Painted time is striped as well as coloured, so it stands apart from
+     unpainted time without relying on the accent's contrast. */
+  .painter-head .key i.on,
+  .painter-grid .cell.on {
+    background-color: var(--accent);
+    background-image: repeating-linear-gradient(
+      135deg,
+      var(--accent-ink) 0 1.5px,
+      transparent 1.5px 5px
+    );
   }
   .painter-grid {
     display: grid;
     grid-template-columns: 52px repeat(7, minmax(0, 1fr));
     border: 1px solid var(--line);
-    touch-action: none;
+    /* A vertical drag scrolls the page; painting on touch is by tapping, or
+       by dragging after a press and hold (see SchedulePainter). */
+    touch-action: pan-y;
     user-select: none;
     -webkit-user-select: none;
+    -webkit-touch-callout: none;
     max-width: 640px;
+  }
+  .painter-grid > [role="row"] {
+    display: contents;
+  }
+  .painter-grid .cell:focus-visible {
+    position: relative;
+    z-index: 1;
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
   }
   .painter-grid .corner,
   .painter-grid .day-head {
@@ -2033,9 +2058,6 @@
   .painter-grid .cell.hour {
     border-top: 1px solid color-mix(in srgb, var(--line) 25%, transparent);
   }
-  .painter-grid .cell.on {
-    background: var(--accent);
-  }
   .painter-help {
     font-size: 11px;
     font-weight: 700;
@@ -2069,6 +2091,9 @@
   input[aria-invalid="true"] {
     border-color: var(--danger);
     box-shadow: inset 0 0 0 1px var(--danger);
+  }
+  .painter-help.touch-help {
+    display: none;
   }
   .painter-help.warn {
     color: var(--warning);
@@ -2578,5 +2603,30 @@
       background: Highlight;
       forced-color-adjust: none;
     }
+  }
+}
+
+/* Touch screens. Unlayered, so it wins over every layered size: iOS zooms
+   the page when a field under 16px gains focus, and pinch zoom stays on. */
+@media (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]),
+  select,
+  textarea {
+    font-size: 16px;
+  }
+  .painter-help.mouse-help {
+    display: none;
+  }
+  .painter-help.touch-help {
+    display: block;
+  }
+  /* Big enough to tap: 24px rows (WCAG 2.2 target size). */
+  .painter-grid .cell,
+  .painter-grid .time-label {
+    height: 24px;
+    line-height: 24px;
+  }
+  .painter-grid .time-label {
+    font-size: 11px;
   }
 }

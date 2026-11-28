@@ -3,13 +3,13 @@
   <head>
     <meta charset="UTF-8" />
     <!--
-      maximum-scale=1 stops iOS WebKit from zooming the page when a text field
-      with a font size under 16px gains focus. The app's 13px type would
-      otherwise zoom every field on iPhone and leave content past the right edge.
+      No maximum-scale: people must be able to pinch to zoom. iOS WebKit zooms
+      the page when a field under 16px gains focus; that is prevented in CSS
+      instead, where every input, select and textarea is 16px on touch screens.
     -->
     <meta
       name="viewport"
-      content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
     />
     <meta
       http-equiv="Content-Security-Policy"

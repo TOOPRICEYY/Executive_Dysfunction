@@ -720,3 +720,139 @@ test("the compact add menu closes on Escape and on a tap outside it", async ({
   await page.mouse.click(20, 400);
   await expect(page.getByRole("menu")).toHaveCount(0);
 });
+
+async function openPainter(page: Page) {
+  const state = macHost();
+  state.groups[0].schedule = { mode: "block", slots: [] };
+  await fakeHost(page, state);
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: `Edit ${state.groups[0].name}` })
+    .click();
+  const grid = page.getByRole("grid", { name: /Weekly schedule/ });
+  await grid.scrollIntoViewIfNeeded();
+  return grid;
+}
+const painted = (grid: ReturnType<Page["getByRole"]>) =>
+  grid.locator('[role="gridcell"][aria-selected="true"]').count();
+const touchMode = (page: Page) =>
+  page.evaluate(() => matchMedia("(pointer: coarse)").matches);
+
+test("on a touch screen, scrolling over the schedule never paints it", async ({
+  page,
+}) => {
+  const grid = await openPainter(page);
+  test.skip(!(await touchMode(page)), "Touch screens only");
+  const cdp = await page.context().newCDPSession(page);
+  const box = (await grid.boundingBox())!;
+  const x = box.x + box.width * 0.5,
+    y = box.y + Math.min(box.height - 20, 400);
+  const touch = (type: string, points: { x: number; y: number }[]) =>
+    cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points } as any);
+  // A quick upward swipe, as when scrolling down through the editor.
+  const scrolled = () =>
+    page.evaluate(() => document.querySelector("dialog")!.scrollTop);
+  const before = await scrolled();
+  await touch("touchStart", [{ x, y }]);
+  for (let i = 1; i <= 12; i++)
+    await touch("touchMove", [{ x, y: y - i * 25 }]);
+  await touch("touchEnd", []);
+  await page.waitForTimeout(HOLD_WAIT);
+  expect(await painted(grid)).toBe(0);
+  // The drag scrolled the editor instead.
+  expect(await scrolled()).toBeGreaterThan(before);
+  // Let the scroll settle: a tap during a fling only stops the fling.
+  await expect
+    .poll(async () => {
+      const at = () =>
+        page.evaluate(() => document.querySelector("dialog")!.scrollTop);
+      const first = await at();
+      await page.waitForTimeout(250);
+      return first === (await at());
+    })
+    .toBe(true);
+  // A tap paints one cell; tapping it again clears it.
+  const cell = grid.locator('[data-cell="2:18"]');
+  await cell.scrollIntoViewIfNeeded();
+  const c = (await cell.boundingBox())!;
+  expect(c.height).toBeGreaterThanOrEqual(24);
+  await page.touchscreen.tap(c.x + c.width / 2, c.y + c.height / 2);
+  await expect(cell).toHaveAttribute("aria-selected", "true");
+  await page.touchscreen.tap(c.x + c.width / 2, c.y + c.height / 2);
+  await expect(cell).toHaveAttribute("aria-selected", "false");
+  // Press and hold, then drag across the week: that paints.
+  const start = { x: c.x + c.width / 2, y: c.y + c.height / 2 };
+  await touch("touchStart", [start]);
+  await page.waitForTimeout(HOLD_WAIT);
+  for (let i = 1; i <= 4; i++)
+    await touch("touchMove", [{ x: start.x + i * c.width, y: start.y }]);
+  await touch("touchEnd", []);
+  expect(await painted(grid)).toBeGreaterThanOrEqual(4);
+});
+const HOLD_WAIT = 700;
+
+test("with a mouse, click and drag still paints", async ({ page }) => {
+  const grid = await openPainter(page);
+  test.skip(await touchMode(page), "Mouse only");
+  const a = (await grid.locator('[data-cell="2:18"]').boundingBox())!;
+  const b = (await grid.locator('[data-cell="2:21"]').boundingBox())!;
+  await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2, { steps: 6 });
+  await page.mouse.up();
+  expect(await painted(grid)).toBe(4);
+});
+
+test("the schedule can be painted from the keyboard", async ({ page }) => {
+  const grid = await openPainter(page);
+  await expect(grid.getByRole("row")).toHaveCount(49);
+  const start = grid.locator('[data-cell="2:18"]');
+  await expect(start).toHaveAttribute("tabindex", "0");
+  await start.focus();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Space");
+  await expect(grid.locator('[data-cell="3:19"]')).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(grid.locator('[data-cell="3:19"]')).toBeFocused();
+  await page.keyboard.press("Enter");
+  expect(await painted(grid)).toBe(0);
+});
+
+test("on a touch screen every form field is at least 16px, so focusing one never zooms", async ({
+  page,
+}) => {
+  await openPainter(page);
+  test.skip(!(await touchMode(page)), "Touch screens only");
+  const sizes = await page.evaluate(() =>
+    [...document.querySelectorAll("input, select, textarea")]
+      .filter(
+        (e) =>
+          !["checkbox", "radio"].includes((e as HTMLInputElement).type) &&
+          (e as HTMLElement).offsetParent !== null,
+      )
+      .map((e) => parseFloat(getComputedStyle(e).fontSize)),
+  );
+  expect(sizes.length).toBeGreaterThan(5);
+  expect(Math.min(...sizes)).toBeGreaterThanOrEqual(16);
+});
+
+test("the focus ring is ink, not yellow, in the light theme", async ({
+  page,
+}) => {
+  const state = macHost();
+  await fakeHost(page, state);
+  await page.goto("/");
+  await page.keyboard.press("Tab");
+  const ring = await page.evaluate(() => {
+    const e = document.activeElement as HTMLElement;
+    const style = getComputedStyle(e);
+    return {
+      color: style.outlineColor,
+      ink: getComputedStyle(document.body).color,
+    };
+  });
+  expect(ring.color).toBe(ring.ink);
+});
