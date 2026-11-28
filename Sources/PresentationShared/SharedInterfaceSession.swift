@@ -15,7 +15,6 @@ typealias SharedInterfaceNativeModel = AppModel
 @MainActor
 final class SharedInterfaceSession: ObservableObject {
     let model: SharedInterfaceNativeModel
-    @Published var nativePanel: String?
     /// Only the missing-bundle fallback opens the native controls now; every
     /// function they held is in the shared screens.
     @Published var showAdvancedControls = false
@@ -836,10 +835,9 @@ final class SharedInterfaceSession: ObservableObject {
         guard c["revision"] as? String == (try revision()) else { throw SharedInterfaceError("Settings changed. Close this dialog and reopen it before saving.") }
         model.errorMessage = nil
         if let reply = try performDeviceRules(type, c) { return reply }
-        if type == "createRetreat" { nativePanel = type; return [:] }
         if type == "saveRetreat" { return try saveRetreat(c["retreat"]) }
         if type == "startLockdown" {
-            guard let texts = c["groupIDs"] as? [String], let hours = c["hours"] as? Int else { nativePanel = type; return [:] }
+            let texts = c["groupIDs"] as? [String] ?? [], hours = c["hours"] as? Int ?? 0
             let ids = Set(texts.compactMap(UUID.init(uuidString:)))
             guard !ids.isEmpty, ids.count == texts.count, (1...720).contains(hours) else {
                 throw SharedInterfaceError("Choose at least one group and one of the offered durations.")
