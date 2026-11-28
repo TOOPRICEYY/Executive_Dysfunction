@@ -124,6 +124,10 @@ final class AppModel: ObservableObject {
         retreatUnlockProcesses = SharedConfiguration.loadRetreatUnlockProcesses()
         ruleTimeAllowances = SharedConfiguration.loadRuleTimeAllowances()
         pendingTemporaryAccessRequest = ShieldTemporaryAccessCoordinator.loadPendingRequest()
+        // The same trusted time the Mac uses: within a boot, moving the wall
+        // clock forward cannot end a Retreat early.
+        ClockTamperGuard.shared.install(defaults: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard)
+        CloudTrustedTime.provider = { ClockTamperGuard.shared.conservativeNow() }
         // Publish this iPhone's app-wide protection in the synced document so
         // the Mac resolves "App default" groups to it (never looser than the
         // value it last saw). This iPhone itself keeps resolving them live
@@ -137,7 +141,11 @@ final class AppModel: ObservableObject {
         refreshRuleLockdowns()
         refreshRetreatLockdowns()
         refreshTimeAllowances()
+        retreatBoundaryTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.reconcileRetreatBoundaries() }
+        }
     }
+    private var retreatBoundaryTimer: Timer?
 
     var isAuthorized: Bool {
         if authorizationStatus == .approved { return true }
@@ -1239,7 +1247,7 @@ final class AppModel: ObservableObject {
         let isSafeDisabledAddition = allowingDisabledAdditionID.map {
             isOnlyDisabledBlockingGroupAddition(source, id: $0)
         } ?? false
-        let comparisonDate = Date()
+        let comparisonDate = CloudTrustedTime.now()
         var document = source
         document.reconcileRetreatLifecycles(at: comparisonDate)
         document.rebuildLegacyRuleProjection(at: comparisonDate)
@@ -1405,6 +1413,23 @@ final class AppModel: ObservableObject {
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
+    /// Copies held only by Retreats whose planned end has passed by trusted
+    /// time. Their leaving is the Retreat ending as planned; without this a
+    /// locked copy would refuse every later edit and sync, and keep blocking.
+    private func releasedByFinishedRetreats(_ proposedDocument: CloudPreferencesDocument) -> Set<UUID> {
+        CloudPreferencesDocument.ruleIDsReleasedByFinishedRetreats(
+            current: cloudDocument, proposed: proposedDocument, trustedNow: CloudTrustedTime.now())
+    }
+
+    /// A Retreat that starts or ends while the app is open is applied at once
+    /// rather than at the next foreground or iCloud change.
+    func reconcileRetreatBoundaries(now: Date = CloudTrustedTime.now()) {
+        guard cloudDocument.retreats.contains(where: {
+            ($0.state == .active && $0.plannedEnd <= now) || ($0.state == .scheduled && $0.plannedStart <= now)
+        }) else { return }
+        syncICloudPreferences()
+    }
+
     private func architectureChangeIsAllowed(
         _ proposedRules: [BlockingRule],
         proposedDocument: CloudPreferencesDocument,
@@ -1414,7 +1439,8 @@ final class AppModel: ObservableObject {
             return false
         }
         let proposedByID = Dictionary(uniqueKeysWithValues: proposedRules.map { ($0.id, $0) })
-        for existing in rules where isRuleEditingLocked(existing.id) {
+        let released = releasedByFinishedRetreats(proposedDocument)
+        for existing in rules where isRuleEditingLocked(existing.id) && !released.contains(existing.id) {
             guard let proposed = proposedByID[existing.id] else { return false }
             if !RuleRestrictionEvaluator.requiresArchitectureUnlock(
                 existing: existing,
@@ -1486,7 +1512,8 @@ final class AppModel: ObservableObject {
         let proposedByID = Dictionary(uniqueKeysWithValues: proposedRules.map { ($0.id, $0) })
         var affected: [String] = []
 
-        for existing in rules where isRuleEditingLocked(existing.id) {
+        let released = releasedByFinishedRetreats(proposedDocument)
+        for existing in rules where isRuleEditingLocked(existing.id) && !released.contains(existing.id) {
             guard let proposed = proposedByID[existing.id] else {
                 affected.append("“\(existing.name)”\n• The entire Blocking Group would be removed.")
                 continue
@@ -1544,7 +1571,7 @@ final class AppModel: ObservableObject {
             document.migrateLegacyRulesIfNeeded()
             document.reconcileRetreatLifecycles()
             document.rebuildLegacyRuleProjection()
-            let comparisonDate = Date()
+            let comparisonDate = CloudTrustedTime.now()
             let proposedRules = localRuleProjection(from: document, at: comparisonDate)
             guard architectureChangeIsAllowed(
                 proposedRules,
@@ -1557,8 +1584,9 @@ final class AppModel: ObservableObject {
                         current.preferenceModifiedAt >= candidate.preferenceModifiedAt ? current : candidate
                     }
                 )
+                let released = releasedByFinishedRetreats(document)
                 pendingCloudRuleIDs = Set(rules.filter {
-                    guard isRuleEditingLocked($0.id) else { return false }
+                    guard isRuleEditingLocked($0.id), !released.contains($0.id) else { return false }
                     guard let proposed = proposedByID[$0.id] else { return true }
                     return RuleRestrictionEvaluator.requiresArchitectureUnlock(
                         existing: $0, proposed: proposed,

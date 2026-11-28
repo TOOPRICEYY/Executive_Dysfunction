@@ -947,4 +947,58 @@ extension CloudPreferencesTests {
         XCTAssertNotNil(owned.targets)
         XCTAssertEqual(owned.modificationPolicy.severity, "appDefault")
     }
+
+    // MARK: - A Retreat's natural end releases its copies (audit round 1, finding 4)
+
+    private func runningRetreat(copyID: UUID, end: Date) -> CloudRetreat {
+        var copy = CloudBlockingGroup(id: copyID, name: "Retreat copy", isEnabled: true)
+        copy.targets = CloudBlockingTargets(domains: [CloudDomainPreference(domain: "a.example", category: "social", source: "user")])
+        copy.modificationPolicy = CloudRuleLockdownPreference(severity: "delayed", unlockDelayDays: 3)
+        var retreat = CloudRetreat(name: "Focus week", plannedStart: Date(timeIntervalSince1970: 0), plannedEnd: end, state: .active)
+        retreat.appendVersion(blockingGroups: [copy], modificationPolicy: .init(severity: "delayed", unlockDelayDays: 3))
+        return retreat
+    }
+
+    func testFinishedRetreatReleasesOnlyItsOwnCopiesAtTrustedTime() {
+        let copyID = UUID(), end = Date(timeIntervalSince1970: 10_000)
+        let current = CloudPreferencesDocument(retreats: [runningRetreat(copyID: copyID, end: end)])
+        var proposed = current
+        proposed.reconcileRetreatLifecycles(at: end.addingTimeInterval(1))
+        XCTAssertEqual(proposed.retreats[0].state, .completed, "A natural end is completed, never ended early")
+        // Past the planned end by trusted time: the copy is released.
+        XCTAssertEqual(CloudPreferencesDocument.ruleIDsReleasedByFinishedRetreats(
+            current: current, proposed: proposed, trustedNow: end.addingTimeInterval(1)), [copyID])
+        // Wall clock moved forward but trusted time is still inside the run.
+        XCTAssertTrue(CloudPreferencesDocument.ruleIDsReleasedByFinishedRetreats(
+            current: current, proposed: proposed, trustedNow: end.addingTimeInterval(-60)).isEmpty)
+        // A copy that is also a Baseline group stays protected.
+        var shared = proposed
+        var baselineGroup = CloudBlockingGroup(id: copyID, name: "Baseline", isEnabled: true)
+        baselineGroup.targets = CloudBlockingTargets()
+        shared.baseline.blockingGroups = [baselineGroup]
+        XCTAssertTrue(CloudPreferencesDocument.ruleIDsReleasedByFinishedRetreats(
+            current: current, proposed: shared, trustedNow: end.addingTimeInterval(1)).isEmpty)
+    }
+
+    func testShorteningARetreatCannotReleaseItsCopies() {
+        let copyID = UUID(), end = Date(timeIntervalSince1970: 10_000)
+        let current = CloudPreferencesDocument(retreats: [runningRetreat(copyID: copyID, end: end)])
+        var proposed = current
+        proposed.retreats[0].plannedEnd = Date(timeIntervalSince1970: 5_000)
+        XCTAssertTrue(CloudPreferencesDocument.ruleIDsReleasedByFinishedRetreats(
+            current: current, proposed: proposed, trustedNow: Date(timeIntervalSince1970: 6_000)).isEmpty)
+    }
+
+    func testRetreatLifecycleDefaultsUseTrustedTime() {
+        let end = Date().addingTimeInterval(-1_800)
+        var document = CloudPreferencesDocument(retreats: [runningRetreat(copyID: UUID(), end: end)])
+        let saved = CloudTrustedTime.provider
+        defer { CloudTrustedTime.provider = saved; ClockTamperGuard.shared.setOffsetForTesting(0) }
+        // Trusted time is an hour behind the wall: the clock was moved forward.
+        ClockTamperGuard.shared.setOffsetForTesting(-3_600)
+        CloudTrustedTime.provider = { ClockTamperGuard.shared.conservativeNow() }
+        document.reconcileRetreatLifecycles()
+        XCTAssertEqual(document.retreats[0].state, .active)
+        XCTAssertEqual(document.compiledRules().count, 1)
+    }
 }

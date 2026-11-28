@@ -108,13 +108,13 @@ struct CloudPreferencesDocument: Codable, Equatable {
         rebuildLegacyRuleProjection()
     }
 
-    mutating func rebuildLegacyRuleProjection(at date: Date = Date()) {
+    mutating func rebuildLegacyRuleProjection(at date: Date = CloudTrustedTime.now()) {
         reconcileRetreatLifecycles(at: date)
         rules = compiledRules(at: date)
         schemaVersion = max(2, schemaVersion)
     }
 
-    mutating func reconcileRetreatLifecycles(at date: Date = Date()) {
+    mutating func reconcileRetreatLifecycles(at date: Date = CloudTrustedTime.now()) {
         for index in retreats.indices {
             retreats[index].reconcile(at: date)
         }
@@ -125,7 +125,7 @@ struct CloudPreferencesDocument: Codable, Equatable {
     /// container policy (Baseline, Retreat) is resolved exactly as before, so
     /// a group with an explicit policy compiles to the same rule either way.
     func compiledRules(
-        at date: Date = Date(),
+        at date: Date = CloudTrustedTime.now(),
         appDefault: CloudRuleLockdownPreference? = nil
     ) -> [CloudRulePreference] {
         let groupsByID = activityGroupsByID
@@ -143,7 +143,7 @@ struct CloudPreferencesDocument: Codable, Equatable {
     /// IDs of the compiled rules whose lock comes, at least in part, from
     /// "App default" (the group's own policy or, for a group still linked to
     /// Activity Groups, one of theirs).
-    func appDefaultInheritingRuleIDs(at date: Date = Date()) -> Set<UUID> {
+    func appDefaultInheritingRuleIDs(at date: Date = CloudTrustedTime.now()) -> Set<UUID> {
         let groupsByID = activityGroupsByID
         var ids: Set<UUID> = []
         for (group, _) in ruleContexts(at: date) {
@@ -161,7 +161,7 @@ struct CloudPreferencesDocument: Codable, Equatable {
     /// setting (and its own unlock), and a rule that mixes "App default" with
     /// an explicit lock carries the stricter of the two under `localAppDefault`.
     func compiledRulesResolvingAppDefaultLive(
-        at date: Date = Date(),
+        at date: Date = CloudTrustedTime.now(),
         localAppDefault: CloudRuleLockdownPreference
     ) -> [CloudRulePreference] {
         let explicit = compiledRules(at: date, appDefault: CloudAppDefaultPolicy.unprotected)
@@ -181,6 +181,39 @@ struct CloudPreferencesDocument: Codable, Equatable {
             }
             return value
         }
+    }
+
+    /// Rule IDs that only Retreats past their planned end ever held, judged
+    /// at `trustedNow` (never wall time a user can move forward). Their copies
+    /// leaving the compiled rules is the Retreat ending as planned, not a
+    /// weakening, so a lock on them must not refuse the change.
+    ///
+    /// The later of the existing and proposed planned end counts, so a remote
+    /// edit that shortens a Retreat cannot use this. An ID also held by the
+    /// Baseline or by any Retreat still live in either document is never
+    /// released.
+    static func ruleIDsReleasedByFinishedRetreats(
+        current: CloudPreferencesDocument,
+        proposed: CloudPreferencesDocument,
+        trustedNow: Date
+    ) -> Set<UUID> {
+        let all = current.retreats + proposed.retreats
+        var latestEnd: [UUID: Date] = [:]
+        for retreat in all { latestEnd[retreat.id] = max(latestEnd[retreat.id] ?? retreat.plannedEnd, retreat.plannedEnd) }
+        var released: Set<UUID> = []
+        var stillHeld = Set(proposed.baseline.blockingGroups.map(\.id))
+        for retreat in all {
+            let ids = retreat.versions.flatMap { $0.blockingGroups.map(\.id) }
+            let plannedEnd = latestEnd[retreat.id] ?? retreat.plannedEnd
+            if plannedEnd <= trustedNow, retreat.state == .active || retreat.state == .completed {
+                released.formUnion(ids)
+            } else if retreat.isActive(at: trustedNow) {
+                // Running now in either document: its copies still enforce.
+                // A draft or a Retreat not yet started enforces nothing.
+                stillHeld.formUnion(retreat.currentVersion?.blockingGroups.map(\.id) ?? [])
+            }
+        }
+        return released.subtracting(stillHeld)
     }
 
     private var activityGroupsByID: [UUID: CloudActivityGroup] {
@@ -210,7 +243,7 @@ struct CloudPreferencesDocument: Codable, Equatable {
     /// in the baseline or a currently active Retreat. Its schedule controls
     /// when enforcement applies; it does not control whether the group is
     /// visible on the dashboard.
-    func dashboardBlockingRules(at date: Date = Date()) -> [CloudRulePreference] {
+    func dashboardBlockingRules(at date: Date = CloudTrustedTime.now()) -> [CloudRulePreference] {
         compiledRules(at: date)
             .filter(\.isEnabled)
             .sorted {
@@ -221,7 +254,7 @@ struct CloudPreferencesDocument: Codable, Equatable {
     /// Baseline groups are shown without a boundary. Scheduled and active
     /// Retreat groups are clipped to their planned run, which makes the
     /// dashboard calendar match the period when they can actually enforce.
-    func dashboardCalendarRules(at date: Date = Date()) -> [BlockStatusCalendarRule] {
+    func dashboardCalendarRules(at date: Date = CloudTrustedTime.now()) -> [BlockStatusCalendarRule] {
         let groupsByID = Dictionary(activityGroups.map { ($0.id, $0) }, uniquingKeysWith: {
             current, candidate in current.modifiedAt >= candidate.modifiedAt ? current : candidate
         })
@@ -925,7 +958,7 @@ struct CloudRetreat: Codable, Equatable, Identifiable {
         runs.append(CloudRetreatRun(versionNumber: currentVersionNumber, actualStart: date))
     }
 
-    mutating func reconcile(at date: Date = Date()) {
+    mutating func reconcile(at date: Date = CloudTrustedTime.now()) {
         guard state == .scheduled || state == .active else { return }
 
         if state == .scheduled, date >= plannedStart {
