@@ -283,6 +283,11 @@ export interface Retreat {
   groupChoices?: { id: string; name: string }[];
   /** Progress of this running retreat's change policy (with `retreatChanges`). */
   unlock?: UnlockState;
+  /**
+   * Host-written note about this retreat right now, e.g. that it is still
+   * held past its shown end because the device clock is not yet confirmed.
+   */
+  detail?: string;
 }
 /** A whole retreat to save. Without `id` it is new. The host re-validates all of it. */
 export interface RetreatDraft {
@@ -582,6 +587,7 @@ export function isSnapshot(value: unknown): value is Snapshot {
         (r.changePolicy === undefined || isChangePolicy(r.changePolicy)) &&
         (r.groupIDs === undefined || strings(r.groupIDs)) &&
         (r.unlock === undefined || isUnlock(r.unlock)) &&
+        (r.detail === undefined || typeof r.detail === "string") &&
         (r.groupChoices === undefined ||
           (Array.isArray(r.groupChoices) &&
             r.groupChoices.every(

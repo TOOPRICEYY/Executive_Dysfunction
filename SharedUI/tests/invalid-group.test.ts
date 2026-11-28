@@ -58,3 +58,13 @@ test("the bridge passes the readable groups on and says which were dropped", asy
   assert.deepEqual(reply.droppedGroups, [s.groups[0].name]);
   bridge.dispose();
 });
+
+test("a retreat's detail must be text when present", async () => {
+  const { isSnapshot } = await import("../src/contract.ts");
+  const s = previewSnapshot();
+  assert.ok(isSnapshot(s));
+  s.retreats[0].detail = "Still held past its shown end.";
+  assert.ok(isSnapshot(s));
+  (s.retreats[0] as any).detail = 7;
+  assert.equal(isSnapshot(s), false);
+});

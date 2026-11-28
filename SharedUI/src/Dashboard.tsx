@@ -190,6 +190,7 @@ export function Dashboard({
               Ends {relativeMoment(r.endsAt)}
             </span>
             <small>{r.groupNames.join(" · ")}</small>
+            {r.detail && <small data-retreat-detail>{r.detail}</small>}
           </span>
           <span className="chip">{changePolicyText(r.changePolicyLabel)}</span>
           <ArrowUpRight size={14} weight="bold" aria-hidden="true" />

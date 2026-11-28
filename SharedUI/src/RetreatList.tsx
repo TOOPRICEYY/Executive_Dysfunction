@@ -93,6 +93,7 @@ export function RetreatList({
                 <span className="row-headline">{timing(r)}</span>
                 <small>{r.groupNames.join(" · ") || "No groups"}</small>
                 <small>Lock: {changePolicyText(r.changePolicyLabel)}</small>
+                {r.detail && <small data-retreat-detail>{r.detail}</small>}
               </span>
               {edit && (
                 <button
