@@ -147,6 +147,9 @@ final class MacAppModel: ObservableObject {
         // Retreat starts and ends, and the compiled rules, are judged by
         // trusted time: moving the clock forward cannot end a Retreat early.
         CloudTrustedTime.provider = { ClockTamperGuard.shared.conservativeNow() }
+        // After a restart with the clock ahead of the lower bound, ask network
+        // time in the background; until it answers, commitments run long.
+        ClockTamperGuard.shared.confirmWithNetworkTimeIfNeeded()
         enforcement.startExternalToggleMonitoring()
         retreatUnlockProcesses = loadRetreatUnlockProcesses()
         if let data = retreatUnlockDefaults.data(forKey: "lockdown.mac-rule-edits.v1") {
@@ -165,6 +168,7 @@ final class MacAppModel: ObservableObject {
                 self?.enforcement.refreshRemovalState()
                 // A time-boxed pause re-arms on its own at its end.
                 self?.enforcement.rearmTemporaryDisableIfDue()
+                ClockTamperGuard.shared.confirmWithNetworkTimeIfNeeded()
                 self?.pruneExpiredSessions()
                 self?.pruneExpiredTemporaryPauses()
                 self?.publishOpenedPendingPauses()

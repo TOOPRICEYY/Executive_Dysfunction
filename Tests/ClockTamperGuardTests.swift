@@ -52,7 +52,8 @@ final class ClockTamperGuardTests: XCTestCase {
             anchor: first.anchor
         )
         XCTAssertTrue(afterReboot.tampered)
-        XCTAssertEqual(afterReboot.trustedNow, start)
+        // The lower bound: last trusted time plus this boot's 30 s of uptime.
+        XCTAssertEqual(afterReboot.trustedNow, start.addingTimeInterval(30))
     }
 
     func testTamperedEvaluationEnforcesUnionOfBothInstants() {

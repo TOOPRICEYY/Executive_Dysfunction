@@ -47,6 +47,7 @@ enum MacDiagnosticsReport {
             )
         ]
         sections.append(filterSection(status: filterStatus, redactor: redactor))
+        sections.append(TrustedTimeDiagnostics.section())
         sections.append(contentsOf: HoldfastDiagnosticDocumentSections.sections(
             document: document,
             redactor: redactor,

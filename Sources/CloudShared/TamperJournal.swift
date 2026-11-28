@@ -225,6 +225,10 @@ struct TrustedTimeAnchor: Codable, Equatable, Sendable {
     var clock: SystemClockReading
     var wall: Date
     var highWaterMark: Date
+    /// Set when this anchor was placed on the lower bound after a restart
+    /// because the wall clock was ahead of it and not yet confirmed by
+    /// network time. Optional so anchors written by older builds decode.
+    var awaitingConfirmation: Bool? = nil
 }
 
 enum TrustedClock {
@@ -232,16 +236,44 @@ enum TrustedClock {
     /// sync after wake without letting a deliberate change through.
     static let tolerance: TimeInterval = 120
 
+    /// Two network dates must agree with each other, and a network date with
+    /// the wall clock, within this.
+    static let networkAgreement: TimeInterval = 180
+
     struct Evaluation: Equatable, Sendable {
         var trustedNow: Date
+        /// Trusted time differs from the wall clock (by more than the
+        /// tolerance): enforcement uses both and releases only by trusted time.
         var tampered: Bool
         var anchor: TrustedTimeAnchor
+        /// The wall clock is ahead of the lower bound after a restart and has
+        /// not been confirmed by network time. Trusted time is the lower
+        /// bound, so commitments can only run long until confirmation.
+        var awaitingConfirmation: Bool = false
     }
 
+    /// The pure decision (see the table in `evaluate`). `confirmedNetworkTime`
+    /// is a network date taken at (about) `wall`, or nil.
+    ///
+    /// | situation | trusted time | tampered |
+    /// | no anchor (first launch, fresh install) | wall | no |
+    /// | same boot, wall within tolerance of anchor + uptime | wall | no |
+    /// | same boot, wall off by more | anchor + uptime | yes |
+    /// | new boot, wall behind lower bound | lower bound | yes |
+    /// | new boot, wall within tolerance of lower bound | wall | no |
+    /// | new boot, wall ahead, network confirms wall | wall | no |
+    /// | new boot, wall ahead, network disagrees | max(lower bound, network) | yes |
+    /// | new boot, wall ahead, no network answer | lower bound (awaiting) | yes |
+    ///
+    /// Lower bound after a restart = last trusted time (high-water mark) plus
+    /// the continuous uptime observed since: the time this boot has been
+    /// running, or, when the boot identifier cannot be read, the uptime gained
+    /// since the anchor (smaller, so still a lower bound). Never wall time.
     static func evaluate(
         wall: Date,
         clock: SystemClockReading,
-        anchor: TrustedTimeAnchor?
+        anchor: TrustedTimeAnchor?,
+        confirmedNetworkTime: Date? = nil
     ) -> Evaluation {
         guard let anchor else {
             return Evaluation(
@@ -256,21 +288,114 @@ enum TrustedClock {
             // of small steps cannot walk the clock away one tolerance at a time.
             let elapsed = clock.continuousUptime - anchor.clock.continuousUptime
             let expected = anchor.wall.addingTimeInterval(elapsed)
-            let tampered = abs(wall.timeIntervalSince(expected)) > tolerance
-            let trusted = tampered ? expected : wall
+            var tampered = abs(wall.timeIntervalSince(expected)) > tolerance
+            var trusted = tampered ? expected : wall
             var next = anchor
+            var awaiting = false
+            if tampered, anchor.awaitingConfirmation == true, wall > expected {
+                // Still waiting on network time from the restart.
+                if let network = confirmedNetworkTime, abs(network.timeIntervalSince(wall)) <= networkAgreement {
+                    next = TrustedTimeAnchor(clock: clock, wall: wall, highWaterMark: max(anchor.highWaterMark, wall))
+                    return Evaluation(trustedNow: wall, tampered: false, anchor: next)
+                }
+                awaiting = true
+            }
+            if tampered, let network = confirmedNetworkTime, network > expected.addingTimeInterval(tolerance),
+               abs(network.timeIntervalSince(wall)) > networkAgreement {
+                // Network time may move trusted time forward, never back.
+                trusted = network
+                next = TrustedTimeAnchor(clock: clock, wall: network, highWaterMark: max(anchor.highWaterMark, network))
+                tampered = abs(wall.timeIntervalSince(network)) > tolerance
+                return Evaluation(trustedNow: trusted, tampered: tampered, anchor: next)
+            }
+            if !tampered { next.awaitingConfirmation = nil }
             next.highWaterMark = max(anchor.highWaterMark, trusted)
-            return Evaluation(trustedNow: trusted, tampered: tampered, anchor: next)
+            return Evaluation(trustedNow: trusted, tampered: tampered, anchor: next, awaitingConfirmation: awaiting)
         }
 
-        // New boot: only a backwards move is detectable.
-        let tampered = wall < anchor.highWaterMark.addingTimeInterval(-tolerance)
-        let trusted = max(wall, anchor.highWaterMark)
-        return Evaluation(
-            trustedNow: trusted,
-            tampered: tampered,
-            anchor: TrustedTimeAnchor(clock: clock, wall: trusted, highWaterMark: trusted)
-        )
+        let observed: TimeInterval
+        if clock.bootIdentifier.isEmpty, clock.continuousUptime >= anchor.clock.continuousUptime {
+            observed = clock.continuousUptime - anchor.clock.continuousUptime
+        } else {
+            observed = max(0, clock.continuousUptime)
+        }
+        let lower = anchor.highWaterMark.addingTimeInterval(observed)
+        func anchored(_ trusted: Date, awaiting: Bool = false) -> TrustedTimeAnchor {
+            TrustedTimeAnchor(clock: clock, wall: trusted, highWaterMark: max(anchor.highWaterMark, trusted),
+                              awaitingConfirmation: awaiting ? true : nil)
+        }
+        if wall < lower.addingTimeInterval(-tolerance) {
+            return Evaluation(trustedNow: lower, tampered: true, anchor: anchored(lower))
+        }
+        if wall <= lower.addingTimeInterval(tolerance) {
+            return Evaluation(trustedNow: wall, tampered: false, anchor: anchored(wall))
+        }
+        if let network = confirmedNetworkTime {
+            if abs(network.timeIntervalSince(wall)) <= networkAgreement {
+                return Evaluation(trustedNow: wall, tampered: false, anchor: anchored(wall))
+            }
+            let trusted = max(lower, network)
+            return Evaluation(trustedNow: trusted, tampered: abs(wall.timeIntervalSince(trusted)) > tolerance,
+                              anchor: anchored(trusted))
+        }
+        return Evaluation(trustedNow: lower, tampered: true, anchor: anchored(lower, awaiting: true),
+                          awaitingConfirmation: true)
+    }
+}
+
+/// Network time for confirming a wall clock that is ahead of trusted time.
+///
+/// App-side only (never the web filter or the Screen Time extensions).
+/// Asynchronous, never on the main thread's critical path, and it sends no
+/// user data: an ephemeral-session HEAD request with no cookies to two Apple
+/// HTTPS hosts, reading each response's `Date` header.
+enum NetworkTimeConfirmation {
+    static let hosts = [URL(string: "https://www.apple.com/")!, URL(string: "https://www.icloud.com/")!]
+
+    /// The agreed network time, or nil unless every date is present and they
+    /// agree within `TrustedClock.networkAgreement`.
+    static func agreedTime(_ dates: [Date?]) -> Date? {
+        let values = dates.compactMap { $0 }
+        guard values.count == dates.count, values.count >= 2,
+              let first = values.min(), let last = values.max(),
+              last.timeIntervalSince(first) <= TrustedClock.networkAgreement else { return nil }
+        return Date(timeIntervalSince1970: values.map(\.timeIntervalSince1970).reduce(0, +) / Double(values.count))
+    }
+
+    static func parseHTTPDate(_ value: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "GMT")
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter.date(from: value)
+    }
+
+    /// Each date is corrected to the wall clock at the end of the requests,
+    /// using the local elapsed time, so both describe the same instant.
+    static func fetch() async -> (network: Date, wall: Date)? {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 10
+        let session = URLSession(configuration: configuration)
+        defer { session.finishTasksAndInvalidate() }
+        var dates: [Date?] = []
+        for host in hosts {
+            var request = URLRequest(url: host)
+            request.httpMethod = "HEAD"
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            let started = Date()
+            guard let (_, response) = try? await session.data(for: request),
+                  let http = response as? HTTPURLResponse,
+                  let header = http.value(forHTTPHeaderField: "Date"),
+                  let date = parseHTTPDate(header) else { return nil }
+            // The header is whole seconds near the middle of the exchange.
+            dates.append(date.addingTimeInterval(Date().timeIntervalSince(started) / 2))
+        }
+        let end = Date()
+        guard let agreed = agreedTime(dates) else { return nil }
+        return (agreed, end)
     }
 }
 
@@ -292,6 +417,8 @@ final class ClockTamperGuard: @unchecked Sendable {
     private var lastEvaluation = Date.distantPast
     private var lastPersist = Date.distantPast
     private var wasTampered = false
+    private var awaiting = false
+    private var lastConfirmationAttempt = Date.distantPast
     private let logger = Logger(
         subsystem: "com.GabrielPrice.ExecutiveDysfunction.WebFilter",
         category: "clock-guard"
@@ -341,10 +468,49 @@ final class ClockTamperGuard: @unchecked Sendable {
         return offset == 0 ? nil : date.addingTimeInterval(offset)
     }
 
-    func refresh(wall: Date, clock: SystemClockReading, force: Bool) {
+    /// True while trusted time is held on the lower bound after a restart,
+    /// waiting for network time to confirm a wall clock that is ahead.
+    var isAwaitingNetworkConfirmation: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return awaiting
+    }
+
+    /// How far behind the wall clock trusted time is (0 when they agree).
+    var secondsBehindWall: TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        return max(0, -offset)
+    }
+
+    /// The boot identifier this process read; empty when the system would
+    /// not give one (then every launch is judged as a possible new boot).
+    var bootIdentifier: String { SystemClockReading.current().bootIdentifier }
+
+    /// Apps only: confirms a wall clock that is ahead of the lower bound
+    /// against network time, in the background, at most every five minutes.
+    /// Does nothing while wall and trusted time agree.
+    func confirmWithNetworkTimeIfNeeded(now: Date = Date()) {
         lock.lock()
-        let evaluation = TrustedClock.evaluate(wall: wall, clock: clock, anchor: anchor)
+        let due = awaiting && now.timeIntervalSince(lastConfirmationAttempt) >= 300
+        if due { lastConfirmationAttempt = now }
+        lock.unlock()
+        guard due else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            guard let result = await NetworkTimeConfirmation.fetch() else { return }
+            self?.applyNetworkTime(result.network, measuredAt: result.wall)
+        }
+    }
+
+    func applyNetworkTime(_ network: Date, measuredAt wallAtMeasure: Date, wall: Date = Date(), clock: SystemClockReading = .current()) {
+        let corrected = network.addingTimeInterval(wall.timeIntervalSince(wallAtMeasure))
+        refresh(wall: wall, clock: clock, force: true, confirmedNetworkTime: corrected)
+    }
+
+    func refresh(wall: Date, clock: SystemClockReading, force: Bool, confirmedNetworkTime: Date? = nil) {
+        lock.lock()
+        let evaluation = TrustedClock.evaluate(wall: wall, clock: clock, anchor: anchor, confirmedNetworkTime: confirmedNetworkTime)
         anchor = evaluation.anchor
+        let wasAwaiting = awaiting
+        awaiting = evaluation.awaitingConfirmation
         offset = evaluation.tampered ? evaluation.trustedNow.timeIntervalSince(wall) : 0
         lastEvaluation = wall
         let transition = evaluation.tampered != wasTampered
@@ -361,13 +527,15 @@ final class ClockTamperGuard: @unchecked Sendable {
         }
         if transition {
             if evaluation.tampered {
-                logger.fault("clock_tamper_detected offset_seconds=\(Int(offset), privacy: .public) action=enforce-union")
+                logger.fault("clock_tamper_detected offset_seconds=\(Int(offset), privacy: .public) action=enforce-union awaiting_network=\(evaluation.awaitingConfirmation, privacy: .public)")
             } else {
                 logger.notice("clock_tamper_cleared")
             }
             TamperJournal.shared.record(
                 evaluation.tampered ? .clockTamperDetected : .clockTamperCleared,
-                detail: "offset_seconds=\(Int(offset))",
+                detail: "offset_seconds=\(Int(offset))"
+                    + (evaluation.awaitingConfirmation ? " clock ahead after restart; using the lower bound until network time confirms" : "")
+                    + (wasAwaiting && !evaluation.tampered ? " confirmed by network time" : ""),
                 at: evaluation.trustedNow
             )
         }

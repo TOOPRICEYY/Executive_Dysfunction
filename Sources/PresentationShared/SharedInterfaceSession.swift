@@ -46,6 +46,9 @@ final class SharedInterfaceSession: ObservableObject {
     }
     private func iso(_ date: Date) -> String { ISO8601DateFormatter().string(from: date) }
 
+    /// Shown on a commitment trusted time still holds after its wall-clock end.
+    static let heldPastEndSentence = "Still held: this device's clock is ahead of the time Holdfast can prove (after a restart, before network time confirmed it), so this ends later than the time shown, never earlier."
+
     static func readable(_ date: Date) -> String {
         date.formatted(date: .abbreviated, time: .shortened)
     }
@@ -460,6 +463,11 @@ final class SharedInterfaceSession: ObservableObject {
                 value["detail"] = MonitorBudget.notEnforcedDetail(maximum: RuleScheduler.maximumConcurrentActivities)
             }
             #endif
+            // A lockdown on this group that trusted time still holds after its
+            // wall-clock end (the clock is ahead and not yet confirmed).
+            if let until = model.lockdownExpirations[group.id], until <= now, until > CloudTrustedTime.now() {
+                value["detail"] = "\(value["detail"] as? String ?? "") \(Self.heldPastEndSentence)"
+            }
             value["canEdit"] = isUnlocked(group.id)
             value["now"] = nowObject(state, now: now, coveredBy: holder)
             value["onDevice"] = onDevice
@@ -528,6 +536,9 @@ final class SharedInterfaceSession: ObservableObject {
              "changePolicyLabel": r.modificationPolicy.severity, "canRequestEnd": r.state == .active]
             let editable = Self.isEditable(r, now: now)
             value["canEdit"] = editable
+            if r.state == .active, r.plannedEnd <= now, r.plannedEnd > CloudTrustedTime.now() {
+                value["detail"] = Self.heldPastEndSentence
+            }
             if r.state == .active, let policy = model.retreatChangePolicy(for: r.id), policy.requiresAuthorization {
                 value["unlock"] = unlockObject(model.retreatUnlockPhase(for: r.id))
             }

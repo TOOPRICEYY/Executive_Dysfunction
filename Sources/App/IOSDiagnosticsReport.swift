@@ -50,6 +50,7 @@ enum IOSDiagnosticsReport {
 
         var sections: [HoldfastDiagnosticSection] = [
             deviceSection(),
+            TrustedTimeDiagnostics.section(),
             screenTimeSection(
                 authorizationStatus: authorizationStatus,
                 cloudSyncStatus: cloudSyncStatus,

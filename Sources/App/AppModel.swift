@@ -134,6 +134,9 @@ final class AppModel: ObservableObject {
         TamperJournal.shared.install(storage: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard, origin: "ios-app")
         ClockTamperGuard.shared.install(defaults: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard)
         CloudTrustedTime.provider = { ClockTamperGuard.shared.conservativeNow() }
+        // After a restart with the clock ahead of the lower bound, ask network
+        // time in the background; until it answers, commitments run long.
+        ClockTamperGuard.shared.confirmWithNetworkTimeIfNeeded()
         // Publish this iPhone's app-wide protection in the synced document so
         // the Mac resolves "App default" groups to it (never looser than the
         // value it last saw). This iPhone itself keeps resolving them live
@@ -155,7 +158,10 @@ final class AppModel: ObservableObject {
         refreshRetreatLockdowns()
         refreshTimeAllowances()
         retreatBoundaryTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.reconcileRetreatBoundaries() }
+            Task { @MainActor in
+                ClockTamperGuard.shared.confirmWithNetworkTimeIfNeeded()
+                self?.reconcileRetreatBoundaries()
+            }
         }
     }
     private var retreatBoundaryTimer: Timer?
@@ -230,7 +236,7 @@ final class AppModel: ObservableObject {
         let livePhase = Lockdown.phase(
             of: unlockProcess,
             configuration: lockdownConfiguration,
-            at: Date()
+            at: CloudTrustedTime.now()
         )
         if case .unlocked = livePhase { return false }
         return true
@@ -238,11 +244,11 @@ final class AppModel: ObservableObject {
 
     /// The settings-lockdown phase right now, without the bookkeeping
     /// `refreshLockdown` does, so reading it never changes anything.
-    func currentUnlockPhase(now: Date = Date()) -> UnlockPhase {
+    func currentUnlockPhase(now: Date = CloudTrustedTime.now()) -> UnlockPhase {
         Lockdown.phase(of: unlockProcess, configuration: lockdownConfiguration, at: now)
     }
 
-    func refreshLockdown(now: Date = Date()) {
+    func refreshLockdown(now: Date = CloudTrustedTime.now()) {
         let phase = Lockdown.phase(of: unlockProcess, configuration: lockdownConfiguration, at: now)
         switch phase {
         case .cancelled:
@@ -273,7 +279,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Called after the user has typed the commitment passage.
-    func startUnlock(now: Date = Date()) {
+    func startUnlock(now: Date = CloudTrustedTime.now()) {
         guard lockdownConfiguration.isEnabled,
               Lockdown.liveProcess(unlockProcess, configuration: lockdownConfiguration, at: now) == nil
         else { return }
@@ -282,7 +288,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Called after the user has typed a daily confirmation passage.
-    func confirmUnlock(now: Date = Date()) {
+    func confirmUnlock(now: Date = CloudTrustedTime.now()) {
         guard var process = unlockProcess else { return }
         guard case .confirmationDue = Lockdown.phase(
             of: process,
@@ -315,7 +321,7 @@ final class AppModel: ObservableObject {
         rule.lockdownPolicy.configuration(appDefault: lockdownConfiguration)
     }
 
-    func ruleUnlockPhase(for id: UUID, now: Date = Date()) -> UnlockPhase {
+    func ruleUnlockPhase(for id: UUID, now: Date = CloudTrustedTime.now()) -> UnlockPhase {
         guard let rule = rules.first(where: { $0.id == id }) else { return .idle }
         return Lockdown.phase(
             of: ruleUnlockProcesses[id],
@@ -324,7 +330,7 @@ final class AppModel: ObservableObject {
         )
     }
 
-    func isRuleEditingLocked(_ id: UUID, now: Date = Date()) -> Bool {
+    func isRuleEditingLocked(_ id: UUID, now: Date = CloudTrustedTime.now()) -> Bool {
         guard let rule = rules.first(where: { $0.id == id }) else { return false }
         let configuration = ruleLockdownConfiguration(for: rule)
         guard configuration.isEnabled else { return false }
@@ -336,7 +342,7 @@ final class AppModel: ObservableObject {
         return true
     }
 
-    func refreshRuleLockdowns(now: Date = Date()) {
+    func refreshRuleLockdowns(now: Date = CloudTrustedTime.now()) {
         let knownIDs = Set(rules.map(\.id))
         ruleUnlockProcesses = ruleUnlockProcesses.filter { knownIDs.contains($0.key) }
         var phases: [UUID: UnlockPhase] = [:]
@@ -368,7 +374,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func startRuleUnlock(_ id: UUID, now: Date = Date()) {
+    func startRuleUnlock(_ id: UUID, now: Date = CloudTrustedTime.now()) {
         guard let rule = rules.first(where: { $0.id == id }),
               ruleLockdownConfiguration(for: rule).isEnabled,
               Lockdown.liveProcess(ruleUnlockProcesses[id], configuration: ruleLockdownConfiguration(for: rule), at: now) == nil
@@ -378,7 +384,7 @@ final class AppModel: ObservableObject {
         refreshRuleLockdowns(now: now)
     }
 
-    func confirmRuleUnlock(_ id: UUID, now: Date = Date()) {
+    func confirmRuleUnlock(_ id: UUID, now: Date = CloudTrustedTime.now()) {
         guard let rule = rules.first(where: { $0.id == id }),
               var process = ruleUnlockProcesses[id]
         else { return }
@@ -417,7 +423,7 @@ final class AppModel: ObservableObject {
         )
     }
 
-    func retreatUnlockPhase(for id: UUID, now: Date = Date()) -> UnlockPhase {
+    func retreatUnlockPhase(for id: UUID, now: Date = CloudTrustedTime.now()) -> UnlockPhase {
         guard let policy = retreatChangePolicy(for: id) else { return .idle }
         return Lockdown.phase(
             of: retreatUnlockProcesses[id],
@@ -429,7 +435,7 @@ final class AppModel: ObservableObject {
         )
     }
 
-    func refreshRetreatLockdowns(now: Date = Date()) {
+    func refreshRetreatLockdowns(now: Date = CloudTrustedTime.now()) {
         let knownIDs = Set(retreats.filter { $0.state == .active }.map(\.id))
         retreatUnlockProcesses = retreatUnlockProcesses.filter { knownIDs.contains($0.key) }
         var phases: [UUID: UnlockPhase] = [:]
@@ -455,7 +461,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func startRetreatUnlock(_ id: UUID, now: Date = Date()) {
+    func startRetreatUnlock(_ id: UUID, now: Date = CloudTrustedTime.now()) {
         guard let policy = retreatChangePolicy(for: id),
               policy.requiresAuthorization,
               retreatUnlockPhase(for: id, now: now).isIdleOrCancelled
@@ -465,7 +471,7 @@ final class AppModel: ObservableObject {
         refreshRetreatLockdowns(now: now)
     }
 
-    func confirmRetreatUnlock(_ id: UUID, now: Date = Date()) {
+    func confirmRetreatUnlock(_ id: UUID, now: Date = CloudTrustedTime.now()) {
         guard let policy = retreatChangePolicy(for: id),
               var process = retreatUnlockProcesses[id]
         else { return }
