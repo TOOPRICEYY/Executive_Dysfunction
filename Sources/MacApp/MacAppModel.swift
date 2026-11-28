@@ -305,59 +305,6 @@ final class MacAppModel: ObservableObject {
         }
     }
 
-    func save(_ value: CloudRulePreference) {
-        guard !uiPreviewMode else { return }
-        var value = value
-        value.name = value.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.name.isEmpty { value.name = "Focus rule" }
-        value.modifiedAt = Date()
-        do {
-            let document = try store.merge(rules: [value])
-            apply(document)
-            syncStatus = "Synced — awaiting iPhone enforcement"
-            publishDesktopPolicy()
-        } catch {
-            syncStatus = "Sync failed"
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func delete(_ value: CloudRulePreference) {
-        guard !uiPreviewMode else { return }
-        do {
-            let document = try store.merge(tombstones: [.init(id: value.id, modifiedAt: Date())])
-            apply(document)
-            syncStatus = "Deletion proposed to iPhone"
-            publishDesktopPolicy()
-        } catch {
-            syncStatus = "Sync failed"
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func saveActivityGroup(_ value: CloudActivityGroup) {
-        guard !uiPreviewMode else { return }
-        do {
-            var document = try store.load()
-            var group = value
-            group.modifiedAt = Date()
-            group.name = normalizedName(group.name, fallback: "Activity group")
-            if let index = document.activityGroups.firstIndex(where: { $0.id == group.id }) {
-                document.activityGroups[index] = group
-            } else {
-                document.activityGroups.append(group)
-            }
-            document.rebuildLegacyRuleProjection()
-            try store.save(document)
-            apply(document)
-            syncStatus = "Activity Group saved"
-            publishDesktopPolicy()
-        } catch {
-            syncStatus = "Sync failed"
-            errorMessage = error.localizedDescription
-        }
-    }
-
     /// Adds a ready-made Blocking Group (and any Activity Groups it needs).
     /// Purely additive, so it never needs an unlock.
     func installPreset(_ preset: HoldfastPresets.BlockingPreset) {
@@ -502,21 +449,6 @@ final class MacAppModel: ObservableObject {
             retreatUnlockDefaults.set(data, forKey: "lockdown.mac-rule-edits.v1")
         }
         objectWillChange.send()
-    }
-
-    func deleteActivityGroup(_ value: CloudActivityGroup) {
-        guard !uiPreviewMode else { return }
-        do {
-            var document = try store.load()
-            document.deleteActivityGroup(id: value.id)
-            try store.save(document)
-            apply(document)
-            syncStatus = "Activity Group deleted"
-            publishDesktopPolicy()
-        } catch {
-            syncStatus = "Sync failed"
-            errorMessage = error.localizedDescription
-        }
     }
 
     func saveRetreat(
