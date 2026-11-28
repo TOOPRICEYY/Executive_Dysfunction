@@ -75,8 +75,11 @@ final class DeviceActivityMonitorExtension: DeviceActivityMonitor {
         )
     }
 
+    /// A group left off this device is never shielded here, even by a callback
+    /// queued before it was removed.
     private func enabledRule(id: UUID) -> BlockingRule? {
-        SharedConfiguration.loadRules().first { $0.id == id && $0.isEnabled }
+        guard !SharedConfiguration.groupsOffThisDevice.contains(id) else { return nil }
+        return SharedConfiguration.loadRules().first { $0.id == id && $0.isEnabled }
     }
 
     private func endAllowance(ruleID: UUID) {

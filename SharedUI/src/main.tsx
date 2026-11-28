@@ -12,6 +12,7 @@ import {
 } from "./retreat-form.ts";
 import { History } from "./History.tsx";
 import { Settings, readPreference, ThemeSwitch } from "./Settings.tsx";
+import { DeviceSetupDialog } from "./DeviceRules.tsx";
 import { Dashboard, useCompact } from "./Dashboard.tsx";
 import {
   SquaresFour,
@@ -296,6 +297,14 @@ function App({ connection }: { connection: Adapter | null }) {
       r.state === "scheduled" ||
       (r.state === "active" && supports("retreatChanges")));
   const [accessRequestOpen, setAccessRequestOpen] = useState(false);
+  // "Decide later" hides the setup question for this session only.
+  const [deviceSetupLater, setDeviceSetupLater] = useState(false);
+  const deviceSetup =
+    supports("deviceRules") &&
+    snapshot?.deviceRules?.setupPending &&
+    !deviceSetupLater
+      ? snapshot.deviceRules
+      : null;
   const accessRequest = supports("accessRequests")
     ? snapshot?.accessRequest
     : undefined;
@@ -949,6 +958,15 @@ function App({ connection }: { connection: Adapter | null }) {
             )
               setAccessRequestOpen(false);
           }}
+        />
+      )}
+      {deviceSetup && snapshot && !challenge && (
+        <DeviceSetupDialog
+          snapshot={snapshot}
+          rules={deviceSetup}
+          send={request}
+          busy={busy}
+          onLater={() => setDeviceSetupLater(true)}
         />
       )}
       {history && snapshot && (
