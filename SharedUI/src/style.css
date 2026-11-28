@@ -284,52 +284,12 @@
   .sidebar nav[aria-label="Preferences"] {
     border-top: 1px solid var(--line);
   }
-  .enforcement h2 {
-    text-transform: uppercase;
-    font-family: ui-monospace, monospace;
-    font-size: 32px;
-    font-weight: 800;
-  }
-  .enforcement.enforcement-active {
-    background: var(--accent);
-    color: black;
-  }
-  .enforcement-active p {
-    color: #222;
-  }
-  .enforcement-error {
-    border-color: var(--danger);
-  }
-  .enforcement.enforcement-disabled,
-  .enforcement.enforcement-error {
-    background: #ff3b45;
-    color: #fff;
-  }
-  .enforcement-disabled p,
-  .enforcement-error p {
-    color: #fff;
-  }
-  .enforcement-disabled .tag,
-  .enforcement-error .tag {
-    border-color: #ffffff80;
-  }
-  .enforcement .tag {
-    align-self: center;
-    font-family: ui-monospace, monospace;
-    font-weight: 700;
-  }
   .dashboard-columns {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 20px;
     align-items: start;
     margin: 46px 0 24px;
-  }
-  .dashboard-list {
-    background: var(--surface);
-    border: 1px solid var(--line);
-    min-width: 0;
-    min-height: 190px;
   }
   .panel-heading {
     display: flex;
@@ -341,10 +301,6 @@
   }
   .panel-heading h2 {
     font-size: 18px;
-  }
-  .panel-heading button {
-    margin-left: auto;
-    flex-shrink: 0;
   }
   .count-badge {
     display: inline-flex;
@@ -366,74 +322,6 @@
     padding: 20px;
     text-align: center;
     font-weight: 600;
-  }
-  .group-row {
-    border-bottom: 1px solid var(--line);
-  }
-  .group-row:last-child {
-    border-bottom: 0;
-  }
-  .group-row-main {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    text-align: left;
-    padding: 12px 20px;
-    gap: 14px;
-    min-height: 88px;
-    border: 0;
-    background: transparent;
-  }
-  .group-row-copy {
-    display: grid;
-    gap: 4px;
-    min-width: 0;
-    flex: 1;
-  }
-  .group-row-copy strong {
-    font-size: 14px;
-    font-weight: 600;
-  }
-  .group-row-copy > span {
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .group-row-copy small {
-    font-size: 11px;
-    font-weight: 600;
-  }
-  .group-row-copy .group-status-label {
-    color: var(--muted);
-    font-weight: 600;
-  }
-  .group-state-bar {
-    width: 9px;
-    height: 48px;
-    flex-shrink: 0;
-    background: var(--soft);
-  }
-  .status-blocking .group-state-bar,
-  .status-lockdown .group-state-bar {
-    background: var(--accent);
-  }
-  .status-suspended .group-state-bar {
-    background: #ff9500;
-  }
-  .status-allowed .group-state-bar {
-    background: var(--accent);
-    opacity: 0.35;
-  }
-  .group-row.status-suspended {
-    border-top: 0;
-  }
-  .policy-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-family: ui-monospace, monospace;
-    font-weight: 700;
-    font-size: 10px;
-    flex-shrink: 0;
   }
   .row-chevron {
     color: var(--muted);
@@ -485,26 +373,6 @@
   }
   .group-search {
     padding: 16px;
-  }
-  .retreat-row {
-    display: grid;
-    gap: 6px;
-    width: 100%;
-    text-align: left;
-    padding: 20px;
-    border: 0;
-    border-bottom: 1px solid var(--line);
-  }
-  .retreat-row strong {
-    font-size: 16px;
-  }
-  .retreat-row > span:not(.tag) {
-    color: var(--muted);
-    font-size: 12px;
-  }
-  .retreat-row .tag {
-    justify-self: start;
-    margin-top: 8px;
   }
   .dashboard-actions {
     display: flex;
@@ -597,10 +465,6 @@
     top: 0;
     background: var(--ink);
   }
-  .schedule-panel .schedule-legend {
-    font-size: 11px;
-    margin-top: 14px;
-  }
   .period-control select {
     min-height: 32px;
     font-size: 12px;
@@ -609,17 +473,6 @@
   .bypass-panel .section-heading {
     align-items: center;
     margin-bottom: 8px;
-  }
-  .bypass-panel .bypass-grid {
-    margin: 16px 0;
-    gap: 12px;
-  }
-  .bypass-panel .count-card {
-    gap: 4px;
-    padding: 12px;
-  }
-  .bypass-panel .count-card strong {
-    font-size: 26px;
   }
   .passage canvas {
     display: block;
@@ -656,14 +509,6 @@
     margin: 0 18px 18px;
     border-bottom: 1px solid var(--line);
   }
-  .wordmark span {
-    display: block;
-    font-size: 12px;
-    font-weight: 400;
-    color: var(--muted);
-    letter-spacing: 0;
-    margin-top: 6px;
-  }
   nav {
     display: grid;
     gap: 0;
@@ -686,22 +531,6 @@
     background: var(--accent);
     color: var(--on-accent);
   }
-  .device-label {
-    margin-top: auto;
-    color: var(--muted);
-    font-size: 10px;
-    font-family: ui-monospace, monospace;
-    padding: 12px;
-    margin-inline: 18px;
-    margin-bottom: 14px;
-    border: 1px solid var(--line);
-    text-transform: uppercase;
-  }
-  .device-label span {
-    display: block;
-    text-transform: none;
-    margin-top: 5px;
-  }
   main {
     width: 100%;
     padding: 28px;
@@ -712,8 +541,6 @@
   .page-heading,
   .section-heading,
   .list-row,
-  .card-bottom,
-  .enforcement,
   .time-row {
     display: flex;
     align-items: center;
@@ -724,12 +551,6 @@
     margin-bottom: 24px;
     padding-bottom: 16px;
     border-bottom: 2px solid var(--line);
-  }
-  .eyebrow {
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.12em;
-    margin-bottom: 9px;
   }
   .panel {
     background: var(--surface);
@@ -751,115 +572,13 @@
   .section-heading button {
     flex-shrink: 0;
   }
-  .panel > .section-heading,
-  .group-card .section-heading {
+  .panel > .section-heading {
     margin-top: 0;
-  }
-  .enforcement {
-    border: 2px solid var(--line);
-    min-height: 82px;
-  }
-  .enforcement > div:first-child {
-    display: flex;
-    flex: 1;
-    align-items: center;
-    justify-content: space-between;
-    gap: 24px;
-  }
-  .enforcement > div:first-child p {
-    margin: 0;
-    max-width: 48%;
-    font-size: 11px;
-  }
-  .enforcement h2 {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  .state-dot {
-    width: 9px;
-    height: 9px;
-    background: var(--muted);
-    border-radius: 50%;
-    flex-shrink: 0;
-  }
-  .state-dot.active {
-    background: var(--accent);
-  }
-  .state-dot.error {
-    background: var(--danger);
-  }
-  .tag {
-    display: inline-block;
-    padding: 4px 8px;
-    border: 1px solid var(--line);
-    font-size: 11px;
-    font-weight: 650;
-    letter-spacing: 0.035em;
-    text-transform: uppercase;
-    white-space: normal;
-  }
-  .group-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr));
-    gap: 20px;
-  }
-  .group-card {
-    min-width: 0;
-    margin: 0;
-  }
-  .group-card .section-heading {
-    gap: 12px;
-    flex-wrap: wrap;
-    margin-bottom: 14px;
-  }
-  .group-detail {
-    font-size: 13px;
-    min-height: 40px;
-  }
-  .status-suspended {
-    border-top: 3px solid var(--accent);
-  }
-  .schedule-strip {
-    display: grid;
-    grid-template-columns: repeat(7, minmax(0, 1fr));
-    gap: 6px;
-    margin-top: 22px;
-  }
-  .schedule-strip span {
-    color: var(--muted);
-    font-size: 10px;
-  }
-  .day-track {
-    position: relative;
-    height: 8px;
-    background: var(--soft);
-    margin-top: 5px;
-    overflow: hidden;
-  }
-  .day-track i {
-    position: absolute;
-    height: 100%;
-    background: var(--accent);
-  }
-  .card-bottom {
-    margin-top: 24px;
-    padding-top: 18px;
-    border-top: 1px solid var(--line);
-    flex-wrap: wrap;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .card-bottom button {
-    font-size: 12px;
   }
   .actions {
     display: flex;
     gap: 8px;
     flex-wrap: wrap;
-  }
-  .group-grid + .panel {
-    margin-top: 30px;
   }
   .list-row {
     padding: 18px 0;
@@ -869,34 +588,6 @@
   .list-row p {
     font-size: 13px;
   }
-  .sync-note {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
-    color: var(--muted);
-    font-size: 13px;
-    margin: 30px 0;
-  }
-  .bypass-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-    gap: 14px;
-  }
-  .count-card {
-    display: flex;
-    align-items: flex-start;
-    text-align: left;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .count-card strong {
-    font-size: 32px;
-    font-weight: 550;
-  }
-  .count-card span:last-child {
-    color: var(--muted);
-    font-size: 12px;
-  }
   .primary {
     background: var(--accent);
     color: var(--on-accent);
@@ -905,10 +596,6 @@
   .primary:hover:not(:disabled) {
     background: var(--accent);
     filter: brightness(1.08);
-  }
-  .quiet {
-    background: transparent;
-    font-size: 13px;
   }
   .banner {
     padding: 16px 18px;
@@ -930,29 +617,12 @@
     border-left-color: var(--warning);
     color: var(--warning);
   }
-  .preview {
-    font-size: 12px;
-  }
-  .empty {
-    padding: 50px 28px;
-    text-align: center;
-    border: 1px dashed var(--line);
-    margin: 24px 0;
-  }
-  .empty p {
-    margin-top: 10px;
-  }
   .settings {
     display: grid;
     gap: 20px;
   }
   .settings label {
     max-width: 360px;
-  }
-  footer {
-    margin-top: 48px;
-    color: var(--muted);
-    font-size: 11px;
   }
   dialog {
     padding: 0;
@@ -996,18 +666,6 @@
   .dialog-content .banner {
     margin: 0;
   }
-  .summary > span {
-    font-size: 12px;
-    margin-right: 12px;
-  }
-  .summary {
-    border-bottom: 1px solid var(--line);
-    padding-bottom: 12px;
-  }
-  .summary ul {
-    font-size: 13px;
-    padding-left: 20px;
-  }
   .dialog-actions {
     display: flex;
     gap: 12px;
@@ -1034,10 +692,6 @@
   .number-field input {
     width: 100px;
     flex-shrink: 0;
-  }
-  .window-editor {
-    border-top: 1px solid var(--line);
-    padding-top: 18px;
   }
   .weekdays {
     display: flex;
@@ -1137,62 +791,6 @@
     grid-template-rows: minmax(0, 1fr);
   }
 
-  /* Sidebar enforcement status (MacEnforcementStatusMenu). */
-  .sidebar .device-label {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    text-align: left;
-    margin: auto 18px 14px;
-    padding: 12px;
-    min-height: 0;
-    background: var(--bg);
-    border: 1px solid var(--line);
-    font: 700 10px var(--mono);
-    text-transform: uppercase;
-    color: var(--ink);
-  }
-  .device-label > i {
-    width: 9px;
-    height: 9px;
-    border-radius: 50%;
-    background: var(--muted);
-    flex-shrink: 0;
-  }
-  .device-label.tone-active > i {
-    background: var(--accent);
-  }
-  .device-label.tone-disabled > i {
-    background: var(--orange);
-  }
-  .device-label.tone-error,
-  .device-label.tone-unknown {
-    border-color: var(--danger);
-  }
-  .device-label.tone-error > i,
-  .device-label.tone-unknown > i {
-    background: #ff3b30;
-  }
-  .device-label > span {
-    flex: 1;
-    min-width: 0;
-  }
-  .device-label strong,
-  .device-label span span {
-    display: block;
-  }
-  .device-label strong {
-    text-transform: uppercase;
-  }
-  .device-label span span {
-    margin-top: 3px;
-    color: var(--muted);
-    font-weight: 500;
-  }
-  .device-label svg {
-    color: var(--muted);
-  }
-
   /* Header: the answer to "what is happening right now?" */
   .now-header {
     padding-bottom: 16px;
@@ -1236,31 +834,6 @@
     letter-spacing: -1.2px;
     text-transform: uppercase;
     color: inherit;
-  }
-  .status-badges {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-  }
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    height: 28px;
-    padding: 0 10px;
-    border: 1px solid color-mix(in srgb, currentColor 60%, transparent);
-    background: color-mix(in srgb, currentColor 12%, transparent);
-    font: 900 10px var(--mono);
-    text-transform: uppercase;
-    white-space: nowrap;
-  }
-  .badge.truncate {
-    display: inline-block;
-    line-height: 26px;
-    max-width: 260px;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
   .banner-button {
     min-height: 40px;
@@ -1344,52 +917,22 @@
   .diagnostic-findings .severity-critical strong {
     color: var(--danger, #b3261e);
   }
-  .status-banner.compact .status-main {
+  .compact .status-banner .status-main {
     min-height: 0;
     padding: 10px 12px;
   }
-  .status-banner.compact h2 {
+  .compact .status-banner h2 {
     font-size: 17px;
     letter-spacing: -0.4px;
     flex-basis: 100%;
   }
-  .status-banner.compact .status-badges {
-    justify-content: flex-start;
-  }
-  .status-banner.compact .banner-cta {
+  .compact .status-banner .banner-cta {
     flex-basis: 100%;
   }
-  .status-banner.compact .banner-button {
+  .compact .status-banner .banner-button {
     min-height: 28px;
     padding: 4px 10px;
     font-size: 10px;
-  }
-
-  /* Lockdown (MacLockdownStatusView). */
-  .lockdown-panel {
-    padding: 20px;
-  }
-  .lockdown-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-  }
-  .lockdown-head h2 {
-    font: 900 15px var(--mono);
-    text-transform: uppercase;
-  }
-  .lockdown-item {
-    margin-top: 14px;
-    padding: 14px;
-    background: var(--soft);
-    display: grid;
-    gap: 6px;
-    font-family: var(--mono);
-  }
-  .lockdown-item span {
-    color: var(--muted);
-    font-size: 12px;
   }
 
   /* Object panels and rows. */
@@ -1500,9 +1043,6 @@
     font-weight: 600;
     color: var(--ink);
   }
-  .row-badge.allowance {
-    color: var(--accent-ink);
-  }
   .row-copy small {
     font-size: 11px;
     font-weight: 700;
@@ -1525,30 +1065,6 @@
     font-size: 13px;
     padding: 0 14px;
     text-align: left;
-  }
-  .slim-row {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-height: 44px;
-    padding: 0 12px;
-    border: 1px solid var(--line);
-    background: var(--surface);
-    font-size: 13px;
-    font-weight: 600;
-    text-align: left;
-  }
-  .slim-row span {
-    flex: 1;
-  }
-  .slim-row em {
-    font-style: normal;
-    font-weight: 700;
-    color: var(--accent-ink);
-  }
-  .slim-row svg:last-child {
-    color: var(--muted);
   }
 
   /* Presets (PresetStartGrid). */
@@ -1632,18 +1148,12 @@
   }
 
   /* Schedule lanes (ScheduleLanesView). */
-  .schedule-panel {
-    padding: 20px;
-  }
   .schedule-head {
     display: flex;
     align-items: baseline;
     justify-content: space-between;
     gap: 12px;
     margin-bottom: 10px;
-  }
-  .schedule-head h2 {
-    font-size: 17px;
   }
   .schedule-now {
     font-size: 11px;
@@ -1841,21 +1351,11 @@
   .collapse-body > .link {
     margin-top: 8px;
   }
-  .sync-footer {
-    text-align: center;
-    font-size: 11px;
-    margin-top: 4px;
-  }
 
   /* Editor (MacBlockingGroupEditor). */
   .editor fieldset {
     border: 0;
     padding: 0;
-  }
-  .editor-intro {
-    font-size: 12px;
-    font-weight: 500;
-    margin-top: -8px;
   }
   .editor-section {
     background: var(--surface);
@@ -2108,13 +1608,6 @@
   }
   .dialog-actions {
     align-items: center;
-  }
-  .action-note {
-    margin-right: auto;
-    font-size: 11px;
-    font-weight: 700;
-    color: var(--muted);
-    text-transform: uppercase;
   }
 
   /* Editor sections: on a phone each collapses to its title and summary. */
@@ -2469,9 +1962,10 @@
     .compact .preset-start {
       padding: 12px;
     }
-    .compact .schedule-panel {
-      padding: 12px;
-      margin-bottom: 12px;
+    .compact .schedule-panel,
+    .compact .bypass-panel,
+    .compact .device-panel {
+      margin: 0 0 12px;
     }
     .compact .lanes {
       --label: 104px;
@@ -2482,15 +1976,9 @@
     .compact .collapse-body {
       padding: 0 12px 12px;
     }
-    .compact .bypass-panel {
-      margin-bottom: 8px;
-    }
     .compact .bypass-toolbar {
       flex-direction: column;
       align-items: stretch;
-    }
-    .compact footer {
-      display: none;
     }
     .compact .tab-bar {
       display: block;
@@ -2541,9 +2029,6 @@
     .dialog-actions {
       flex-wrap: wrap;
     }
-    .action-note {
-      display: none;
-    }
     .lock-card {
       flex-wrap: wrap;
     }
@@ -2586,10 +2071,6 @@
       font-size: 25px;
       margin: 0;
       border: 0;
-    }
-    .wordmark span,
-    .device-label {
-      display: none;
     }
     nav {
       display: flex;
@@ -2671,15 +2152,6 @@
     .panel-heading h2 {
       font-size: 18px;
     }
-    .group-row-main {
-      padding: 12px 14px;
-      gap: 10px;
-    }
-    .policy-chip {
-      max-width: 76px;
-      padding: 4px;
-      font-size: 9px;
-    }
     .row-chevron {
       display: none;
     }
@@ -2694,9 +2166,6 @@
     .schedule-days button {
       min-width: 42px;
       padding: 6px;
-    }
-    .enforcement h2 {
-      font-size: 23px;
     }
     .sidebar {
       padding-inline: 16px;
@@ -2719,19 +2188,6 @@
     .section-heading {
       flex-wrap: wrap;
       gap: 12px;
-    }
-    .enforcement {
-      align-items: flex-start;
-      flex-direction: column;
-      gap: 14px;
-    }
-    .enforcement > div:first-child {
-      display: block;
-    }
-    .enforcement > div:first-child p {
-      max-width: none;
-      margin-top: 10px;
-      font-size: 13px;
     }
     dialog {
       width: 100%;
@@ -2771,24 +2227,12 @@
     .list-row {
       align-items: flex-start;
     }
-    .bypass-grid {
-      grid-template-columns: 1fr;
-    }
   }
   @media (prefers-reduced-motion: reduce) {
     *,
     *::before,
     *::after {
       scroll-behavior: auto !important;
-    }
-  }
-  @media (forced-colors: active) {
-    .day-track {
-      border: 1px solid CanvasText;
-    }
-    .day-track i {
-      background: Highlight;
-      forced-color-adjust: none;
     }
   }
 }
