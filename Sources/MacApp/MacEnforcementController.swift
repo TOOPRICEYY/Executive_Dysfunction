@@ -331,7 +331,7 @@ final class MacEnforcementController: NSObject, ObservableObject {
     /// single progress/restart message while deactivation is outstanding.
     private(set) var isRemoving = false
     var isProviderStartupTransitionInProgress: Bool {
-        if startupWatchdogAttempt != nil || deferredStartupWatchdogAttempt != nil {
+        if startupWatchdogAttempt != nil {
             return true
         }
         switch status {
@@ -453,7 +453,6 @@ final class MacEnforcementController: NSObject, ObservableObject {
     /// the Network Extension preference early.
     private var activationPropertiesRetryTask: Task<Void, Never>?
     private var activationPropertiesRetryGeneration: UInt64?
-    private var deferredStartupWatchdogAttempt: MacFilterStartupWatchdogAttempt?
     private var startupWatchdogAttempt: MacFilterStartupWatchdogAttempt?
     private var startupWatchdogTask: Task<Void, Never>?
     /// Domain retry guards are prepared while the old configuration is still
@@ -518,16 +517,69 @@ final class MacEnforcementController: NSObject, ObservableObject {
         activationSafetyReason = requiresRestartForActivationSafety
             ? activationSafetyRecord?.reason
             : nil
-        if forcedDisable, !defaults.bool(forKey: Self.blockingDisabledKey) {
-            // A launch argument turned an enabled filter off with no passage.
-            TamperJournal.shared.record(.safetyDisable, detail: "launch-argument-disable")
+        // Only the protected ledger can keep blocking off across a launch.
+        // The plist flag is a mirror for diagnostics; found on its own it is
+        // tampering (see DesktopDisableIntentGate.resolveLaunch).
+        let ledger = MacLockLedger.shared
+        let launchNow = Date()
+        let launchClock = SystemClockReading.current()
+        let storedIntent = DesktopDisableIntentGate.load(from: ledger)
+        let resolution = DesktopDisableIntentGate.resolveLaunch(
+            intent: storedIntent,
+            plistSaysDisabled: defaults.bool(forKey: Self.blockingDisabledKey),
+            alreadyMigrated: ledger.data(forKey: DesktopDisableIntentGate.migratedKey) != nil,
+            at: launchNow,
+            clock: launchClock
+        )
+        ledger.set(Data([1]), forKey: DesktopDisableIntentGate.migratedKey)
+        var intent = resolution.intent
+        if resolution.ignoredPlistFlag {
+            TamperJournal.shared.record(.localStateEdited, detail: "blocking-disabled flag found only in preferences; ignored", at: launchNow)
+            defaults.set(false, forKey: Self.blockingDisabledKey)
         }
-        isBlockingDisabled = forcedDisable
-            || defaults.bool(forKey: Self.blockingDisabledKey)
-            || requiresRestartForActivationSafety
-        if forcedDisable || requiresRestartForActivationSafety {
-            defaults.set(true, forKey: Self.blockingDisabledKey)
+        if resolution.migratedLegacyFlag {
+            DesktopDiagnosticTrace.record(component: "enforcement", event: "disable_intent_migrated", fields: [:])
         }
+        if forcedDisable {
+            // A launch argument is a safety valve, not an off switch: it
+            // pauses blocking for the same time box as a passage pause while
+            // something holds, is journaled, is counted as a bypass and counts
+            // as a use for the passage growth.
+            let pause = DesktopDisableIntent.timeBoxed(
+                DesktopBlockingDisableGate.timeBoxedPause,
+                source: forcedUnsafeDisable ? "launch-argument-unsafe" : "launch-argument",
+                at: launchNow, clock: launchClock
+            )
+            intent = intent.map { DesktopDisableIntentGate.combine(existing: $0, new: pause, overridesPause: false) } ?? pause
+            Self.recordTemporaryDisableBypass(source: pause.source,
+                minutes: Int(DesktopBlockingDisableGate.timeBoxedPause / 60), at: launchNow)
+        }
+        if requiresRestartForActivationSafety, let record = activationSafetyRecord {
+            let foreign = DesktopActivationLatchMirror.isForeign(record, ledger: ledger) && !forcedUnsafeDisable
+            if foreign {
+                // Honoured, because connectivity comes first, but a latch this
+                // controller did not write is recorded like any other bypass.
+                TamperJournal.shared.record(.localStateEdited,
+                    detail: "activation safety latch not written by Holdfast; honoured until restart reason=\(record.reason)", at: launchNow)
+                BypassHistoryStore.record([BypassEvent.emergencyDisable(at: launchNow, recoveryWarningLive: true,
+                    label: "All web blocks (safety latch set outside Holdfast)")], defaults: .standard, at: launchNow)
+            }
+            if intent == nil {
+                // Keep the off state past a restart only for a latch this
+                // controller wrote; a foreign one gets a pause, so it ends.
+                intent = resolution.rearmNow ? storedIntent
+                    : foreign ? .timeBoxed(DesktopBlockingDisableGate.timeBoxedPause, source: "foreign-safety-latch", at: launchNow, clock: launchClock)
+                    : .persistent(source: "activation-safety-latch", at: launchNow, clock: launchClock)
+            }
+        }
+        if resolution.rearmNow, !requiresRestartForActivationSafety {
+            TamperJournal.shared.record(.filterReenabledAutomatically,
+                detail: "pause ended while Holdfast was not running source=\(storedIntent?.source ?? "unknown")", at: launchNow)
+        }
+        DesktopDisableIntentGate.save(intent, to: ledger)
+        let launchDisabled = intent != nil || requiresRestartForActivationSafety
+        isBlockingDisabled = launchDisabled
+        defaults.set(launchDisabled, forKey: Self.blockingDisabledKey)
         super.init()
         DesktopDiagnosticTrace.record(
             component: "enforcement",
@@ -644,7 +696,7 @@ final class MacEnforcementController: NSObject, ObservableObject {
               !activationSafetyRequiresRestart,
               lateEnableQuarantineAllowsEnabledPreference else {
             isBlockingDisabled = true
-            UserDefaults.standard.set(true, forKey: Self.blockingDisabledKey)
+            recordSafetyDisabledIntent("enable-suppressed-safety")
             status = .disabled
             deliveryError = isResettingEnforcement
                 ? "The safe enforcement reset is still running. Blocking remains disabled."
@@ -677,7 +729,7 @@ final class MacEnforcementController: NSObject, ObservableObject {
         invalidateVerifiedActivation(reason: "install-requested")
         isRemoving = false
         isBlockingDisabled = false
-        UserDefaults.standard.set(false, forKey: Self.blockingDisabledKey)
+        clearDisabledIntent()
         DesktopDiagnosticTrace.record(
             component: "enforcement",
             event: "enable_requested",
@@ -729,12 +781,21 @@ final class MacEnforcementController: NSObject, ObservableObject {
 
     func disableBlockingImmediately(
         trigger: String = "manual-emergency-disable",
-        requireRestartBeforeReenable: Bool = false
+        requireRestartBeforeReenable: Bool = false,
+        pauseFor pause: TimeInterval? = nil
     ) {
         // Every turn-off that did not come through the passage is journaled, so
         // a safety path (or a first-enable cancel) is never a silent off switch.
         if !isBlockingDisabled, trigger != Self.passageDisableTrigger {
             TamperJournal.shared.record(.safetyDisable, detail: trigger)
+        }
+        // The off state is recorded in the protected ledger before anything
+        // else, so it survives a relaunch exactly as decided here.
+        if let pause {
+            recordDisabledIntent(.timeBoxed(pause, source: trigger, at: Date(), clock: .current()))
+        } else {
+            recordDisabledIntent(.persistent(source: trigger, at: Date(), clock: .current()),
+                                 overridesPause: trigger == Self.passageDisableTrigger)
         }
         if isResettingEnforcement,
            let attemptIdentifier = sameBootResetAttemptIdentifier {
@@ -764,7 +825,6 @@ final class MacEnforcementController: NSObject, ObservableObject {
         cancelStartupWatchdog(reason: trigger)
         invalidateVerifiedActivation(reason: trigger)
         isBlockingDisabled = true
-        UserDefaults.standard.set(true, forKey: Self.blockingDisabledKey)
         DesktopDiagnosticTrace.record(
             component: "enforcement",
             event: "disable_requested",
@@ -812,7 +872,7 @@ final class MacEnforcementController: NSObject, ObservableObject {
         activationSafetyReason = reason
         hasPersistedActivationAttempt = false
         isBlockingDisabled = true
-        UserDefaults.standard.set(true, forKey: Self.blockingDisabledKey)
+        recordSafetyDisabledIntent("activation-safety-latch:\(reason)")
         MacEnforcementLog.lifecycle.fault(
             "Network Extension activation safety interlock set reason=\(reason, privacy: .public) action=remain-disabled-until-restart-or-proven-reset"
         )
@@ -849,7 +909,7 @@ final class MacEnforcementController: NSObject, ObservableObject {
         sameBootResetState = nil
         isResettingEnforcement = true
         isBlockingDisabled = true
-        UserDefaults.standard.set(true, forKey: Self.blockingDisabledKey)
+        recordSafetyDisabledIntent("controller-safety")
         status = .disabling
         deliveryError = nil
         enforcementResetStatus = "Waiting for earlier Network Extension operations to settle…"
@@ -1678,7 +1738,7 @@ final class MacEnforcementController: NSObject, ObservableObject {
         // transaction to begin; an external verifier can therefore never see a
         // cleared latch without the receipt and disabled intent that authorize it.
         let defaults = UserDefaults.standard
-        defaults.set(true, forKey: Self.blockingDisabledKey)
+        recordSafetyDisabledIntent("same-boot-reset")
         guard Self.persistSameBootResetReceipt(
             attemptIdentifier: attemptIdentifier,
             bootSessionIdentifier: authorization.bootSessionIdentifier,
@@ -1707,7 +1767,7 @@ final class MacEnforcementController: NSObject, ObservableObject {
                 ),
                 defaults: defaults
             )
-            defaults.set(true, forKey: Self.blockingDisabledKey)
+            recordSafetyDisabledIntent("same-boot-reset")
             _ = defaults.synchronize()
             failSameBootReset(
                 attemptIdentifier: attemptIdentifier,
@@ -1758,7 +1818,7 @@ final class MacEnforcementController: NSObject, ObservableObject {
         cancelSameBootResetWork()
         isResettingEnforcement = false
         isBlockingDisabled = true
-        UserDefaults.standard.set(true, forKey: Self.blockingDisabledKey)
+        recordSafetyDisabledIntent("controller-safety")
         status = .disabled
         enforcementResetStatus = message
         MacEnforcementLog.sameBootReset.error(
@@ -2159,9 +2219,13 @@ final class MacEnforcementController: NSObject, ObservableObject {
     /// Removes the installed Network Extension after the user enters the fixed
     /// eighty-word acknowledgement. Unlike a rule-lock delay, this escape hatch
     /// stays available while filtering is already disabled or unhealthy.
+    /// The caller (`MacAppModel`) has already checked
+    /// `DesktopEnforcementActionGate` allows the immediate path.
     @discardableResult
     func removeNetworkExtension(
-        passage: String
+        passage: String,
+        challenge: DesktopNetworkExtensionRemovalChallenge,
+        now: Date = Date()
     ) -> DesktopNetworkExtensionRemovalGate.Validation {
         guard !isRemoving else {
             MacEnforcementLog.lifecycle.notice(
@@ -2169,16 +2233,16 @@ final class MacEnforcementController: NSObject, ObservableObject {
             )
             return .authorized
         }
-        let validation = DesktopNetworkExtensionRemovalGate.validate(typedPassage: passage)
+        let validation = DesktopNetworkExtensionRemovalGate.validate(typedPassage: passage, challenge: challenge, at: now)
         guard validation == .authorized else {
             MacEnforcementLog.lifecycle.error(
-                "System-extension removal rejected reason=passage-mismatch expectedWords=\(DesktopNetworkExtensionRemovalGate.requiredWordCount, privacy: .public)"
+                "System-extension removal rejected reason=\(validation.rawValue, privacy: .public) expectedWords=\(DesktopNetworkExtensionRemovalGate.passageWordCount, privacy: .public)"
             )
             return validation
         }
 
         MacEnforcementLog.lifecycle.notice(
-            "System-extension removal authorized method=fixed-passage words=\(DesktopNetworkExtensionRemovalGate.requiredWordCount, privacy: .public) action=disable-then-deactivate"
+            "System-extension removal authorized method=generated-passage words=\(DesktopNetworkExtensionRemovalGate.passageWordCount, privacy: .public) action=disable-then-deactivate"
         )
         beginAuthorizedRemoval()
         return .authorized
@@ -2190,15 +2254,22 @@ final class MacEnforcementController: NSObject, ObservableObject {
     /// If a request is already pending, the existing one stands. Re-requesting
     /// must not restart anything, or the wait could be reset to dodge an
     /// expiring window — and it must not re-roll the passage for a shorter one.
+    /// `terms` come from everything that holds this Mac (the app adds running
+    /// Retreats to the policy); without them, the policy's locked rules decide.
+    /// A request whose confirmation window closed unused is replaced.
     @discardableResult
-    func beginRemoval() -> DesktopRemovalGate.State {
-        if removalStore.load() == nil {
-            let request = DesktopRemovalGate.makeRequest(for: latestPolicy)
+    func beginRemoval(terms: DesktopRemovalGate.Terms? = nil) -> DesktopRemovalGate.State {
+        let existing = removalStore.load()
+        if existing == nil || DesktopRemovalGate.state(for: existing) == .expired {
+            let request = DesktopRemovalGate.makeRequest(terms: terms ?? DesktopRemovalGate.terms(for: latestPolicy))
             try? removalStore.save(request)
         }
         refreshRemovalState()
         return removalState
     }
+
+    /// The pending request, for showing its dates.
+    var pendingRemovalRequest: DesktopRemovalRequest? { removalStore.load() }
 
     /// Always available, at any point in the wait. The delay exists to slow an
     /// impulse down, not to trap the user, and an easy cancel is what makes the
@@ -2246,7 +2317,7 @@ final class MacEnforcementController: NSObject, ObservableObject {
         invalidateVerifiedActivation(reason: "authorized-removal")
         status = .disabling
         isBlockingDisabled = true
-        UserDefaults.standard.set(true, forKey: Self.blockingDisabledKey)
+        recordSafetyDisabledIntent("controller-safety")
         pendingActivationTrigger = nil
         activationRequestGeneration = nil
         pendingDeactivationAfterDisable = true
@@ -2278,6 +2349,79 @@ final class MacEnforcementController: NSObject, ObservableObject {
 
     func refreshRemovalState() {
         removalState = DesktopRemovalGate.state(for: removalStore.load())
+    }
+
+    // MARK: - Disabled intent and time-boxed pauses
+
+    /// Why blocking is off, from the protected ledger. Nil while enforcing.
+    var disableIntent: DesktopDisableIntent? {
+        DesktopDisableIntentGate.load(from: MacLockLedger.shared)
+    }
+
+    /// When a time-boxed pause ends, or nil when blocking is not paused that way.
+    var temporaryDisableEndsAt: Date? {
+        guard isBlockingDisabled, let intent = disableIntent else { return nil }
+        return DesktopDisableIntentGate.rearmDisplayDate(intent, at: Date(), clock: .current())
+    }
+
+    private func recordDisabledIntent(_ intent: DesktopDisableIntent, overridesPause: Bool = false) {
+        let ledger = MacLockLedger.shared
+        let next = DesktopDisableIntentGate.combine(
+            existing: DesktopDisableIntentGate.load(from: ledger), new: intent, overridesPause: overridesPause)
+        DesktopDisableIntentGate.save(next, to: ledger)
+        // Mirror for shell diagnostics; never read back as authority.
+        UserDefaults.standard.set(true, forKey: Self.blockingDisabledKey)
+    }
+
+    /// A disable this controller makes for connectivity safety. It never
+    /// shortens or replaces a pause that is already recorded.
+    private func recordSafetyDisabledIntent(_ source: String) {
+        recordDisabledIntent(.persistent(source: source, at: Date(), clock: .current()))
+    }
+
+    private func clearDisabledIntent() {
+        DesktopDisableIntentGate.save(nil, to: MacLockLedger.shared)
+        UserDefaults.standard.set(false, forKey: Self.blockingDisabledKey)
+    }
+
+    fileprivate static func recordTemporaryDisableBypass(source: String, minutes: Int, at now: Date) {
+        DesktopDisablePassageGrowth.recordUse(ledger: MacLockLedger.shared, at: now)
+        TamperJournal.shared.record(.temporaryDisable, detail: "source=\(source) rearms_in_minutes=\(minutes)", at: now)
+        BypassHistoryStore.record([BypassEvent.emergencyDisable(at: now, recoveryWarningLive: false, minutes: minutes,
+            label: "All web blocks (paused \(minutes) min: \(source))")], defaults: .standard, at: now)
+    }
+
+    /// A safety valve that is not the passage (a launch option, the smoke
+    /// test's recovery paths): blocking pauses for the time box and re-arms,
+    /// journaled and counted as a bypass. With `requireRestartBeforeReenable`
+    /// the controller's activation latch is also set, exactly as before, so
+    /// re-arming then waits for a restart or a proven reset as well.
+    func disableBlockingTemporarily(trigger: String, requireRestartBeforeReenable: Bool = false) {
+        let pause = DesktopBlockingDisableGate.timeBoxedPause
+        Self.recordTemporaryDisableBypass(source: trigger, minutes: Int(pause / 60), at: Date())
+        disableBlockingImmediately(trigger: trigger, requireRestartBeforeReenable: requireRestartBeforeReenable, pauseFor: pause)
+    }
+
+    /// The passage pause while something with a wait holds this Mac. The
+    /// caller records the bypass event and journal entry.
+    func pauseBlockingWithPassage(for duration: TimeInterval) {
+        disableBlockingImmediately(trigger: Self.passageDisableTrigger, pauseFor: duration)
+    }
+
+    /// Turns blocking back on when a time-boxed pause has run out. Called at
+    /// launch and every few seconds by the app. Never overrides the activation
+    /// safety latch, a removal or a reset in progress: re-arming is an ordinary
+    /// enable with every one of its interlocks.
+    @discardableResult
+    func rearmTemporaryDisableIfDue(now: Date = Date()) -> Bool {
+        guard isBlockingDisabled, !isRemoving, !isResettingEnforcement, !activationSafetyRequiresRestart,
+              !isBreakGlassRemovalInFlight,
+              let intent = disableIntent, intent.kind == .timeBoxed,
+              DesktopDisableIntentGate.isExpired(intent, at: now, clock: .current()) else { return false }
+        TamperJournal.shared.record(.filterReenabledAutomatically, detail: "pause ended source=\(intent.source)", at: now)
+        DesktopDiagnosticTrace.record(component: "enforcement", event: "temporary_disable_rearmed", fields: ["source": intent.source])
+        install()
+        return !isBlockingDisabled
     }
 
     /// What the current rules would demand of an uninstall, for display before
@@ -4246,9 +4390,11 @@ final class MacEnforcementController: NSObject, ObservableObject {
             forKey: activationSafetyTriggeredAtKey
         )
         defaults.set(record.reason, forKey: activationSafetyReasonKey)
+        DesktopActivationLatchMirror.save(record, to: MacLockLedger.shared)
     }
 
     private static func clearActivationSafetyRecord(defaults: UserDefaults) {
+        DesktopActivationLatchMirror.save(nil, to: MacLockLedger.shared)
         defaults.removeObject(forKey: activationSafetyBootSessionKey)
         defaults.removeObject(forKey: activationSafetyBootTimeKey)
         defaults.removeObject(forKey: activationSafetyTriggeredAtKey)
@@ -4309,15 +4455,6 @@ final class MacEnforcementController: NSObject, ObservableObject {
         guard result == 0, let first = bytes.first, first != 0 else { return nil }
         let terminator = bytes.firstIndex(of: 0) ?? bytes.endIndex
         return String(decoding: bytes[..<terminator].map(UInt8.init(bitPattern:)), as: UTF8.self)
-    }
-
-    private func armDeferredStartupWatchdog() {
-        guard var attempt = deferredStartupWatchdogAttempt else { return }
-        deferredStartupWatchdogAttempt = nil
-        attempt.deadline = Date().addingTimeInterval(
-            MacFilterStartupWatchdog.readinessDeadline
-        )
-        armStartupWatchdog(attempt)
     }
 
     private func armStartupWatchdog(_ attempt: MacFilterStartupWatchdogAttempt) {
@@ -4399,11 +4536,9 @@ final class MacEnforcementController: NSObject, ObservableObject {
 
     private func cancelStartupWatchdog(reason: String) {
         let generation = startupWatchdogAttempt?.preferenceGeneration
-            ?? deferredStartupWatchdogAttempt?.preferenceGeneration
         startupWatchdogTask?.cancel()
         startupWatchdogTask = nil
         startupWatchdogAttempt = nil
-        deferredStartupWatchdogAttempt = nil
         if let generation {
             MacEnforcementLog.delivery.notice(
                 "Provider startup watchdog cleared generation=\(generation, privacy: .public) reason=\(reason, privacy: .public)"
@@ -4506,7 +4641,7 @@ extension MacEnforcementController: OSSystemExtensionRequestDelegate {
                     self.pendingActivationTrigger = nil
                     self.invalidateVerifiedActivation(reason: "activation-requires-reboot")
                     self.isBlockingDisabled = true
-                    UserDefaults.standard.set(true, forKey: Self.blockingDisabledKey)
+                    recordSafetyDisabledIntent("controller-safety")
                     self.status = .rebootRequired
                 case .completed:
                     // `.completed` is not evidence that macOS enabled the

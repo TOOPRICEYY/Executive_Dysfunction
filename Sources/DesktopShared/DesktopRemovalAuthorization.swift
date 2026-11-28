@@ -69,6 +69,38 @@ enum DesktopRemovalGate {
         )
     }
 
+    /// Removal can never ask for less than the immediate path does.
+    static let minimumPassageWordCount = DesktopNetworkExtensionRemovalGate.passageWordCount
+
+    /// Terms for everything that holds this Mac: locked groups, active
+    /// lockdown sessions and running Retreats. The strictest of each wins:
+    /// the longest delay (at least a day), the longest passage (at least the
+    /// immediate path's 80 words) and the shortest confirmation window.
+    static func terms(for hold: DesktopCommitmentHold) -> Terms {
+        guard hold.isLocked else { return .unlocked }
+        return Terms(
+            delaySeconds: TimeInterval(max(1, hold.longestDelayDays)) * 86_400,
+            confirmationWindowSeconds: TimeInterval(max(1, hold.shortestEditWindowHours)) * 3_600,
+            passageWordCount: max(minimumPassageWordCount, hold.strictestPassageWordCount)
+        )
+    }
+
+    static func makeRequest(
+        terms: Terms,
+        at now: Date = Date(),
+        clock: SystemClockReading = .current(),
+        id: UUID = UUID()
+    ) -> DesktopRemovalRequest {
+        DesktopRemovalRequest(
+            id: id,
+            requestedAt: now,
+            delaySeconds: terms.delaySeconds,
+            confirmationWindowSeconds: terms.confirmationWindowSeconds,
+            requiredPassage: passage(wordCount: terms.passageWordCount, seed: id),
+            clockAtRequest: clock
+        )
+    }
+
     static func makeRequest(
         for policy: DesktopEnforcementPolicy,
         at now: Date = Date(),

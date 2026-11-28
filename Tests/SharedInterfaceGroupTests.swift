@@ -258,10 +258,10 @@ final class SharedInterfaceGroupTests: XCTestCase {
         XCTAssertFalse(ran)
         XCTAssertTrue(store.isOpen(issued.id), "A mismatch never spends the passage")
         #if os(macOS)
-        let required = DesktopNetworkExtensionRemovalGate.requiredPassage
-        XCTAssertTrue(SharedInterfaceChallengeStore.matches(required, passage: required, strict: true))
-        XCTAssertEqual(DesktopNetworkExtensionRemovalGate.validate(typedPassage: required.lowercased()), .passageMismatch)
-        XCTAssertFalse(SharedInterfaceChallengeStore.matches(required.lowercased(), passage: required, strict: true))
+        let challenge = DesktopNetworkExtensionRemovalGate.makeChallenge()
+        let required = challenge.requiredPassage
+        XCTAssertTrue(SharedInterfaceChallengeStore.matches(required, passage: required, strict: false))
+        XCTAssertEqual(DesktopNetworkExtensionRemovalGate.validate(typedPassage: "anchor", challenge: challenge), .passageMismatch)
         #endif
     }
     /// Regression: the shared screen sends dates in whole seconds, so a

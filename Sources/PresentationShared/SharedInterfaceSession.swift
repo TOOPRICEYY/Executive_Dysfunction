@@ -289,6 +289,7 @@ final class SharedInterfaceSession: ObservableObject {
         if controller.activationSafetyRequiresRestart { headline = "Safety locked" }
         else if controller.recoveryWarning != nil { headline = "Needs attention" }
         else if controller.deliveryError != nil { headline = "Delivery error" }
+        else if controller.isBlockingDisabled, controller.temporaryDisableEndsAt != nil { headline = "Web filter paused" }
         else if controller.isBlockingDisabled { headline = "Web filter off" }
         else if controller.status == .active { headline = FilterEnforcementSummary.isHealthy(model.enforcementHealth) ? "Web filter on" : "Needs attention" }
         else { headline = controller.status.description }
@@ -306,7 +307,22 @@ final class SharedInterfaceSession: ObservableObject {
         } else if let recovery = controller.recoveryWarning {
             enforcement["problem"] = recovery
         }
-        let gateState = controller.actionGateState
+        // A time-boxed pause says when blocking returns, in plain words.
+        if controller.isBlockingDisabled, !controller.isRemoving, let returns = controller.temporaryDisableEndsAt {
+            let minutes = max(0, Int((returns.timeIntervalSince(now) / 60).rounded(.up)))
+            let source = controller.disableIntent?.source ?? ""
+            let why = source == MacEnforcementController.passageDisableTrigger
+                ? "Paused with the passage because \(model.commitmentHold(at: now).summary) holds this Mac."
+                : "Paused by a safety option (\(source)) outside the passage; it is recorded in bypass history."
+            enforcement["detail"] = "Web blocking is off until \(returns.formatted(date: .omitted, time: .shortened))"
+                + (minutes > 0 ? " (in \(minutes) minute\(minutes == 1 ? "" : "s"))." : ", any moment now.")
+                + " \(why) It turns back on by itself while Holdfast is open, or as soon as Holdfast next opens."
+                + (controller.activationSafetyRequiresRestart ? " The safety lock also holds it off until you reset enforcement or restart this Mac." : "")
+        }
+        let gateState = model.enforcementActionState
+        let hold = model.commitmentHold(at: now)
+        let removalTerms = DesktopRemovalGate.terms(for: hold)
+        let pendingRemoval = controller.pendingRemovalRequest
         let offered: [[String: Any]] = DesktopEnforcementActionGate.offeredActions(in: gateState).map { action in
             switch action {
             case .resetEnforcement:
@@ -324,8 +340,31 @@ final class SharedInterfaceSession: ObservableObject {
                        "detail": "The web filter has been on before on this Mac, so turning it off needs a typed passage."]
                     : ["id": action.rawValue, "label": "Cancel enable", "placement": "controls"]
             case .removeNetworkExtension:
+                return ["id": action.rawValue, "label": "Remove Network Extension…", "placement": gateState.isLocked ? "problem" : "controls", "danger": true,
+                    "detail": gateState.isLocked
+                        ? "The filter is not working properly, so it can be removed now even though \(hold.summary) holds this Mac. Needs an 80-word passage; recorded in bypass history."
+                        : "Turns the web filter off and uninstalls it. Needs an 80-word passage, new for each request."]
+            case .requestRemoval:
+                let days = Int(removalTerms.delaySeconds / 86_400), hours = Int(removalTerms.confirmationWindowSeconds / 3_600)
+                return ["id": action.rawValue, "label": "Request Network Extension removal…", "placement": "controls", "danger": true,
+                    "detail": "Because \(hold.summary) holds this Mac, removal waits \(days) day\(days == 1 ? "" : "s"). Filtering continues during the wait; then you have \(hours) hour\(hours == 1 ? "" : "s") to type a \(removalTerms.passageWordCount)-word passage. You can cancel at any time."]
+            case .cancelRemovalRequest:
+                return ["id": action.rawValue, "label": "Cancel removal request", "placement": "controls",
+                    "detail": "Filtering continues either way."]
+            case .completeRemoval:
+                let closes = pendingRemoval.map { $0.requestedAt.addingTimeInterval($0.delaySeconds + $0.confirmationWindowSeconds) }
                 return ["id": action.rawValue, "label": "Remove Network Extension…", "placement": "controls", "danger": true,
-                    "detail": "Turns the web filter off and uninstalls it. Needs the removal passage typed exactly."]
+                    "detail": "The removal wait is over. Type its passage" + (closes.map { " before \(Self.readable($0))" } ?? "") + " to turn the filter off and uninstall it."]
+            }
+        }
+        if !controller.isRemoving, let request = pendingRemoval {
+            let opens = request.requestedAt.addingTimeInterval(request.delaySeconds)
+            switch controller.removalState {
+            case .waiting:
+                enforcement["detail"] = "\(enforcement["detail"] as? String ?? "") Removal requested: it can be completed from about \(Self.readable(opens)). Filtering continues until then."
+            case .ready:
+                enforcement["detail"] = "\(enforcement["detail"] as? String ?? "") Removal is ready: type its passage to finish, or cancel the request."
+            default: break
             }
         }
         if !offered.isEmpty { enforcement["actions"] = offered }
@@ -897,7 +936,7 @@ final class SharedInterfaceSession: ObservableObject {
             guard let id = c["id"] as? String, let action = DesktopEnforcementActionGate.Action(rawValue: id) else {
                 throw SharedInterfaceError("Unknown recovery step.")
             }
-            guard DesktopEnforcementActionGate.offers(action, in: model.enforcement.actionGateState) else {
+            guard DesktopEnforcementActionGate.offers(action, in: model.enforcementActionState) else {
                 throw SharedInterfaceError("That step is not available in the web filter's current state. Refresh to see its state.")
             }
             switch action {
@@ -911,18 +950,42 @@ final class SharedInterfaceSession: ObservableObject {
                 case let .needsPassage(challenge):
                     // Same passage, bypass-history event and journal entry as
                     // "Disable web blocking".
-                    return try issue(title: "Disable web blocking", passage: challenge.requiredPassage) { [weak self] typed in
+                    let text = DesktopBlockingDisableGate.explanation(for: challenge.mode, hold: model.commitmentHold(), at: Date())
+                    return try issue(title: text.title, passage: challenge.requiredPassage, detail: text.detail) { [weak self] typed in
                         guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
                         try ensureDisabled(model.disableDesktopBlocking(challenge: challenge, passage: typed))
                     }
                 }
             case .removeNetworkExtension:
-                return try issue(title: "Remove Network Extension", passage: DesktopNetworkExtensionRemovalGate.requiredPassage,
-                    detail: "The web filter turns off and is uninstalled; macOS may ask for your password or a restart.",
-                    strict: true) { [weak self] typed in
+                let challenge = model.makeNetworkExtensionRemovalChallenge()
+                return try issue(title: "Remove Network Extension", passage: challenge.requiredPassage,
+                    detail: DesktopNetworkExtensionRemovalGate.explanation) { [weak self] typed in
                     guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
-                    guard model.removeDesktopNetworkExtension(passage: typed) == .authorized else {
-                        throw SharedInterfaceError("The passage must match exactly, including capitals and punctuation.")
+                    switch model.removeDesktopNetworkExtension(challenge: challenge, passage: typed) {
+                    case .authorized: break
+                    case .notAllowed: throw SharedInterfaceError("Something is locked and the filter is working, so removal now waits. Refresh to request it.", endsChallenge: true)
+                    case .expired: throw SharedInterfaceError("This passage expired. Ask for a new one.", endsChallenge: true)
+                    case .passageMismatch: throw SharedInterfaceError("That does not match the passage.")
+                    }
+                }
+            case .requestRemoval:
+                guard model.beginDesktopEnforcementRemoval() else { throw SharedInterfaceError("Removal could not be requested in the filter's current state.") }
+                generation += 1; challenges.removeAll()
+                let opens = model.enforcement.pendingRemovalRequest.map { Self.readable($0.requestedAt.addingTimeInterval($0.delaySeconds)) } ?? "later"
+                return ["snapshot": try snapshot(), "message": "Removal requested. Filtering continues; you can finish removing the Network Extension from about \(opens). You can cancel before then."]
+            case .cancelRemovalRequest:
+                model.cancelDesktopEnforcementRemoval()
+                generation += 1; challenges.removeAll()
+                return ["snapshot": try snapshot(), "message": "Removal request cancelled. Filtering continues."]
+            case .completeRemoval:
+                guard case let .ready(_, passage) = model.enforcement.removalState else {
+                    throw SharedInterfaceError("The removal wait is not over. Refresh to see its state.")
+                }
+                return try issue(title: "Remove Network Extension", passage: passage,
+                    detail: DesktopNetworkExtensionRemovalGate.explanation) { [weak self] typed in
+                    guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
+                    guard model.completeDesktopEnforcementRemoval(passage: typed) else {
+                        throw SharedInterfaceError("That does not match the passage, or the removal window has closed.")
                     }
                 }
             }
@@ -947,7 +1010,10 @@ final class SharedInterfaceSession: ObservableObject {
             }
             else {
                 let challenge = model.makeDesktopBlockingDisableChallenge()
-                return try issue(title: "Disable web blocking", passage: challenge.requiredPassage) { [weak self] typed in
+                // Says before the passage whether this is an off switch or a
+                // pause that ends on its own, and when.
+                let text = DesktopBlockingDisableGate.explanation(for: challenge.mode, hold: model.commitmentHold(), at: Date())
+                return try issue(title: text.title, passage: challenge.requiredPassage, detail: text.detail) { [weak self] typed in
                     guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
                     try ensureDisabled(model.disableDesktopBlocking(challenge: challenge, passage: typed))
                 }

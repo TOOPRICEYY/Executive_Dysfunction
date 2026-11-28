@@ -394,26 +394,6 @@ final class WebFilterDiagnostics: @unchecked Sendable {
         lock.unlock()
     }
 
-    func recordContinuationLimit(
-        descriptor: WebFilterFlowDescriptor,
-        revision: UInt64,
-        bytes: Int,
-        continuations: Int,
-        at now: Date = Date()
-    ) {
-        recordAnomaly(
-            .continuationLimit,
-            stage: .outboundData,
-            reason: .tlsIncomplete,
-            descriptor: descriptor,
-            revision: revision,
-            bytes: bytes,
-            continuations: continuations,
-            counter: .continuationLimitReleases,
-            at: now
-        )
-    }
-
     func recordUnclassifiedCompletion(
         descriptor: WebFilterFlowDescriptor,
         revision: UInt64,
@@ -463,32 +443,6 @@ final class WebFilterDiagnostics: @unchecked Sendable {
         let eventAt = Self.privacyBucket(now)
         noteRevisionLocked(revision, at: eventAt)
         incrementLocked(.dropPressureWarnings, at: eventAt)
-    }
-
-    func recordFailOpenTrip(revision: UInt64, at now: Date = Date()) {
-        recordAnomaly(
-            .failOpenTripped,
-            stage: .newFlow,
-            reason: nil,
-            descriptor: WebFilterFlowDescriptor(),
-            revision: revision,
-            bytes: nil,
-            continuations: nil,
-            counter: .failOpenTrips,
-            at: now
-        )
-        lock.lock()
-        lastFailOpenActive = true
-        lock.unlock()
-    }
-
-    func recordFailOpenBypass(revision: UInt64, at now: Date = Date()) {
-        let eventAt = Self.privacyBucket(now)
-        lock.lock()
-        noteRevisionLocked(revision, at: eventAt)
-        incrementLocked(.failOpenBypasses, at: eventAt)
-        lastFlowAt = eventAt
-        lock.unlock()
     }
 
     /// Records the open -> closed edge once. The governor re-arms lazily when

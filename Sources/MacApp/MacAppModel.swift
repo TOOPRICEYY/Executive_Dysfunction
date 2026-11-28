@@ -163,6 +163,8 @@ final class MacAppModel: ObservableObject {
                 // Keeps the uninstall countdown live, and lets a confirmation
                 // window expire on screen rather than only on next launch.
                 self?.enforcement.refreshRemovalState()
+                // A time-boxed pause re-arms on its own at its end.
+                self?.enforcement.rearmTemporaryDisableIfDue()
                 self?.pruneExpiredSessions()
                 self?.pruneExpiredTemporaryPauses()
                 self?.publishOpenedPendingPauses()
@@ -211,7 +213,7 @@ final class MacAppModel: ObservableObject {
             )
             errorMessage = "Connectivity smoke test refused: \(error.localizedDescription)"
             clearSmokeTestRecoveryMarker()
-            enforcement.disableBlockingImmediately()
+            enforcement.disableBlockingTemporarily(trigger: "smoke-test-invalid-request")
             return
         }
 
@@ -230,7 +232,8 @@ final class MacAppModel: ObservableObject {
                     "smoke_test_rejected id=\(request.identifier.uuidString, privacy: .public) reason=filter-not-paused action=disable"
                 )
                 errorMessage = "Connectivity smoke test refused because filtering was not paused first."
-                enforcement.disableBlockingForSafety(trigger: "smoke-test-started-with-filter-active")
+                enforcement.disableBlockingTemporarily(trigger: "smoke-test-started-with-filter-active",
+                                                       requireRestartBeforeReenable: true)
                 return
             }
             beginBoundedSmokeTest(request, now: now)
@@ -242,24 +245,35 @@ final class MacAppModel: ObservableObject {
             arguments: CommandLine.arguments,
             hasActiveMarker: defaults.bool(forKey: Self.smokeTestActiveKey)
         ) {
+        // Each of these can be reached by hand (a launch option, a marker in
+        // the preferences plist), so each is a 30-minute pause, journaled and
+        // counted as a bypass. The latch is kept exactly where it was set
+        // before: connectivity comes first.
         case .forcedHealthyDisable:
             clearSmokeTestRecoveryMarker()
-            enforcement.disableBlockingImmediately(trigger: "smoke-test-cooperative-deadline")
+            enforcement.disableBlockingTemporarily(trigger: "smoke-test-cooperative-deadline")
         case .forcedUnsafeDisable:
             clearSmokeTestRecoveryMarker()
-            enforcement.disableBlockingForSafety(trigger: "smoke-test-connectivity-outage")
+            enforcement.disableBlockingTemporarily(trigger: "smoke-test-connectivity-outage", requireRestartBeforeReenable: true)
         case .abandonedRun:
             let identifier = defaults.string(forKey: Self.smokeTestIdentifierKey) ?? "unknown"
             smokeTestLogger.fault(
                 "smoke_test_recovery id=\(identifier, privacy: .public) reason=launch-with-active-marker action=disable"
             )
             clearSmokeTestRecoveryMarker()
-            enforcement.disableBlockingForSafety(trigger: "abandoned-smoke-test")
+            enforcement.disableBlockingTemporarily(trigger: "abandoned-smoke-test", requireRestartBeforeReenable: true)
         case .none:
             if CommandLine.arguments.contains("--reset-enforcement-safely") {
+                // Acts only while the activation latch is set, and keeps
+                // blocking off; it never turns an enforcing filter off.
                 enforcement.resetEnforcementWithoutRestart()
             } else if enforcement.isBlockingDisabled {
-                enforcement.disableBlockingImmediately()
+                // Re-arm a pause that ended while the app was closed (the
+                // controller's launch resolution leaves it recorded only when
+                // the latch also holds); otherwise keep the recorded off state.
+                if !enforcement.rearmTemporaryDisableIfDue(now: now) {
+                    enforcement.disableBlockingImmediately()
+                }
             } else {
                 enforcement.reassert()
             }
@@ -288,7 +302,7 @@ final class MacAppModel: ObservableObject {
                 "smoke_test_internal_deadline_reached id=\(request.identifier.uuidString, privacy: .public) action=disable"
             )
             self.smokeTestStatus = "Smoke-test deadline reached; disabling filtering…"
-            self.enforcement.disableBlockingForSafety(trigger: "smoke-test-hard-deadline")
+            self.enforcement.disableBlockingTemporarily(trigger: "smoke-test-hard-deadline", requireRestartBeforeReenable: true)
             self.clearSmokeTestRecoveryMarker()
         }
     }
@@ -1013,7 +1027,11 @@ final class MacAppModel: ObservableObject {
         id: UUID = UUID()
     ) -> DesktopBlockingDisableChallenge {
         let policy = lastPublishedPolicy ?? .empty
-        let challenge = DesktopBlockingDisableGate.makeChallenge(for: policy, at: now, id: id)
+        let challenge = DesktopBlockingDisableGate.makeChallenge(
+            for: policy, hold: commitmentHold(at: now),
+            priorUses: DesktopDisablePassageGrowth.priorUses(ledger: MacLockLedger.shared,
+                                                             at: ClockTamperGuard.shared.conservativeNow(wall: now)),
+            at: now, id: id)
         let wordCount = challenge.requiredPassage.split(separator: " ").count
         let expiresMilliseconds = Int(challenge.expiresAt.timeIntervalSince1970 * 1_000)
         blockingDisableLogger.notice(
@@ -1048,32 +1066,94 @@ final class MacAppModel: ObservableObject {
         )
         // Kept as the always-available fallback, but never silent: each use is
         // counted in bypass history with whether the filter was misbehaving.
+        // While something with a wait holds this Mac it is a pause that
+        // re-arms on its own; the stricter of the mode shown with the passage
+        // and the mode right now applies.
         let recoveryWarningLive = enforcement.recoveryWarning != nil || enforcement.deliveryError != nil
+        let mode: DesktopBlockingDisableGate.Mode
+        switch (challenge.mode, DesktopBlockingDisableGate.mode(for: commitmentHold(at: now))) {
+        case (.persistent, .persistent): mode = .persistent
+        case let (.timeBoxed(a), .timeBoxed(b)): mode = .timeBoxed(min(a, b))
+        case let (.timeBoxed(a), .persistent), let (.persistent, .timeBoxed(a)): mode = .timeBoxed(a)
+        }
+        let pauseMinutes: Int? = { if case let .timeBoxed(duration) = mode { return Int((duration / 60).rounded()) }; return nil }()
         BypassHistoryStore.record(
-            [BypassEvent.emergencyDisable(at: now, recoveryWarningLive: recoveryWarningLive)],
+            [BypassEvent.emergencyDisable(
+                at: now, recoveryWarningLive: recoveryWarningLive, minutes: pauseMinutes ?? 1,
+                label: pauseMinutes.map { "All web blocks (paused \($0) min with passage\(recoveryWarningLive ? " during a filter warning" : ""))" })],
             defaults: .standard,
             at: now
         )
         DesktopDiagnosticTrace.record(
             component: "enforcement",
             event: "emergency_disable_recorded",
-            fields: ["recovery_warning_live": recoveryWarningLive]
+            fields: ["recovery_warning_live": recoveryWarningLive, "pause_minutes": pauseMinutes ?? 0]
         )
         TamperJournal.shared.record(
-            .emergencyDisable,
-            detail: recoveryWarningLive ? "filter warning was live" : "filter was healthy",
+            pauseMinutes == nil ? .emergencyDisable : .temporaryDisable,
+            detail: (recoveryWarningLive ? "filter warning was live" : "filter was healthy")
+                + (pauseMinutes.map { "; re-arms in \($0) min" } ?? ""),
             at: now
         )
         mirrorTamperJournal()
-        enforcement.disableBlockingImmediately(trigger: MacEnforcementController.passageDisableTrigger)
+        if case let .timeBoxed(duration) = mode {
+            DesktopDisablePassageGrowth.recordUse(ledger: MacLockLedger.shared,
+                                                  at: ClockTamperGuard.shared.conservativeNow(wall: now))
+            enforcement.pauseBlockingWithPassage(for: duration)
+        } else {
+            enforcement.disableBlockingImmediately(trigger: MacEnforcementController.passageDisableTrigger)
+        }
         return .authorized
     }
 
-    func beginDesktopEnforcementRemoval() {
-        guard !uiPreviewMode else { return }
-        enforcement.beginRemoval()
-        TamperJournal.shared.record(.removalRequested)
+    // MARK: - What holds this Mac
+
+    /// Retreats running now, by trusted time, with their change policies.
+    private func runningRetreatPolicies(at now: Date) -> [CloudRetreatChangePolicy] {
+        let trusted = min(now, CloudTrustedTime.now())
+        return retreats.filter { $0.state == .active && $0.isActive(at: trusted) }
+            .map { CloudRetreatEarlyEndGate.policy(for: $0, appDefault: retreatAppDefaultPolicy) }
+    }
+
+    /// Locked groups and lockdown sessions in the published policy, plus
+    /// running Retreats. Decides the passage disable's mode and whether
+    /// removal is immediate or delayed.
+    func commitmentHold(at now: Date = Date()) -> DesktopCommitmentHold {
+        var policy = lastPublishedPolicy ?? .empty
+        // Sessions still running here count even before the next publish.
+        if policy.lockdownSessions == nil, !lockdownSessions.isEmpty { policy.lockdownSessions = lockdownSessions }
+        return DesktopCommitmentHold.current(policy: policy, runningRetreats: runningRetreatPolicies(at: now), at: now)
+    }
+
+    /// The controller's state plus what only the model knows (locks, health,
+    /// a pending removal). The single input the shared screens and the native
+    /// window use to decide which enforcement actions to offer and accept.
+    var enforcementActionState: DesktopEnforcementActionGate.State {
+        var state = enforcement.actionGateState
+        state.isLocked = commitmentHold().isLocked
+        state.filterUnhealthy = enforcement.recoveryWarning != nil || enforcement.deliveryError != nil
+            || enforcement.activationSafetyRequiresRestart
+        switch enforcement.removalState {
+        case .waiting: state.removalRequest = .waiting
+        case .ready: state.removalRequest = .ready
+        case .notRequested, .expired: state.removalRequest = .none
+        }
+        return state
+    }
+
+    /// Starts the delayed removal while something holds this Mac and the
+    /// filter is healthy. Terms are the strictest of every lock, lockdown
+    /// session and running Retreat. Nothing is torn down; filtering continues.
+    @discardableResult
+    func beginDesktopEnforcementRemoval(now: Date = Date()) -> Bool {
+        guard !uiPreviewMode,
+              DesktopEnforcementActionGate.offers(.requestRemoval, in: enforcementActionState) else { return false }
+        let terms = DesktopRemovalGate.terms(for: commitmentHold(at: now))
+        enforcement.beginRemoval(terms: terms)
+        TamperJournal.shared.record(.removalRequested,
+            detail: "delayed wait_hours=\(Int(terms.delaySeconds / 3_600)) passage_words=\(terms.passageWordCount)", at: now)
         mirrorTamperJournal()
+        return true
     }
 
     func cancelDesktopEnforcementRemoval() {
@@ -1081,17 +1161,44 @@ final class MacAppModel: ObservableObject {
         enforcement.cancelRemoval()
     }
 
+    /// Completes a delayed removal whose wait has run, with its passage.
     func completeDesktopEnforcementRemoval(passage: String) -> Bool {
-        guard !uiPreviewMode else { return false }
-        return enforcement.completeRemoval(passage: passage)
+        guard !uiPreviewMode,
+              DesktopEnforcementActionGate.offers(.completeRemoval, in: enforcementActionState) else { return false }
+        guard enforcement.completeRemoval(passage: passage) else { return false }
+        TamperJournal.shared.record(.removalRequested, detail: "completed after the wait")
+        mirrorTamperJournal()
+        return true
     }
 
+    /// A fresh 80-word passage for the immediate removal path.
+    func makeNetworkExtensionRemovalChallenge(now: Date = Date()) -> DesktopNetworkExtensionRemovalChallenge {
+        DesktopNetworkExtensionRemovalGate.makeChallenge(at: now)
+    }
+
+    /// The immediate removal. Accepted only where the action gate offers it:
+    /// nothing is locked, or the filter is unhealthy. In the second case it is
+    /// journaled and recorded as a bypass.
     @discardableResult
     func removeDesktopNetworkExtension(
-        passage: String
+        challenge: DesktopNetworkExtensionRemovalChallenge,
+        passage: String,
+        now: Date = Date()
     ) -> DesktopNetworkExtensionRemovalGate.Validation {
         guard !uiPreviewMode else { return .passageMismatch }
-        return enforcement.removeNetworkExtension(passage: passage)
+        let state = enforcementActionState
+        guard DesktopEnforcementActionGate.offers(.removeNetworkExtension, in: state) else { return .notAllowed }
+        let validation = DesktopNetworkExtensionRemovalGate.validate(typedPassage: passage, challenge: challenge, at: now)
+        guard validation == .authorized else { return validation }
+        if state.isLocked {
+            TamperJournal.shared.record(.removalRequested, detail: "immediate removal while the filter was unhealthy", at: now)
+            BypassHistoryStore.record([BypassEvent.emergencyDisable(at: now, recoveryWarningLive: true,
+                label: "All web blocks (filter removed during a filter warning)")], defaults: .standard, at: now)
+        } else {
+            TamperJournal.shared.record(.removalRequested, detail: "immediate removal, nothing locked", at: now)
+        }
+        mirrorTamperJournal()
+        return enforcement.removeNetworkExtension(passage: passage, challenge: challenge, now: now)
     }
 
     // MARK: - Temporary pauses
