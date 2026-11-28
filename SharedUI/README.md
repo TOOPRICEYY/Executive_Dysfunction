@@ -32,8 +32,10 @@ remote website, analytics or CDN is needed in the packaged app.
 - Temporary access can have a per-group wait (`temporaryPolicy.waitMinutes`,
   0–1440). After the passage is accepted the group stays blocking with
   `now.state` `"waiting"` and `accessOpensAt` set, until the wait ends;
-  `cancelTemporaryAccess` drops the pending grant without a passage. The Apple hosts
-  treat a lower wait as a weakening that needs the group's unlock.
+  `cancelTemporaryAccess` drops the pending grant without a passage. Every host
+  (Apple and Windows) treats a lower wait as a weakening that needs the group's unlock.
+  The Windows host also lists the durations it accepts right now in
+  `temporaryPolicy.durations` and reports each group's `unlock` progress.
 - Windows website/category filtering, usage budgets, retreats, all-device
   lockdown and Apple sync remain **unsupported**. No local-only lockdown is
   substituted for the user's all-device commitment.
