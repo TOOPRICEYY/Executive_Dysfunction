@@ -29,6 +29,7 @@ import {
   accessRequestChoices,
   changePolicyText,
   enforcementConfirmed,
+  moment,
   retreatStateText,
   unconfirmedView,
 } from "./presentation.ts";
@@ -46,7 +47,7 @@ import type {
   Retreat,
 } from "./contract.ts";
 import { isDiagnosticsReport, isDomainCategories } from "./contract.ts";
-import { nativeAdapter } from "./bridge.ts";
+import { BridgeError, nativeAdapter } from "./bridge.ts";
 import { createPreviewAdapter } from "./preview.ts";
 
 /**
@@ -54,6 +55,30 @@ import { createPreviewAdapter } from "./preview.ts";
  * progress, what can be requested now), so two snapshots can be compared for
  * "did anyone change this group?".
  */
+/**
+ * After a temporary-access passage, what actually happened, from the host's
+ * own snapshot: when access opens and when it ends. Null for anything else,
+ * or when the snapshot does not show the grant.
+ */
+function accessNotice(action: Command | null, reply: Reply): string | null {
+  if (
+    !reply.snapshot ||
+    (action?.type !== "requestTemporaryAccess" &&
+      action?.type !== "answerAccessRequest")
+  )
+    return null;
+  const id = action.groupID;
+  const g = reply.snapshot.groups.find((v) => v.id === id);
+  const ends = reply.snapshot.bypasses
+    .filter((b) => b.groupID === id)
+    .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))[0]
+    ?.endsAt;
+  if (g?.accessOpensAt && !g.suspendedUntil)
+    return `Access opens ${moment(g.accessOpensAt, new Date(), true)}${ends ? ` and ends ${moment(ends, new Date(), true)}` : ""}. Blocking continues until it opens; you can cancel before then.`;
+  if (g?.suspendedUntil)
+    return `Access is open until ${moment(g.suspendedUntil)}. Blocking resumes on its own.`;
+  return null;
+}
 function definition(g: Group | undefined): string {
   if (!g) return "";
   const {
@@ -125,6 +150,8 @@ function App({ connection }: { connection: Adapter | null }) {
   } | null>(null);
   const [challenge, setChallenge] = useState<Challenge | null>(null);
   const challengeAction = useRef<Command | null>(null);
+  /** The host said the open passage can no longer be used. */
+  const [challengeEnded, setChallengeEnded] = useState(false);
   const requestSequence = useRef(0);
   const mounted = useRef(true);
   useEffect(() => {
@@ -180,12 +207,20 @@ function App({ connection }: { connection: Adapter | null }) {
       if (reply.message) setNotice(reply.message);
       if (reply.challenge) {
         challengeAction.current = command;
+        setChallengeEnded(false);
         setChallenge(reply.challenge);
       }
       return reply;
     } catch (e) {
-      if (mounted.current)
+      if (mounted.current) {
         setError(e instanceof Error ? e.message : "The request failed.");
+        if (
+          command.type === "submitChallenge" &&
+          e instanceof BridgeError &&
+          e.challengeEnded
+        )
+          setChallengeEnded(true);
+      }
       // A later background read that succeeds retires a failed status read.
       if (command.type === "snapshot") setStatusStale(true);
       return null;
@@ -1047,7 +1082,24 @@ function App({ connection }: { connection: Adapter | null }) {
           challenge={challenge}
           busy={busy}
           error={error}
+          ended={challengeEnded}
           onClose={() => setChallenge(null)}
+          onRequestNew={
+            challengeAction.current && snapshot
+              ? async () => {
+                  // The same request again, on the current revision.
+                  const original = challengeAction.current!;
+                  const reply = await request(
+                    "revision" in original
+                      ? ({ ...original, revision: snapshot.revision } as Command)
+                      : original,
+                  );
+                  // Answered without a passage (already done, or refused):
+                  // the old passage is of no further use.
+                  if (reply && !reply.challenge) setChallenge(null);
+                }
+              : undefined
+          }
           onSubmit={async (typed) => {
             const reply = await request({
               type: "submitChallenge",
@@ -1056,6 +1108,8 @@ function App({ connection }: { connection: Adapter | null }) {
             });
             if (reply) {
               setChallenge(null);
+              const done = accessNotice(challengeAction.current, reply);
+              if (done) setNotice(done);
               if (
                 challengeAction.current?.type === "requestRetreatUnlock" &&
                 reply.snapshot

@@ -1,5 +1,12 @@
 import type React from "react";
-import { useEffect, useRef, useId, useState } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
 import { LockKey, LockOpen } from "@phosphor-icons/react";
 import type { Group, UnlockState } from "./contract.ts";
 import { clock, days, daySegments, moment } from "./presentation.ts";
@@ -99,21 +106,56 @@ export function GroupCard({
     </article>
   );
 }
+/** Closes the surrounding dialog, asking first if it holds unsaved work. */
+const ModalClose = createContext<() => void>(() => {});
+/** A dialog's own Cancel button, with the same discard check as Escape. */
+export function CancelButton({
+  disabled,
+  children = "Cancel",
+}: {
+  disabled?: boolean;
+  children?: React.ReactNode;
+}) {
+  const close = useContext(ModalClose);
+  return (
+    <button type="button" disabled={disabled} onClick={close}>
+      {children}
+    </button>
+  );
+}
 export function Modal({
   title,
   children,
   onClose,
   busy = false,
   wide = false,
+  dirty = false,
+  discard = "Discard your changes?",
 }: {
   title: string;
   children: React.ReactNode;
   onClose(): void;
   busy?: boolean;
   wide?: boolean;
+  /**
+   * Real unsaved work (an edited draft, typed passage text): Escape, Close
+   * and Cancel ask before throwing it away. Nothing is asked otherwise.
+   */
+  dirty?: boolean;
+  discard?: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleID = useId();
+  const [confirming, setConfirming] = useState(false);
+  const keep = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (confirming) keep.current?.focus();
+  }, [confirming]);
+  const requestClose = () => {
+    if (busy) return;
+    if (dirty && !confirming) setConfirming(true);
+    else if (!dirty) onClose();
+  };
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
@@ -134,16 +176,35 @@ export function Modal({
       aria-labelledby={titleID}
       onCancel={(e) => {
         e.preventDefault();
-        if (!busy) onClose();
+        // Escape on the question itself means "keep editing".
+        if (confirming) setConfirming(false);
+        else requestClose();
       }}
     >
       <header className="dialog-heading">
         <h2 id={titleID}>{title}</h2>
-        <button disabled={busy} aria-label="Close dialog" onClick={onClose}>
+        <button disabled={busy} aria-label="Close dialog" onClick={requestClose}>
           Close
         </button>
       </header>
-      {children}
+      {confirming && (
+        <div className="discard-bar" role="alert" data-discard>
+          <p>{discard}</p>
+          <div className="actions">
+            <button
+              type="button"
+              ref={keep}
+              onClick={() => setConfirming(false)}
+            >
+              Keep editing
+            </button>
+            <button type="button" className="danger" onClick={onClose}>
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
+      <ModalClose.Provider value={requestClose}>{children}</ModalClose.Provider>
     </dialog>
   );
 }

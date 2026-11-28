@@ -22,13 +22,7 @@ final class SharedInterfaceSession: ObservableObject {
     /// Files the host offers through the system share sheet (iPhone diagnostics export).
     @Published var sharing: [URL]?
     private var generation = 0
-    private struct Challenge {
-        let passage: String
-        let revision: String
-        let expiry: Date
-        let action: @MainActor (String) async throws -> Void
-    }
-    private var challenges: [String: Challenge] = [:]
+    private let challenges = SharedInterfaceChallengeStore()
     /// Set by a challenge action that has its own result to report.
     private var challengeResultMessage: String?
     #if os(iOS)
@@ -328,7 +322,7 @@ final class SharedInterfaceSession: ObservableObject {
             case .cancelEnable:
                 return DesktopEnforcementActionGate.cancelEnable(in: gateState) == .requiresPassage
                     ? ["id": action.rawValue, "label": "Cancel enable…", "placement": "controls", "danger": true,
-                       "detail": "The web filter has been on before on this Mac, so turning it off needs the passage typed exactly."]
+                       "detail": "The web filter has been on before on this Mac, so turning it off needs a typed passage."]
                     : ["id": action.rawValue, "label": "Cancel enable", "placement": "controls"]
             case .removeNetworkExtension:
                 return ["id": action.rawValue, "label": "Remove Network Extension…", "placement": "controls", "danger": true,
@@ -562,11 +556,13 @@ final class SharedInterfaceSession: ObservableObject {
         }
         return result
     }
-    private func issue(title: String, passage: String, detail: String? = nil, action: @escaping @MainActor (String) async throws -> Void) throws -> [String: Any] {
-        let id = UUID().uuidString, expiry = Date().addingTimeInterval(30 * 60)
-        challenges = [id: Challenge(passage: passage, revision: try revision(), expiry: expiry, action: action)]
-        return ["challenge": ["id": id, "title": title, "passage": passage, "expiresAt": iso(expiry),
-            "detail": detail ?? "Type the passage. You have 30 minutes; a policy change invalidates it. Native rules determine when the request takes effect."]]
+    private func issue(title: String, passage: String, detail: String? = nil, strict: Bool = false,
+                       action: @escaping @MainActor (String) async throws -> Void) throws -> [String: Any] {
+        let issued = challenges.issue(passage: passage, revision: try revision(), strict: strict, action: action)
+        var challenge: [String: Any] = ["id": issued.id, "title": title, "passage": passage, "expiresAt": iso(issued.expiry),
+            "detail": detail ?? "Type the passage. You have 30 minutes; a change to these settings in the meantime invalidates it."]
+        if strict { challenge["strict"] = true }
+        return ["challenge": challenge]
     }
     /// A draft, a retreat that has not started, or a running one. A running
     /// retreat is held by its change policy: the models refuse any edit that
@@ -680,8 +676,21 @@ final class SharedInterfaceSession: ObservableObject {
     /// A typed passage must leave an unlock in progress or open; never report
     /// success for one that started nothing.
     private func ensureStarted(_ phase: UnlockPhase) throws {
-        if phase.isIdleOrCancelled { throw SharedInterfaceError(model.errorMessage ?? "The unlock could not be started. Request it again.") }
+        // A missed checkpoint or a refused start cannot be retried with the
+        // same passage: the unlock has to be requested again.
+        if phase.isIdleOrCancelled {
+            throw SharedInterfaceError((model.errorMessage.map { "\($0) " } ?? "The unlock could not be started. ") + "Request a new passage.", endsChallenge: true)
+        }
     }
+    #if os(macOS)
+    /// The disable passage is bound to the filter policy it was issued for; a
+    /// refusal (expired, policy changed) cannot be fixed by submitting again.
+    private func ensureDisabled(_ validation: DesktopBlockingDisableGate.Validation) throws {
+        guard validation == .authorized else {
+            throw SharedInterfaceError((model.errorMessage.map { "\($0) " } ?? "The web filter's policy changed since this passage was shown. ") + "Request a new passage.", endsChallenge: true)
+        }
+    }
+    #endif
     private func ensure(_ success: Bool) throws {
         if !success { throw SharedInterfaceError(model.errorMessage ?? "The native policy did not authorize this change.") }
     }
@@ -706,13 +715,14 @@ final class SharedInterfaceSession: ObservableObject {
             return ["message": "Appearance saved."]
         }
         if type == "submitChallenge" {
-            guard let id = c["challengeID"] as? String, let challenge = challenges[id], let typed = c["typed"] as? String,
-                  typed.count <= 400_000, challenge.expiry > Date(), challenge.revision == (try revision()) else { throw SharedInterfaceError("This passage expired or settings changed. Request it again.") }
-            guard CommitmentPassage.matches(typed, passage: challenge.passage) else { throw SharedInterfaceError("The passage does not match.") }
-            challenges.removeValue(forKey: id)
+            guard let id = c["challengeID"] as? String, let typed = c["typed"] as? String else { throw SharedInterfaceError("Invalid passage.") }
             challengeResultMessage = nil
-            try await challenge.action(typed); generation += 1
-            let message = challengeResultMessage ?? "Request processed by the native policy. Check the updated status for waiting periods or enforcement acknowledgement."
+            model.errorMessage = nil
+            // Kept open when the action fails for a reason that can be fixed;
+            // see SharedInterfaceChallengeStore.
+            try await challenges.submit(id: id, typed: typed, revision: try revision())
+            generation += 1
+            let message = challengeResultMessage ?? "Passage accepted. The status below shows what changed."
             challengeResultMessage = nil
             return ["snapshot": try snapshot(), "message": message]
         }
@@ -867,13 +877,13 @@ final class SharedInterfaceSession: ObservableObject {
             #if os(macOS)
             guard let session = model.activeLockdownSessions.first(where: { $0.id == id }) else { throw SharedInterfaceError("That lockdown is no longer running.") }
             return try issue(title: "End lockdown early", passage: session.earlyExitPassage) { [weak self] typed in
-                guard let self else { throw SharedInterfaceError("The window was closed.") }
+                guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
                 try ensure(model.endLockdownSession(id: id, passage: typed))
             }
             #else
             guard let session = model.activeTimedLockdowns.first(where: { $0.id == id }) else { throw SharedInterfaceError("That lockdown is no longer running.") }
             return try issue(title: "End lockdown early", passage: session.earlyExitPassage) { [weak self] typed in
-                guard let self else { throw SharedInterfaceError("The window was closed.") }
+                guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
                 try ensure(model.endTimedLockdown(session, passage: typed))
             }
             #endif
@@ -900,14 +910,15 @@ final class SharedInterfaceSession: ObservableObject {
                     // Same passage, bypass-history event and journal entry as
                     // "Disable web blocking".
                     return try issue(title: "Disable web blocking", passage: challenge.requiredPassage) { [weak self] typed in
-                        guard let self else { throw SharedInterfaceError("The window was closed.") }
-                        try ensure(model.disableDesktopBlocking(challenge: challenge, passage: typed) == .authorized)
+                        guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
+                        try ensureDisabled(model.disableDesktopBlocking(challenge: challenge, passage: typed))
                     }
                 }
             case .removeNetworkExtension:
                 return try issue(title: "Remove Network Extension", passage: DesktopNetworkExtensionRemovalGate.requiredPassage,
-                    detail: "Type the passage exactly, including capitals and punctuation. The web filter turns off and is uninstalled; macOS may ask for your password or a restart.") { [weak self] typed in
-                    guard let self else { throw SharedInterfaceError("The window was closed.") }
+                    detail: "The web filter turns off and is uninstalled; macOS may ask for your password or a restart.",
+                    strict: true) { [weak self] typed in
+                    guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
                     guard model.removeDesktopNetworkExtension(passage: typed) == .authorized else {
                         throw SharedInterfaceError("The passage must match exactly, including capitals and punctuation.")
                     }
@@ -935,8 +946,8 @@ final class SharedInterfaceSession: ObservableObject {
             else {
                 let challenge = model.makeDesktopBlockingDisableChallenge()
                 return try issue(title: "Disable web blocking", passage: challenge.requiredPassage) { [weak self] typed in
-                    guard let self else { throw SharedInterfaceError("The window was closed.") }
-                    try ensure(model.disableDesktopBlocking(challenge: challenge, passage: typed) == .authorized)
+                    guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
+                    try ensureDisabled(model.disableDesktopBlocking(challenge: challenge, passage: typed))
                 }
             }
             #else
@@ -993,12 +1004,16 @@ final class SharedInterfaceSession: ObservableObject {
                 default: break
                 }
                 return try issue(title: finish ? "End retreat early" : "Unlock retreat changes", passage: CommitmentPassage.generate(wordCount: policy.passageWordCount)) { [weak self] _ in
-                    guard let self else { throw SharedInterfaceError("The window was closed.") }
-                    guard model.retreatChangePolicy(for: id) == policy else { throw SharedInterfaceError("The retreat policy changed. Request a new passage.") }
+                    guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
+                    guard model.retreatChangePolicy(for: id) == policy else { throw SharedInterfaceError("The retreat policy changed. Request a new passage.", endsChallenge: true) }
                     if case .confirmationDue = model.retreatUnlockPhase(for: id) { model.confirmRetreatUnlock(id) }
                     else { model.startRetreatUnlock(id) }
                     try ensureStarted(model.retreatUnlockPhase(for: id))
-                    if finish, case .unlocked = model.retreatUnlockPhase(for: id) { try ensure(model.finishRetreat(id)) }
+                    if finish, case .unlocked = model.retreatUnlockPhase(for: id), !model.finishRetreat(id) {
+                        // The unlock is open now; ending needs no passage from here.
+                        throw SharedInterfaceError((model.errorMessage.map { "\($0) " } ?? "")
+                            + "Changes to this retreat are unlocked, but it did not end. Choose Request early end again.", endsChallenge: true)
+                    }
                 }
             }
         } else if type == "cancelRetreatUnlock" {
@@ -1050,7 +1065,7 @@ final class SharedInterfaceSession: ObservableObject {
                 if case .waiting = model.ruleEditPhase(id) { throw SharedInterfaceError("The unlock waiting period has not ended.") }
                 guard let passage = model.ruleEditPassage(id) else { throw SharedInterfaceError("No saved change policy.") }
                 return try issue(title: "Unlock group changes", passage: passage) { [weak self] typed in
-                    guard let self else { throw SharedInterfaceError("The window was closed.") }
+                    guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
                     try ensure(model.submitRuleEditPassage(id, typed: typed, expectedPolicy: policy))
                 }
                 #else
@@ -1058,8 +1073,8 @@ final class SharedInterfaceSession: ObservableObject {
                 let expectedPolicy = model.ruleLockdownConfiguration(for: rule)
                 if case .waiting = model.ruleUnlockPhase(for: id) { throw SharedInterfaceError("The unlock waiting period has not ended.") }
                 return try issue(title: "Unlock group changes", passage: CommitmentPassage.generate(wordCount: model.ruleLockdownConfiguration(for: rule).passageWordCount)) { [weak self] _ in
-                    guard let self else { throw SharedInterfaceError("The window was closed.") }
-                    guard let current = model.rules.first(where: { $0.id == id }), model.ruleLockdownConfiguration(for: current) == expectedPolicy else { throw SharedInterfaceError("The change policy changed. Request a new passage.") }
+                    guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
+                    guard let current = model.rules.first(where: { $0.id == id }), model.ruleLockdownConfiguration(for: current) == expectedPolicy else { throw SharedInterfaceError("The change policy changed. Request a new passage.", endsChallenge: true) }
                     if case .confirmationDue = model.ruleUnlockPhase(for: id) { model.confirmRuleUnlock(id) }
                     else { model.startRuleUnlock(id) }
                     try ensureStarted(model.ruleUnlockPhase(for: id))
@@ -1079,12 +1094,12 @@ final class SharedInterfaceSession: ObservableObject {
                 #endif
                 let detail = try accessDetail(id, duration)
                 return try issue(title: "Temporary access", passage: CommitmentPassage.generate(wordCount: words), detail: detail) { [weak self] _ in
-                    guard let self else { throw SharedInterfaceError("The window was closed.") }
+                    guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
                     #if os(macOS)
-                    guard model.pausePassageWordCount(for: id) == words else { throw SharedInterfaceError("The required passage changed. Request it again.") }
+                    guard model.pausePassageWordCount(for: id) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
                     try ensure(model.grantTemporaryPause(for: id, duration: duration, verifiedWordCount: words, intent: intent, reflection: answer))
                     #else
-                    guard model.timeAllowancePassageWordCount(for: id) == words else { throw SharedInterfaceError("The required passage changed. Request it again.") }
+                    guard model.timeAllowancePassageWordCount(for: id) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
                     try ensure(model.grantTimeAllowance(for: id, duration: duration, verifiedWordCount: words, intent: intent, reflection: answer))
                     #endif
                 }
@@ -1158,15 +1173,15 @@ final class SharedInterfaceSession: ObservableObject {
             case .confirmationDue:
                 return try issue(title: "Today's confirmation", passage: CommitmentPassage.generate(wordCount: expected.passageWordCount),
                     detail: "Type the passage to keep the unlock going. Missing a checkpoint cancels it.") { [weak self] _ in
-                    guard let self else { throw SharedInterfaceError("The window was closed.") }
-                    guard model.lockdownConfiguration == expected else { throw SharedInterfaceError("Change protection changed. Request a new passage.") }
+                    guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
+                    guard model.lockdownConfiguration == expected else { throw SharedInterfaceError("Change protection changed. Request a new passage.", endsChallenge: true) }
                     model.confirmUnlock(); try ensure(model.errorMessage == nil)
                 }
             default:
                 return try issue(title: "Unlock app-wide settings", passage: CommitmentPassage.generate(wordCount: expected.passageWordCount),
                     detail: "Type the passage to start the unlock. Editing opens after \(expected.unlockDelayDays) day(s)\(expected.repeatConfirmations ? ", with a passage at each daily checkpoint" : "").") { [weak self] _ in
-                    guard let self else { throw SharedInterfaceError("The window was closed.") }
-                    guard model.lockdownConfiguration == expected else { throw SharedInterfaceError("Change protection changed. Request a new passage.") }
+                    guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
+                    guard model.lockdownConfiguration == expected else { throw SharedInterfaceError("Change protection changed. Request a new passage.", endsChallenge: true) }
                     model.startUnlock()
                     try ensureStarted(model.currentUnlockPhase())
                 }
@@ -1192,9 +1207,9 @@ final class SharedInterfaceSession: ObservableObject {
             case let .passage(words):
                 return try issue(title: "Clear all Screen Time restrictions", passage: CommitmentPassage.generate(wordCount: words),
                     detail: "Something is locked right now, so clearing every restriction needs this passage typed exactly. Nothing is blocked until Screen Time access is granted again, and the reset is recorded in your bypass history.") { [weak self] _ in
-                    guard let self else { throw SharedInterfaceError("The window was closed.") }
+                    guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
                     guard model.screenTimeResetRequirement() == requirement else {
-                        throw SharedInterfaceError("What is locked changed. Request the reset again.")
+                        throw SharedInterfaceError("What is locked changed. Request the reset again.", endsChallenge: true)
                     }
                     model.recordScreenTimeReset(whileLocked: true)
                     challengeResultMessage = await model.resetAllScreenTimeRestrictions()
@@ -1216,8 +1231,8 @@ final class SharedInterfaceSession: ObservableObject {
             let words = model.timeAllowancePassageWordCount(for: groupID)
             let detail = try accessDetail(groupID, duration)
             return try issue(title: "Temporary access", passage: CommitmentPassage.generate(wordCount: words), detail: detail) { [weak self] _ in
-                guard let self else { throw SharedInterfaceError("The window was closed.") }
-                guard model.timeAllowancePassageWordCount(for: groupID) == words else { throw SharedInterfaceError("The required passage changed. Request it again.") }
+                guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
+                guard model.timeAllowancePassageWordCount(for: groupID) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
                 try ensure(model.grantPendingTemporaryAccess(requestID: requestID, for: groupID, duration: duration,
                     verifiedWordCount: words, intent: intent, reflection: answer))
             }

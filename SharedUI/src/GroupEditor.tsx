@@ -13,7 +13,7 @@ import {
   policyName,
   policyWarning,
 } from "./presentation.ts";
-import { Modal, NumberField } from "./components.tsx";
+import { CancelButton, Modal, NumberField } from "./components.tsx";
 import {
   categoryLabels,
   groupEditorProblem,
@@ -431,6 +431,11 @@ export function GroupEditor({
     setSlots(
       draft.schedule.slots.map((s) => (s.id === id ? { ...s, ...value } : s)),
     );
+  // Ask before discarding only when something was really changed.
+  const [opened] = useState(() =>
+    JSON.stringify({ draft, domains, identifiers }),
+  );
+  const dirty = JSON.stringify({ draft, domains, identifiers }) !== opened;
   const minutes = weeklyMinutes(draft.schedule.slots);
   const windows = draft.schedule.slots.length;
   return (
@@ -439,6 +444,8 @@ export function GroupEditor({
       onClose={onClose}
       busy={busy}
       wide
+      dirty={dirty}
+      discard="Discard your changes to this group?"
     >
       <form
         className="editor"
@@ -1172,9 +1179,7 @@ free
                 Delete group
               </button>
             ))}
-          <button type="button" disabled={busy} onClick={onClose}>
-            Cancel
-          </button>
+          <CancelButton disabled={busy} />
           <button
             className="primary"
             disabled={

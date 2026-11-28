@@ -5,7 +5,12 @@ import type {
   Snapshot,
   UnlockState,
 } from "./contract.ts";
-import { Modal, NumberField, UnlockCard } from "./components.tsx";
+import {
+  CancelButton,
+  Modal,
+  NumberField,
+  UnlockCard,
+} from "./components.tsx";
 import {
   fromLocalInput,
   retreatDraft,
@@ -84,6 +89,8 @@ export function RetreatDialog({
       title={form.id ? "Edit retreat" : "New retreat"}
       onClose={onClose}
       busy={busy}
+      dirty={JSON.stringify(form) !== JSON.stringify(initial)}
+      discard="Discard your changes to this retreat?"
     >
       <form
         onSubmit={(e) => {
@@ -229,9 +236,7 @@ export function RetreatDialog({
           {problem && <small role="status">{problem}</small>}
         </div>
         <div className="dialog-actions">
-          <button type="button" disabled={busy} onClick={onClose}>
-            Cancel
-          </button>
+          <CancelButton disabled={busy} />
           <button className="primary" disabled={busy || !!problem}>
             {form.startNow && canStart
               ? startsLater

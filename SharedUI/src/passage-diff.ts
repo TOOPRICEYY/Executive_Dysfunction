@@ -3,12 +3,21 @@ export type DiffToken = {
   kind: "matched" | "incorrect" | "missing";
 };
 
-export function passageDiff(typed: string, passage: string): DiffToken[] {
+/**
+ * Word-by-word comparison for the passage dialog. `strict`: capitals count, as
+ * they do for a passage the host compares exactly.
+ */
+export function passageDiff(
+  typed: string,
+  passage: string,
+  strict = false,
+): DiffToken[] {
   const words = (text: string) => text.trim().split(/\s+/).filter(Boolean);
   const actual = words(typed),
     expected = words(passage);
-  const a = actual.map((w) => w.toLowerCase()),
-    b = expected.map((w) => w.toLowerCase());
+  const fold = (w: string) => (strict ? w : w.toLowerCase());
+  const a = actual.map(fold),
+    b = expected.map(fold);
   // Long backoff passages use bounded lookahead instead of a quadratic matrix.
   const bounded = a.length * b.length > 1_000_000;
   const lengths = bounded

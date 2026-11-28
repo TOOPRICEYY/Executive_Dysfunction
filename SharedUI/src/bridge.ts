@@ -30,6 +30,15 @@ export function timeoutFor(type: Command["type"], base: number): number {
       return base;
   }
 }
+/** A refusal from the host, with what it said about an open passage. */
+export class BridgeError extends Error {
+  /** The passage being submitted can no longer be used. */
+  readonly challengeEnded: boolean;
+  constructor(message: string, challengeEnded = false) {
+    super(message);
+    this.challengeEnded = challengeEnded;
+  }
+}
 /** Transport is injected, never inferred from an arbitrary page URL. */
 export interface Transport {
   post(request: RequestEnvelope): void;
@@ -56,10 +65,11 @@ export function createBridge(transport: Transport, timeout = 15_000): Adapter {
     pending.delete(reply.id);
     if (reply.ok !== true) {
       call.reject(
-        new Error(
+        new BridgeError(
           typeof reply.error === "string"
             ? reply.error
             : "The device rejected this request.",
+          reply.challengeEnded === true,
         ),
       );
       return;

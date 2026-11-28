@@ -192,10 +192,85 @@ enum SharedInterfaceTemporaryOffer {
     }
 }
 
-struct SharedInterfaceError: LocalizedError {
+struct SharedInterfaceError: LocalizedError, CustomNSError {
     let message: String
-    init(_ message: String) { self.message = message }
+    /// The passage being submitted can never succeed now (expired, settings
+    /// changed, or its action used something up): the reply says so, and the
+    /// screen offers to request a new one instead of retrying.
+    let endsChallenge: Bool
+    init(_ message: String, endsChallenge: Bool = false) {
+        self.message = message; self.endsChallenge = endsChallenge
+    }
     var errorDescription: String? { message }
+    static let challengeEndedKey = "HoldfastChallengeEnded"
+    var errorUserInfo: [String: Any] {
+        var info: [String: Any] = [NSLocalizedDescriptionKey: message]
+        if endsChallenge { info[Self.challengeEndedKey] = true }
+        return info
+    }
+}
+
+/// The passages the shared screens have been shown. One is open at a time.
+///
+/// A passage is spent only by success. When its action fails after the
+/// passage matched, the same passage (same id, text and expiry) stays open so
+/// the person can fix the cause and submit again without retyping, unless the
+/// action says it used something up or can never succeed
+/// (`SharedInterfaceError.endsChallenge`). Expiry and the revision it was
+/// issued on are checked on every submission, so nothing gets weaker.
+@MainActor
+final class SharedInterfaceChallengeStore {
+    private struct Entry {
+        let passage: String
+        let revision: String
+        let expiry: Date
+        let strict: Bool
+        let action: @MainActor (String) async throws -> Void
+    }
+    private var entries: [String: Entry] = [:]
+
+    /// Issues a passage, replacing any other that was open.
+    func issue(
+        passage: String,
+        revision: String,
+        strict: Bool = false,
+        now: Date = Date(),
+        lifetime: TimeInterval = 30 * 60,
+        action: @escaping @MainActor (String) async throws -> Void
+    ) -> (id: String, expiry: Date) {
+        let id = UUID().uuidString, expiry = now.addingTimeInterval(lifetime)
+        entries = [id: Entry(passage: passage, revision: revision, expiry: expiry, strict: strict, action: action)]
+        return (id, expiry)
+    }
+    func removeAll() { entries.removeAll() }
+    func isOpen(_ id: String) -> Bool { entries[id] != nil }
+
+    /// `strict`: typed exactly as shown (capitals, punctuation, spacing).
+    /// Otherwise case and extra whitespace do not matter.
+    nonisolated static func matches(_ typed: String, passage: String, strict: Bool) -> Bool {
+        strict ? typed == passage : CommitmentPassage.matches(typed, passage: passage)
+    }
+
+    func submit(id: String, typed: String, revision: String, now: Date = Date()) async throws {
+        guard typed.count <= 400_000 else { throw SharedInterfaceError("That passage is too long.") }
+        guard let entry = entries[id], entry.expiry > now, entry.revision == revision else {
+            entries.removeValue(forKey: id)
+            throw SharedInterfaceError("This passage expired, or settings changed since it was shown. Request a new passage.", endsChallenge: true)
+        }
+        guard Self.matches(typed, passage: entry.passage, strict: entry.strict) else {
+            throw SharedInterfaceError(entry.strict
+                ? "The passage does not match. It must be typed exactly as shown, including capitals, punctuation and single spaces."
+                : "The passage does not match.")
+        }
+        do {
+            try await entry.action(typed)
+        } catch let error as SharedInterfaceError where error.endsChallenge {
+            entries.removeValue(forKey: id)
+            throw error
+        }
+        // Any other failure propagated above and left the passage open.
+        entries.removeValue(forKey: id)
+    }
 }
 
 /// Dates cross the shared screen as ISO-8601 with whole seconds, while a

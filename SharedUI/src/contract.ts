@@ -452,6 +452,12 @@ export interface Challenge {
   passage: string;
   expiresAt: string;
   detail: string;
+  /**
+   * The passage must be typed exactly: capitals, punctuation and spacing all
+   * count (the Mac's Network Extension removal). Absent: case and extra
+   * whitespace do not matter.
+   */
+  strict?: boolean;
 }
 export function isChallenge(value: unknown): value is Challenge {
   if (!value || typeof value !== "object") return false;
@@ -464,7 +470,8 @@ export function isChallenge(value: unknown): value is Challenge {
     c.passage.length > 0 &&
     c.passage.length <= 400000 &&
     typeof c.expiresAt === "string" &&
-    Number.isFinite(Date.parse(c.expiresAt))
+    Number.isFinite(Date.parse(c.expiresAt)) &&
+    (c.strict === undefined || typeof c.strict === "boolean")
   );
 }
 export function isDiagnosticsReport(
@@ -508,6 +515,12 @@ export interface ReplyEnvelope {
   ok: boolean;
   result?: Reply;
   error?: string;
+  /**
+   * With `ok: false` to `submitChallenge`: the passage can no longer be used
+   * (expired, invalidated, or its action consumed something), so a new one
+   * must be requested. Absent: the same passage can be submitted again.
+   */
+  challengeEnded?: boolean;
 }
 
 const states = new Set(["active", "disabled", "error", "unknown"]);

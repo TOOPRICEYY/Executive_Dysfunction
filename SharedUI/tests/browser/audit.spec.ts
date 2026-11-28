@@ -328,3 +328,185 @@ test("temporary access granted from the editor does not make its Save fail", asy
   expect((await saved(page))[0].revision).toBe("r2");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });
+
+/** A host whose unlock request issues passages; a test decides how submissions go. */
+async function challengeHost(page: Page, strict = false, expiresInMs = 600_000) {
+  const state = macHost();
+  state.revision = "r1";
+  state.groups[0].canEdit = false;
+  state.groups[0].changePolicy = { kind: "passage", words: 40, delayDays: 0 };
+  await fakeHost(page, state);
+  await page.addInitScript(
+    ({ strict, expiresInMs }) => {
+      const host = window as any;
+      host.issued = 0;
+      host.submitted = [];
+      host.onHostCommand = (c: any, s: any) => {
+        if (c.type === "requestGroupUnlock") {
+          host.issued++;
+          return {
+            result: {
+              challenge: {
+                id: `c${host.issued}`,
+                title: "Unlock group changes",
+                passage: host.issued === 1 ? "Keep The Promise." : "Second passage here",
+                detail: "Type it.",
+                expiresAt: new Date(Date.now() + expiresInMs).toISOString(),
+                ...(strict ? { strict: true } : {}),
+              },
+            },
+          };
+        }
+        if (c.type === "submitChallenge") {
+          host.submitted.push(c);
+          return host.submitReply?.(c, s);
+        }
+        return undefined;
+      };
+    },
+    { strict, expiresInMs },
+  );
+  await page.goto("/");
+  await page.getByRole("button", { name: `Edit ${state.groups[0].name}` }).click();
+  await page.getByRole("button", { name: "Start unlock…" }).click();
+  return page.getByRole("dialog", { name: "Unlock group changes" });
+}
+
+test("a passage whose action failed for a fixable reason can be submitted again", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    (window as any).submitReply = undefined;
+  });
+  const dialog = await challengeHost(page);
+  await page.evaluate(() => {
+    const host = window as any;
+    host.submitReply = (c: any, s: any) =>
+      host.submitted.length === 1
+        ? { ok: false, error: "The web filter is not ready yet." }
+        : ((s.groups[0].canEdit = true), undefined);
+  });
+  const box = dialog.getByLabel("Type the confirmation passage");
+  await box.fill("keep the promise.");
+  await dialog.getByRole("button", { name: "Confirm passage" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("not ready yet");
+  // Nothing was lost: same passage, same text, no "request a new passage".
+  await expect(box).toHaveValue("keep the promise.");
+  await expect(dialog.getByRole("button", { name: "Request a new passage" })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Confirm passage" }).click();
+  await expect(dialog).toHaveCount(0);
+  const ids = await page.evaluate(() =>
+    (window as any).submitted.map((c: any) => c.challengeID),
+  );
+  expect(ids).toEqual(["c1", "c1"]);
+});
+
+test("a passage the host has ended offers a new one instead of a dead end", async ({
+  page,
+}) => {
+  const dialog = await challengeHost(page);
+  await page.evaluate(() => {
+    (window as any).submitReply = () => ({
+      ok: false,
+      error: "This passage expired, or settings changed since it was shown. Request a new passage.",
+      challengeEnded: true,
+    });
+  });
+  await dialog.getByLabel("Type the confirmation passage").fill("keep the promise.");
+  await dialog.getByRole("button", { name: "Confirm passage" }).click();
+  await expect(dialog.locator("[data-challenge-over]")).toContainText(
+    "settings changed",
+  );
+  await expect(dialog.getByRole("button", { name: "Confirm passage" })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Request a new passage" }).click();
+  await expect(dialog.locator("[data-challenge-over]")).toHaveCount(0);
+  await expect(dialog.getByLabel("Type the confirmation passage")).toHaveValue("");
+  await expect(dialog.getByRole("img")).toHaveAttribute(
+    "aria-label",
+    /Second passage here/,
+  );
+  const requests = await page.evaluate(() =>
+    (window as any).commands.filter((c: any) => c.type === "requestGroupUnlock"),
+  );
+  expect(requests).toHaveLength(2);
+});
+
+test("an expired passage says so on its own and offers a new one", async ({
+  page,
+}) => {
+  const dialog = await challengeHost(page, false, 1500);
+  await expect(dialog.locator("[data-challenge-over]")).toContainText(
+    "expired",
+    { timeout: 5000 },
+  );
+  await expect(
+    dialog.getByRole("button", { name: "Request a new passage" }),
+  ).toBeVisible();
+});
+
+test("an exact passage says capitals count, and its check shows case errors", async ({
+  page,
+}) => {
+  const dialog = await challengeHost(page, true);
+  await expect(dialog.locator("[data-passage-rule]")).toContainText(
+    "capitals, punctuation and single spaces all count",
+  );
+  await dialog.getByLabel("Type the confirmation passage").fill("keep the promise.");
+  await dialog.getByRole("button", { name: "Check passage" }).click();
+  await expect(dialog.getByRole("status", { name: /incorrect words/ })).toHaveAttribute(
+    "aria-label",
+    /^0 correct words, 3 incorrect/,
+  );
+  await dialog.getByLabel("Type the confirmation passage").fill("Keep  The Promise.");
+  await dialog.getByRole("button", { name: "Check again" }).click();
+  await expect(dialog.getByText("Check the spacing")).toBeVisible();
+});
+
+test("the passage dialog does not re-render every second while open", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const host = window as any;
+    host.commits = 0;
+    host.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+      supportsFiber: true,
+      renderers: new Map(),
+      inject: () => 1,
+      onCommitFiberRoot: () => host.commits++,
+      onCommitFiberUnmount: () => {},
+      onPostCommitFiberRoot: () => {},
+      checkDCE: () => {},
+    };
+  });
+  const dialog = await challengeHost(page);
+  await expect(dialog).toBeVisible();
+  const before = await page.evaluate(() => (window as any).commits);
+  await page.waitForTimeout(4000);
+  const after = await page.evaluate(() => (window as any).commits);
+  // At most a background status read or two; never one per second.
+  expect(after - before).toBeLessThan(3);
+});
+
+test("closing asks before throwing away typed work, and only then", async ({
+  page,
+}) => {
+  const state = macHost();
+  await fakeHost(page, state);
+  await page.goto("/");
+  const open = page.getByRole("button", { name: `Edit ${state.groups[0].name}` });
+  // Untouched: Escape closes at once.
+  await open.click();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await open.click();
+  await page.getByLabel("Name", { exact: true }).fill("A new name");
+  await page.keyboard.press("Escape");
+  const ask = page.locator("[data-discard]");
+  await expect(ask).toContainText("Discard your changes to this group?");
+  await ask.getByRole("button", { name: "Keep editing" }).click();
+  await expect(page.getByLabel("Name", { exact: true })).toHaveValue("A new name");
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await ask.getByRole("button", { name: "Discard" }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(await saved(page)).toHaveLength(0);
+});

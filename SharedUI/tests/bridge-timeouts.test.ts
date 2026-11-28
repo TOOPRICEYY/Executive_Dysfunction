@@ -37,3 +37,29 @@ test("every command that opens a system surface gets the long timeout", () => {
   assert.equal(timeoutFor("snapshot", 15_000), 15_000);
   assert.equal(timeoutFor("saveGroup", 15_000), 15_000);
 });
+
+test("a refused passage says whether it can be submitted again", async () => {
+  let receive: (v: unknown) => void = () => {};
+  const bridge = createBridge({
+    post(request) {
+      queueMicrotask(() =>
+        receive({
+          version: 1,
+          id: request.id,
+          ok: false,
+          error: "This passage expired.",
+          challengeEnded: true,
+        }),
+      );
+    },
+    subscribe(fn) {
+      receive = fn;
+      return () => {};
+    },
+  });
+  await assert.rejects(
+    bridge.send({ type: "submitChallenge", challengeID: "c", typed: "x" }),
+    (e: any) => e.challengeEnded === true && /expired/.test(e.message),
+  );
+  bridge.dispose();
+});
