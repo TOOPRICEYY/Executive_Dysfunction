@@ -118,8 +118,21 @@ struct IOSDiagnosticsView: View {
     }
 
     private func reset() {
+        // This sheet offers only a confirmation, so it may clear restrictions
+        // only when nothing holds; otherwise the passage-checked reset in
+        // Settings is the way, and it can never skip a lock's wait.
+        switch model.screenTimeResetRequirement() {
+        case .confirmation: break
+        case .passage:
+            resetStatus = "Something is locked right now. Use Reset Screen Time restrictions in Settings, which asks for its passage."
+            return
+        case let .unlockFirst(reason):
+            resetStatus = reason
+            return
+        }
         isResetting = true
         resetStatus = nil
+        model.recordScreenTimeReset(whileLocked: false)
         Task {
             let outcome = await model.resetAllScreenTimeRestrictions()
             resetStatus = outcome

@@ -33,6 +33,7 @@ enum TamperEventKind: String, CaseIterable, Sendable {
     case emergencyDisable
     case removalRequested
     case safetyDisable
+    case screenTimeReset
 
     var title: String {
         switch self {
@@ -45,6 +46,7 @@ enum TamperEventKind: String, CaseIterable, Sendable {
         case .emergencyDisable: "All web blocks disabled with passage"
         case .removalRequested: "Filter removal requested"
         case .safetyDisable: "Web filter turned off without a passage"
+        case .screenTimeReset: "All Screen Time restrictions cleared"
         }
     }
 }

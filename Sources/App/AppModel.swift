@@ -126,6 +126,7 @@ final class AppModel: ObservableObject {
         pendingTemporaryAccessRequest = ShieldTemporaryAccessCoordinator.loadPendingRequest()
         // The same trusted time the Mac uses: within a boot, moving the wall
         // clock forward cannot end a Retreat early.
+        TamperJournal.shared.install(storage: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard, origin: "ios-app")
         ClockTamperGuard.shared.install(defaults: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard)
         CloudTrustedTime.provider = { ClockTamperGuard.shared.conservativeNow() }
         // Publish this iPhone's app-wide protection in the synced document so

@@ -26,9 +26,11 @@ final class SharedInterfaceSession: ObservableObject {
         let passage: String
         let revision: String
         let expiry: Date
-        let action: (String) throws -> Void
+        let action: @MainActor (String) async throws -> Void
     }
     private var challenges: [String: Challenge] = [:]
+    /// Set by a challenge action that has its own result to report.
+    private var challengeResultMessage: String?
     #if os(iOS)
     @Published var pickingApplications = false
     @Published var selection = FamilyActivitySelection()
@@ -518,7 +520,7 @@ final class SharedInterfaceSession: ObservableObject {
         }
         return result
     }
-    private func issue(title: String, passage: String, detail: String? = nil, action: @escaping (String) throws -> Void) throws -> [String: Any] {
+    private func issue(title: String, passage: String, detail: String? = nil, action: @escaping @MainActor (String) async throws -> Void) throws -> [String: Any] {
         let id = UUID().uuidString, expiry = Date().addingTimeInterval(30 * 60)
         challenges = [id: Challenge(passage: passage, revision: try revision(), expiry: expiry, action: action)]
         return ["challenge": ["id": id, "title": title, "passage": passage, "expiresAt": iso(expiry),
@@ -666,8 +668,11 @@ final class SharedInterfaceSession: ObservableObject {
                   typed.count <= 400_000, challenge.expiry > Date(), challenge.revision == (try revision()) else { throw SharedInterfaceError("This passage expired or settings changed. Request it again.") }
             guard CommitmentPassage.matches(typed, passage: challenge.passage) else { throw SharedInterfaceError("The passage does not match.") }
             challenges.removeValue(forKey: id)
-            try challenge.action(typed); generation += 1
-            return ["snapshot": try snapshot(), "message": "Request processed by the native policy. Check the updated status for waiting periods or enforcement acknowledgement."]
+            challengeResultMessage = nil
+            try await challenge.action(typed); generation += 1
+            let message = challengeResultMessage ?? "Request processed by the native policy. Check the updated status for waiting periods or enforcement acknowledgement."
+            challengeResultMessage = nil
+            return ["snapshot": try snapshot(), "message": message]
         }
         if type == "diagnostics" {
             let report = model.makeDiagnosticReport(redaction: c["names"] as? Bool == true ? .full : .standard)
@@ -1097,11 +1102,31 @@ final class SharedInterfaceSession: ObservableObject {
             // Only ever re-locks.
             model.cancelUnlock()
         case "resetScreenTime":
-            // The same recovery the native diagnostics offer behind a confirmation;
-            // iOS itself lets Screen Time access be revoked at any time.
-            let message = await model.resetAllScreenTimeRestrictions()
-            generation += 1; challenges.removeAll()
-            return ["snapshot": try snapshot(), "message": message]
+            // Revoking access removes every shield and anti-uninstall at once.
+            // With nothing holding, the confirmation the person already gave
+            // is enough; while a lock, Retreat or lockdown holds, it costs the
+            // strictest passage, and a lock with a wait must be unlocked first.
+            // Every reset is recorded in bypass history and the tamper journal.
+            let requirement = model.screenTimeResetRequirement()
+            switch requirement {
+            case .confirmation:
+                model.recordScreenTimeReset(whileLocked: false)
+                let message = await model.resetAllScreenTimeRestrictions()
+                generation += 1; challenges.removeAll()
+                return ["snapshot": try snapshot(), "message": message]
+            case let .unlockFirst(reason):
+                throw SharedInterfaceError(reason)
+            case let .passage(words):
+                return try issue(title: "Clear all Screen Time restrictions", passage: CommitmentPassage.generate(wordCount: words),
+                    detail: "Something is locked right now, so clearing every restriction needs this passage typed exactly. Nothing is blocked until Screen Time access is granted again, and the reset is recorded in your bypass history.") { [weak self] _ in
+                    guard let self else { throw SharedInterfaceError("The window was closed.") }
+                    guard model.screenTimeResetRequirement() == requirement else {
+                        throw SharedInterfaceError("What is locked changed. Request the reset again.")
+                    }
+                    model.recordScreenTimeReset(whileLocked: true)
+                    challengeResultMessage = await model.resetAllScreenTimeRestrictions()
+                }
+            }
         case "answerAccessRequest":
             guard let requestText = c["requestID"] as? String, let requestID = UUID(uuidString: requestText),
                   let groupText = c["groupID"] as? String, let groupID = UUID(uuidString: groupText),
