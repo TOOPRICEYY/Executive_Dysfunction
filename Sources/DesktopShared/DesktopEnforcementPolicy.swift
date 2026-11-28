@@ -625,6 +625,37 @@ struct AuthenticatedDesktopPolicy: Codable, Equatable {
     var authenticationCode: String
 }
 
+extension DesktopEnforcementPolicy {
+    /// While the clock guard reports the wall clock moved, keeps a Retreat
+    /// copy the previous policy held if trusted time is still inside its
+    /// planned interval but wall time is past it, so moving the clock forward
+    /// does not end a Retreat early. It only ever keeps a rule the filter was
+    /// already enforcing, never past that rule's own `activeUntil` at trusted
+    /// time, and does nothing when the clocks agree or the policy carries a
+    /// sanctioned weakening authorization (a Retreat ended through its gate).
+    func carryingForwardRetreatRulesUnderClockTamper(
+        from previous: DesktopEnforcementPolicy,
+        at now: Date = Date()
+    ) -> DesktopEnforcementPolicy {
+        guard let trusted = ClockTamperGuard.shared.alternateDate(for: now), trusted < now else { return self }
+        if let authorizedUntil = weakeningAuthorizationExpiresAt, now < authorizedUntil { return self }
+        var result = self
+        for old in previous.rules where old.isEnabled {
+            guard let oldEnd = old.activeUntil,
+                  old.isWithinPlannedInterval(at: trusted),
+                  !old.isWithinPlannedInterval(at: now) else { continue }
+            if let index = result.rules.firstIndex(where: { $0.id == old.id }) {
+                if let newEnd = result.rules[index].activeUntil, newEnd < oldEnd {
+                    result.rules[index].activeUntil = oldEnd
+                }
+            } else {
+                result.rules.append(old)
+            }
+        }
+        return result
+    }
+}
+
 /// `NEFilterProviderConfiguration.vendorConfiguration` is the supported bridge
 /// from the signed-in containing app to a root content-filter system extension.
 /// App Group containers and legacy keychains are scoped to the process's user
@@ -1040,6 +1071,7 @@ final class ResilientDesktopPolicyLoader: @unchecked Sendable {
                 // end at the next routine save rather than at the time promised.
                 let merged = proposed
                     .carryingForwardSessions(from: cached, at: now)
+                    .carryingForwardRetreatRulesUnderClockTamper(from: cached, at: now)
                     .boundingPauses(from: cached, at: now)
                 cached = merged
                 logVendorTransitionLocked(

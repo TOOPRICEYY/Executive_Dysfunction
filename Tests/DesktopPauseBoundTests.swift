@@ -36,6 +36,23 @@ final class DesktopPauseBoundTests: XCTestCase {
         XCTAssertNil(fourth.rules[0].pausedUntil)
     }
 
+    // Audit round 1, finding 7: a pause granted while the clock was moved
+    // forward is bounded from trusted time, and keeps that bound once the
+    // clock is set back.
+    func testPauseGrantedUnderAForwardClockIsBoundedFromTrustedTime() {
+        defer { ClockTamperGuard.shared.setOffsetForTesting(0) }
+        let forwardWall = now.addingTimeInterval(5 * 3_600)
+        ClockTamperGuard.shared.setOffsetForTesting(-5 * 3_600)
+        // The app claims 3 hours from the forward wall clock.
+        let claim = forwardWall.addingTimeInterval(3 * 3_600)
+        let first = makePolicy(pausedUntil: claim).boundingPauses(from: .empty, at: forwardWall)
+        XCTAssertEqual(first.rules[0].pauseSessionStartedAt, now, "The session starts at trusted time")
+        // Clock set back: the ceiling stays three hours from the true start.
+        ClockTamperGuard.shared.setOffsetForTesting(0)
+        let restored = makePolicy(pausedUntil: claim).boundingPauses(from: first, at: now.addingTimeInterval(60))
+        XCTAssertEqual(restored.rules[0].pausedUntil, now.addingTimeInterval(3 * 3_600))
+    }
+
     func testSessionResetsOnceTheAppStopsClaimingAPause() {
         let first = makePolicy(pausedUntil: now.addingTimeInterval(1_800)).boundingPauses(from: .empty, at: now)
         let cleared = makePolicy(pausedUntil: nil).boundingPauses(from: first, at: now.addingTimeInterval(1_900))

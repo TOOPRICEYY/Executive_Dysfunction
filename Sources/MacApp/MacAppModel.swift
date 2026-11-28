@@ -130,6 +130,9 @@ final class MacAppModel: ObservableObject {
         MacLockLedger.migrateLegacyState()
         TamperJournal.shared.install(storage: MacLockLedger.shared, origin: "mac-app")
         ClockTamperGuard.shared.install(defaults: MacLockLedger.shared)
+        // Retreat starts and ends, and the compiled rules, are judged by
+        // trusted time: moving the clock forward cannot end a Retreat early.
+        CloudTrustedTime.provider = { ClockTamperGuard.shared.conservativeNow() }
         enforcement.startExternalToggleMonitoring()
         retreatUnlockProcesses = loadRetreatUnlockProcesses()
         if let data = retreatUnlockDefaults.data(forKey: "lockdown.mac-rule-edits.v1") {
@@ -1144,7 +1147,9 @@ final class MacAppModel: ObservableObject {
         verifiedWordCount: Int? = nil,
         intent: BypassEvent.Intent? = nil,
         reflection: String? = nil,
-        at now: Date = Date()
+        // Trusted time, so the expiry recorded for a pause granted under a
+        // forward-moved clock does not outlast the grant once it is set back.
+        at now: Date = ClockTamperGuard.shared.conservativeNow()
     ) -> Bool {
         guard !uiPreviewMode else { return false }
         guard !lockdownSessions.contains(where: { $0.isActive(at: now) && $0.ruleIDs.contains(ruleID) }) else {
@@ -1289,16 +1294,16 @@ final class MacAppModel: ObservableObject {
 
     /// Rules whose weakening is legitimate without a hold: ones this Mac has
     /// unlocked, and groups of a Retreat that reached its planned end.
-    private func weakeningHoldExemptions(now: Date = Date()) -> Set<UUID> {
+    private func weakeningHoldExemptions(now: Date = ClockTamperGuard.shared.conservativeNow()) -> Set<UUID> {
         var exempt = Set<UUID>()
         for id in lastPublishedPolicy?.rules.map(\.id) ?? [] {
             if case .unlocked = ruleEditPhase(id) { exempt.insert(id) }
         }
-        for retreat in retreats where retreat.plannedEnd <= now {
-            for version in retreat.versions {
-                exempt.formUnion(version.blockingGroups.map(\.id))
-            }
-        }
+        // Copies held only by Retreats past their planned end at trusted time
+        // (never a group the Baseline or a running Retreat also holds).
+        let document = CloudPreferencesDocument(activityGroups: activityGroups, baseline: baseline, retreats: retreats)
+        exempt.formUnion(CloudPreferencesDocument.ruleIDsReleasedByFinishedRetreats(
+            current: document, proposed: document, trustedNow: now))
         return exempt
     }
 

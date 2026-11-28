@@ -55,7 +55,12 @@ extension DesktopEnforcementPolicy {
             let old = previousByID[rule.id]
             let newAuthorization = rule.pauseAuthorizationID != nil
                 && rule.pauseAuthorizationID != old?.pauseAuthorizationID
-            let start = newAuthorization ? now : min(old?.pauseSessionStartedAt ?? now, now)
+            // Measured in trusted time: a pause granted while the clock was
+            // moved forward must not last as long as the clock was moved once
+            // it is set back. The start is kept with the accepted policy, so
+            // a later, untampered clock still bounds from the true start.
+            let trustedNow = ClockTamperGuard.shared.conservativeNow(wall: now)
+            let start = newAuthorization ? trustedNow : min(old?.pauseSessionStartedAt ?? trustedNow, trustedNow)
             let ceiling = start.addingTimeInterval(
                 TimeInterval(rule.lockdown.effectiveMaximumTemporaryAccessMinutes) * 60
             )
