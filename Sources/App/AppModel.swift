@@ -157,6 +157,7 @@ final class AppModel: ObservableObject {
         refreshRuleLockdowns()
         refreshRetreatLockdowns()
         refreshTimeAllowances()
+        observeTimeZoneChanges()
         retreatBoundaryTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 ClockTamperGuard.shared.confirmWithNetworkTimeIfNeeded()
@@ -165,6 +166,36 @@ final class AppModel: ObservableObject {
         }
     }
     private var retreatBoundaryTimer: Timer?
+    private var timeZoneObserver: NSObjectProtocol?
+    private static let lastTimeZoneKey = "holdfast.last-time-zone.v1"
+
+    /// A time-zone change moves every recurring time block (they follow local
+    /// time by design) and, before allowance and lockdown intervals carried
+    /// their zone, stretched pauses. It is journaled, including one that
+    /// happened while Holdfast was closed, and monitoring is rebuilt.
+    private func observeTimeZoneChanges() {
+        let defaults = UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard
+        let current = TimeZone.current.identifier
+        if let last = defaults.string(forKey: Self.lastTimeZoneKey), last != current {
+            TamperJournal.shared.record(.timeZoneChanged, detail: "from=\(last) to=\(current) noticed_at_launch")
+        }
+        defaults.set(current, forKey: Self.lastTimeZoneKey)
+        timeZoneObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                NSTimeZone.resetSystemTimeZone()
+                let defaults = UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard
+                let previous = defaults.string(forKey: Self.lastTimeZoneKey) ?? "unknown"
+                let now = TimeZone.current.identifier
+                guard previous != now else { return }
+                defaults.set(now, forKey: Self.lastTimeZoneKey)
+                TamperJournal.shared.record(.timeZoneChanged, detail: "from=\(previous) to=\(now)")
+                TamperJournalCloudMirror.publish(TamperJournal.shared.events())
+                self?.synchronize()
+            }
+        }
+    }
 
     var isAuthorized: Bool {
         if authorizationStatus == .approved { return true }

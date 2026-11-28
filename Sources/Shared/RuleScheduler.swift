@@ -52,12 +52,25 @@ struct RuleScheduler {
     }
 
     private func lockdownSchedule(_ session: TimedLockdownSession) -> DeviceActivitySchedule {
-        let components: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
-        return DeviceActivitySchedule(
-            intervalStart: Calendar.current.dateComponents(components, from: session.monitoringInterval.start),
-            intervalEnd: Calendar.current.dateComponents(components, from: session.monitoringInterval.end),
+        DeviceActivitySchedule(
+            intervalStart: Self.absoluteComponents(session.monitoringInterval.start),
+            intervalEnd: Self.absoluteComponents(session.monitoringInterval.end),
             repeats: false
         )
+    }
+
+    /// An instant as schedule components that carry their time zone, so a
+    /// later time-zone change cannot move it. Without `timeZone` Screen Time
+    /// reads the components in whatever zone is current when it evaluates
+    /// them, which stretches a pause or shifts a lockdown's end. Recurring
+    /// time blocks are deliberately local and do not use this.
+    static func absoluteComponents(_ date: Date, timeZone: TimeZone = .current) -> DateComponents {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        var components = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        components.calendar = calendar
+        components.timeZone = timeZone
+        return components
     }
 
     static func requiredActivityCount(for rules: [BlockingRule]) -> Int {
@@ -375,12 +388,9 @@ struct RuleScheduler {
     /// Screen Time itself lifts the shield at the opening (intervalDidStart)
     /// and restores it at the end (intervalDidEnd) without the app.
     private func allowanceSchedule(for allowance: RuleTimeAllowance, now: Date) -> DeviceActivitySchedule {
-        let calendar = Calendar.current
-        let components: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
         let interval = Self.allowanceInterval(for: allowance, now: now)
-        let start = calendar.dateComponents(components, from: interval.start)
-        let end = calendar.dateComponents(components, from: interval.end)
-        return DeviceActivitySchedule(intervalStart: start, intervalEnd: end, repeats: false)
+        return DeviceActivitySchedule(intervalStart: Self.absoluteComponents(interval.start),
+                                      intervalEnd: Self.absoluteComponents(interval.end), repeats: false)
     }
 
     /// Never starts before the grant opens. `opensAt` is already a whole

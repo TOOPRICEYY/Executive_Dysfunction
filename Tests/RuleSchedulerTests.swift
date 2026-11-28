@@ -157,4 +157,16 @@ extension RuleSchedulerTests {
         }
         XCTAssertEqual(shielded.count, plan.scheduledWindowCount)
     }
+
+    /// Audit round 2, finding 10: an allowance or lockdown end is an instant;
+    /// reading its components in another time zone must give the same instant.
+    func testAbsoluteComponentsSurviveATimeZoneChange() {
+        let end = Date(timeIntervalSince1970: 1_800_000_000)
+        let components = RuleScheduler.absoluteComponents(end, timeZone: TimeZone(identifier: "America/New_York")!)
+        var tokyo = Calendar(identifier: .gregorian)
+        tokyo.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+        XCTAssertEqual(tokyo.date(from: components), end)
+        XCTAssertEqual(components.date, end)
+        XCTAssertEqual(components.timeZone?.identifier, "America/New_York")
+    }
 }
