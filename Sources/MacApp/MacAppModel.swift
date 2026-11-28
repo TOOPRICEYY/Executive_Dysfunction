@@ -12,6 +12,8 @@ final class MacAppModel: ObservableObject {
     @Published private(set) var retreats: [CloudRetreat] = []
     @Published private(set) var timeWindowTemplates: [CloudTimeWindowTemplate] = []
     @Published private(set) var syncStatus = "Not synced"
+    /// Which Baseline groups this Mac enforces. Device-local, in the protected ledger.
+    @Published private(set) var deviceRules = DeviceRuleSelection()
     @Published var errorMessage: String?
     @Published private(set) var smokeTestStatus: String?
     /// What the filter says it is enforcing, next to what this app published.
@@ -130,6 +132,13 @@ final class MacAppModel: ObservableObject {
         // value it saw when a document arrives without it.
         store.appDefaultResolver = CloudAppDefaultRetention.resolver(defaults: .standard)
         MacLockLedger.migrateLegacyState()
+        // A Mac that has already published a policy was enforcing every group
+        // before per-device selection existed; it keeps them and skips setup.
+        deviceRules = DeviceRuleSelectionStore.loadOrCreate(
+            from: MacLockLedger.shared,
+            existingInstall: lastPublishedPolicy != nil,
+            currentGroups: []
+        )
         TamperJournal.shared.install(storage: MacLockLedger.shared, origin: "mac-app")
         ClockTamperGuard.shared.install(defaults: MacLockLedger.shared)
         // Retreat starts and ends, and the compiled rules, are judged by
@@ -311,7 +320,9 @@ final class MacAppModel: ObservableObject {
         guard !uiPreviewMode else { return }
         do {
             var document = try store.load()
+            let before = Set(document.baseline.blockingGroups.map(\.id))
             HoldfastPresets.install(preset, into: &document)
+            markLocallyCreated(Set(document.baseline.blockingGroups.map(\.id)).subtracting(before))
             try store.save(document)
             apply(document)
             syncStatus = "\(preset.name) added"
@@ -335,6 +346,11 @@ final class MacAppModel: ObservableObject {
                 errorMessage = "Add this Blocking Group's apps or websites before saving."
                 return false
             }
+            guard deviceRules.enforces(group.id) || canRemoveGroupFromDevice(group.id) else {
+                errorMessage = Self.offDeviceEditRefusal
+                return false
+            }
+            let isNew = !document.baseline.blockingGroups.contains { $0.id == group.id }
             if let index = document.baseline.blockingGroups.firstIndex(where: { $0.id == group.id }) {
                 document.baseline.blockingGroups[index] = group
             } else {
@@ -357,6 +373,7 @@ final class MacAppModel: ObservableObject {
                     return false
                 }
             }
+            if isNew { markLocallyCreated([group.id]) }
             try store.save(document)
             apply(document)
             syncStatus = "Blocking Group saved"
@@ -378,6 +395,12 @@ final class MacAppModel: ObservableObject {
             let previous = try store.load()
             var document = previous
             guard document.baseline.blockingGroups.contains(where: { $0.id == group.id }) else { return false }
+            // This Mac's published policy no longer holds a group that is off
+            // this Mac, so the comparison below cannot see its lock. Ask for it.
+            guard deviceRules.enforces(group.id) || canRemoveGroupFromDevice(group.id) else {
+                errorMessage = Self.offDeviceEditRefusal
+                return false
+            }
             document.baseline.blockingGroups.removeAll { $0.id == group.id }
             document.baseline.modifiedAt = Date()
             document.rebuildLegacyRuleProjection()
@@ -401,6 +424,122 @@ final class MacAppModel: ObservableObject {
             syncStatus = "Blocking Group deleted"
             return true
         } catch { errorMessage = error.localizedDescription; return false }
+    }
+
+    // MARK: - Groups on this Mac
+
+    static let offDeviceEditRefusal = "This group is off this Mac, so this Mac cannot check it against its lock. Add it back to this Mac, or unlock it, before changing it here."
+
+    private func markLocallyCreated(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        ids.forEach { deviceRules.observeLocalCreation($0) }
+        DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
+    }
+
+    /// The Mac has no app-wide settings lock, so the group's own change
+    /// unlock decides. A group without change protection is already unlocked.
+    func canRemoveGroupFromDevice(_ id: UUID) -> Bool {
+        let unlocked: Bool
+        if (ruleEditPolicy(id)?.severity ?? "none") == "none" { unlocked = true }
+        else if case .unlocked = ruleEditPhase(id) { unlocked = true }
+        else { unlocked = false }
+        return DeviceRuleRemovalGate.canRemove(appSettingsUnlocked: false, groupUnlocked: unlocked)
+    }
+
+    @discardableResult
+    func addGroupToDevice(_ id: UUID) -> Bool {
+        guard !uiPreviewMode, baseline.blockingGroups.contains(where: { $0.id == id }) else { return false }
+        deviceRules.add(id)
+        DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
+        return publishDesktopPolicy()
+    }
+
+    @discardableResult
+    func removeGroupFromDevice(_ id: UUID) -> Bool {
+        guard !uiPreviewMode, baseline.blockingGroups.contains(where: { $0.id == id }) else { return false }
+        guard deviceRules.enforces(id) else { return true }
+        guard canRemoveGroupFromDevice(id) else {
+            errorMessage = DeviceRuleRemovalGate.refusal
+            return false
+        }
+        let previous = deviceRules
+        var next = deviceRules
+        next.remove(id)
+        guard let authorization = deviceRemovalAuthorization(removing: [id], after: next) else {
+            errorMessage = DeviceRuleRemovalGate.refusal
+            return false
+        }
+        deviceRules = next
+        DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
+        guard publishDesktopPolicy(weakeningAuthorizationExpiresAt: authorization.expiresAt, authorizedRuleIDs: [id]) else {
+            deviceRules = previous
+            DeviceRuleSelectionStore.save(previous, to: MacLockLedger.shared)
+            return false
+        }
+        return true
+    }
+
+    struct DeviceRemovalAuthorization { let expiresAt: Date? }
+
+    /// The filter refuses a weaker policy unless it carries a short
+    /// authorization, as group saves and deletes do. Grant one only when the
+    /// change is exactly these groups leaving this Mac (each unlocked, unless
+    /// this is the setup answer). `expiresAt` is nil when nothing weakens.
+    private func deviceRemovalAuthorization(
+        removing ids: Set<UUID>,
+        after next: DeviceRuleSelection,
+        requireUnlock: Bool = true
+    ) -> DeviceRemovalAuthorization? {
+        guard let existing = lastPublishedPolicy else { return DeviceRemovalAuthorization(expiresAt: nil) }
+        let sessions = lockdownSessions.isEmpty ? nil : lockdownSessions
+        let candidate = DesktopEnforcementPolicy(blockProfile: DesktopBlockProfile(cloudRules: next.enforced(rules, id: \.id)),
+            revision: 1, lockdownSessions: sessions)
+        if DesktopPolicyRestrictionEvaluator.canReplace(existing: existing, with: candidate) { return DeviceRemovalAuthorization(expiresAt: nil) }
+        if requireUnlock, !ids.allSatisfy(canRemoveGroupFromDevice) { return nil }
+        // Put the leaving groups back: what remains must be same-or-stronger.
+        var comparison = candidate
+        comparison.rules.removeAll { ids.contains($0.id) }
+        comparison.rules += existing.rules.filter { ids.contains($0.id) }
+        guard comparison.lockdownSessions == existing.lockdownSessions,
+              DesktopPolicyRestrictionEvaluator.canReplace(existing: existing, with: comparison) else { return nil }
+        return DeviceRemovalAuthorization(expiresAt: Date().addingTimeInterval(120))
+    }
+
+    /// Only changes what happens to groups this Mac has not seen yet, so it
+    /// removes nothing that is enforced now.
+    func setAddsNewGroupsToDevice(_ enabled: Bool) {
+        guard !uiPreviewMode else { return }
+        deviceRules.addsNewGroups = enabled
+        DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
+    }
+
+    /// The one-time setup answer. Free, because until it is answered every
+    /// group is enforced here.
+    @discardableResult
+    func completeDeviceRuleSetup(included: Set<UUID>, addsNewGroups: Bool) -> Bool {
+        guard !uiPreviewMode else { return false }
+        let available = baseline.blockingGroups.map(\.id)
+        let previous = deviceRules
+        var next = deviceRules
+        guard next.completeSetup(available: available, included: included, addsNewGroups: addsNewGroups) else {
+            errorMessage = "This Mac's groups were already chosen. Change them in Settings."
+            return false
+        }
+        let leftOff = Set(available).subtracting(included)
+        // Setup is the one free removal, but the filter still only accepts a
+        // weaker policy that carries an authorization.
+        guard let authorization = deviceRemovalAuthorization(removing: leftOff, after: next, requireUnlock: false) else {
+            errorMessage = "Something else in this Mac's policy changed. Sync, then answer again."
+            return false
+        }
+        deviceRules = next
+        DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
+        guard publishDesktopPolicy(weakeningAuthorizationExpiresAt: authorization.expiresAt, authorizedRuleIDs: leftOff) else {
+            deviceRules = previous
+            DeviceRuleSelectionStore.save(previous, to: MacLockLedger.shared)
+            return false
+        }
+        return true
     }
 
     func ruleEditPolicy(_ id: UUID) -> DesktopLockdownPolicy? {
@@ -779,6 +918,9 @@ final class MacAppModel: ObservableObject {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
         baseline = document.baseline
+        if !uiPreviewMode, deviceRules.observe(baseline.blockingGroups.map(\.id)) {
+            DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
+        }
         retreats = document.retreats.sorted { $0.modifiedAt > $1.modifiedAt }
         timeWindowTemplates = document.timeWindowTemplates.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
@@ -1651,8 +1793,10 @@ final class MacAppModel: ObservableObject {
         // A pause is part of the published content, so granting or expiring one
         // produces a new revision and the filter picks it up like any other
         // policy change.
+        // Groups left off this Mac are not enforced here. Retreat copies and
+        // lockdowns carry their own ids and are always enforced.
         var blockProfile = DesktopBlockProfile(
-            cloudRules: rules,
+            cloudRules: deviceRules.enforced(rules, id: \.id),
             temporaryPauses: MacTemporaryPauseStore.activeExpirations(at: Date(), defaults: MacLockLedger.shared),
             temporaryPauseAuthorizationIDs: MacTemporaryPauseStore.activeAuthorizationIDs(at: Date(), defaults: MacLockLedger.shared),
             pendingTemporaryPauses: MacTemporaryPauseStore.pendingIntervals(at: Date(), defaults: MacLockLedger.shared)

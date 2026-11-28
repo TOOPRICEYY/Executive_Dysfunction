@@ -23,6 +23,7 @@ extension AppModel {
             ruleUnlockPhases: ruleUnlockPhases,
             retreatUnlockPhases: retreatUnlockPhases,
             redaction: redaction,
+            offDeviceGroupIDs: deviceRules.excluded,
             now: now
         )
     }

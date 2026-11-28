@@ -8,6 +8,7 @@ import type {
 } from "./contract.ts";
 import { ConfirmDialog, NumberField, UnlockCard } from "./components.tsx";
 import { appLockProblem } from "./controls.ts";
+import { DeviceRulesSection } from "./DeviceRules.tsx";
 
 type Send = (command: Command) => Promise<Reply | null>;
 
@@ -84,6 +85,14 @@ export function Settings({
           </button>
         </div>
       </section>
+      {supports("deviceRules") && snapshot.deviceRules && (
+        <DeviceRulesSection
+          snapshot={snapshot}
+          rules={snapshot.deviceRules}
+          send={send}
+          busy={busy}
+        />
+      )}
       <section className="panel settings">
         <h2>Appearance</h2>
         <p>Choose the interface theme and highlight color.</p>

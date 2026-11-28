@@ -42,7 +42,12 @@ export type Capability =
   /** The host classifies websites on the device from `classifyWebsites`. */
   | "classifyWebsites"
   /** Groups carry `otherTargets` (Windows paths and publisher rules) and `saveGroup` applies them. */
-  | "otherTargets";
+  | "otherTargets"
+  /**
+   * `deviceRules` says which synced groups this device enforces; the host
+   * answers `setGroupOnDevice`, `setAddsNewGroups` and `completeDeviceSetup`.
+   */
+  | "deviceRules";
 /** A recovery step only the host can decide to offer, e.g. clearing a safety lock. */
 export interface EnforcementAction {
   id: string;
@@ -202,6 +207,26 @@ export interface Group {
   domainCategories?: DomainCategory[];
   /** Targets for another platform's enforcement, on hosts that edit them. */
   otherTargets?: { windowsPaths: string[]; windowsPublishers: string[] };
+  /**
+   * With `deviceRules`: false when this group is left off this device, so it
+   * is not enforced here. Absent: enforced (older hosts).
+   */
+  onDevice?: boolean;
+}
+/**
+ * Which synced groups this device enforces. Device-local: it never changes
+ * another device. Adding is always allowed. Removing weakens protection, so
+ * the host only allows it with the app-wide settings unlock or the group's own
+ * change unlock, and says so in `canRemove`.
+ */
+export interface DeviceRules {
+  /** "Mac", "iPhone", … for labels. */
+  deviceName: string;
+  /** Groups this device has not seen yet are enforced here when they arrive. */
+  addsNewGroups: boolean;
+  /** The one-time "which groups belong here" question is still unanswered. */
+  setupPending: boolean;
+  groups: { id: string; name: string; onDevice: boolean; canRemove: boolean }[];
 }
 export interface DomainCategory {
   domain: string;
@@ -313,6 +338,8 @@ export interface Snapshot {
   protection?: Protection;
   /** With `accessRequests`: the oldest unanswered request from a block screen. */
   accessRequest?: { id: string; groupIDs: string[]; minutes?: number };
+  /** With `deviceRules`. */
+  deviceRules?: DeviceRules;
 }
 export interface LockdownLock {
   kind: "passage" | "delay" | "checkpoints";
@@ -378,7 +405,22 @@ export type Command =
       reason: Exclude<Bypass["reason"], "unspecified">;
       reflection: string;
     }
-  | { type: "dismissAccessRequest"; requestID: string };
+  | { type: "dismissAccessRequest"; requestID: string }
+  /** Adding is free; removing needs an unlock, which the host checks. */
+  | {
+      type: "setGroupOnDevice";
+      revision: string;
+      groupID: string;
+      onDevice: boolean;
+    }
+  | { type: "setAddsNewGroups"; revision: string; enabled: boolean }
+  /** The setup answer: `groupIDs` stay on this device, the rest are left off. */
+  | {
+      type: "completeDeviceSetup";
+      revision: string;
+      groupIDs: string[];
+      addsNewGroups: boolean;
+    };
 export interface Reply {
   snapshot?: Snapshot;
   applications?: string[];
@@ -560,6 +602,7 @@ export function isSnapshot(value: unknown): value is Snapshot {
     (s.debugTrace === undefined ||
       (!!s.debugTrace && typeof s.debugTrace.recording === "boolean")) &&
     (s.protection === undefined || isProtection(s.protection)) &&
+    (s.deviceRules === undefined || isDeviceRules(s.deviceRules)) &&
     (s.accessRequest === undefined ||
       (!!s.accessRequest &&
         typeof s.accessRequest.id === "string" &&
@@ -713,6 +756,24 @@ function isProtection(p: unknown): p is Protection {
     (v.pendingSync === undefined || typeof v.pendingSync === "boolean")
   );
 }
+export function isDeviceRules(d: unknown): d is DeviceRules {
+  if (!d || typeof d !== "object") return false;
+  const v = d as DeviceRules;
+  return (
+    typeof v.deviceName === "string" &&
+    typeof v.addsNewGroups === "boolean" &&
+    typeof v.setupPending === "boolean" &&
+    Array.isArray(v.groups) &&
+    v.groups.every(
+      (g) =>
+        !!g &&
+        typeof g.id === "string" &&
+        typeof g.name === "string" &&
+        typeof g.onDevice === "boolean" &&
+        typeof g.canRemove === "boolean",
+    )
+  );
+}
 function isNow(n: unknown): n is GroupNow {
   if (!n || typeof n !== "object") return false;
   const v = n as GroupNow;
@@ -771,6 +832,7 @@ export function isGroup(g: unknown): g is Group {
         strings(v.otherTargets.windowsPublishers))) &&
     (v.domainCategories === undefined ||
       isDomainCategories(v.domainCategories)) &&
+    (v.onDevice === undefined || typeof v.onDevice === "boolean") &&
     (v.budget === undefined ||
       (!!v.budget &&
         typeof v.budget === "object" &&

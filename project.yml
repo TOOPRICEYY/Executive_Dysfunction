@@ -416,6 +416,7 @@ targets:
       - path: Tests/HoldfastPresetsTests.swift
       - path: Tests/GenerationalMutationQueueTests.swift
       - path: Tests/GroupNowStatusTests.swift
+      - path: Tests/DeviceRuleSelectionTests.swift
       - path: Sources/MacApp/MacTemporaryPauseStore.swift
       - path: Sources/Shared/Lockdown.swift
       - path: Sources/CloudShared/HoldfastEnforcementIdentities.swift

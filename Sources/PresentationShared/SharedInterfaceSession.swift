@@ -364,9 +364,12 @@ final class SharedInterfaceSession: ObservableObject {
             let passageWords = model.timeAllowancePassageWordCount(for: group.id)
             #endif
             if passageWords >= 20 { value["temporaryPassageWords"] = passageWords }
-            let state = GroupNowStatus.evaluate(isEnabled: group.isEnabled, windows: group.timeWindow.effectiveBlockingSlots(), now: now,
+            let onDevice = model.deviceRules.enforces(group.id)
+            // A group left off this device is not enforced here at all, whatever
+            // its schedule says.
+            let state = onDevice ? GroupNowStatus.evaluate(isEnabled: group.isEnabled, windows: group.timeWindow.effectiveBlockingSlots(), now: now,
                 allowanceUntil: pause(group.id), lockdownUntil: model.lockdownExpirations[group.id],
-                accessOpensAt: accessOpens(group.id))
+                accessOpensAt: accessOpens(group.id)) : .off
             let hasWebTargets = !(group.targets?.domains.isEmpty ?? true) || !(group.targets?.websiteCategories.isEmpty ?? true)
             #if os(macOS)
             let hasDeviceTargets = hasWebTargets || !(group.targets?.macApplicationIdentifiers.isEmpty ?? true)
@@ -399,6 +402,12 @@ final class SharedInterfaceSession: ObservableObject {
             }
             value["canEdit"] = isUnlocked(group.id)
             value["now"] = nowObject(state, now: now, coveredBy: holder)
+            value["onDevice"] = onDevice
+            if !onDevice {
+                value["status"] = "unsupported"
+                value["detail"] = "Not on this \(Self.deviceName). Add it under Settings › Groups on this \(Self.deviceName) to enforce it here."
+                value["now"] = ["state": "off", "headline": "Not on this \(Self.deviceName)"]
+            }
             if let until = model.lockdownExpirations[group.id], until > now { value["lockdownUntil"] = iso(until) }
             if group.modificationPolicy.severity != "none" {
                 #if os(macOS)
@@ -472,7 +481,7 @@ final class SharedInterfaceSession: ObservableObject {
         }
         var capabilities = ["editGroups", "temporaryAccess", "pickApplications", "retreats", "lockdown", "diagnostics", "enforcementControl",
             "appearance", "presets", "lockdownForm", "diagnosticsReport", "retreatForm", "groupDetails", "cancelUnlock", "retreatChanges",
-            "recreateRetreat", "diagnosticsExport", "syncNow"]
+            "recreateRetreat", "diagnosticsExport", "syncNow", "deviceRules"]
         #if os(macOS)
         capabilities += ["lockdownPolicy", "debugTrace", "otherTargets"]
         #else
@@ -485,6 +494,16 @@ final class SharedInterfaceSession: ObservableObject {
             "sync": ["state": Self.syncState(sync), "detail": sync], "groups": groups, "retreats": retreats, "bypasses": events, "lockdown": NSNull(),
             "summary": ["headline": summary.headline, "next": summary.nextLine(now: now) ?? NSNull()] as [String: Any],
             "retreatGroups": retreatGroups, "schedule": ["days": scheduleDays(now: now)], "presets": presets]
+        let selection = model.deviceRules
+        result["deviceRules"] = [
+            "deviceName": Self.deviceName,
+            "addsNewGroups": selection.addsNewGroups,
+            "setupPending": !selection.setupComplete && !model.baseline.blockingGroups.isEmpty,
+            "groups": model.baseline.blockingGroups.map { group -> [String: Any] in
+                ["id": group.id.uuidString, "name": group.name, "onDevice": selection.enforces(group.id),
+                 "canRemove": model.canRemoveGroupFromDevice(group.id)]
+            }
+        ] as [String: Any]
         #if os(macOS)
         result["lockdownOptions"] = ["hours": DesktopLockdownSessionGate.offeredDurations.map { Int($0.seconds / 3_600) },
                                      "locks": ["passage", "delay", "checkpoints"]]
@@ -779,6 +798,7 @@ final class SharedInterfaceSession: ObservableObject {
         }
         guard c["revision"] as? String == (try revision()) else { throw SharedInterfaceError("Settings changed. Close this dialog and reopen it before saving.") }
         model.errorMessage = nil
+        if let reply = try performDeviceRules(type, c) { return reply }
         if type == "createRetreat" { nativePanel = type; return [:] }
         if type == "saveRetreat" { return try saveRetreat(c["retreat"]) }
         if type == "startLockdown" {
@@ -1047,6 +1067,35 @@ final class SharedInterfaceSession: ObservableObject {
                 }
             default: throw SharedInterfaceError("Unsupported native command.")
             }
+        }
+        generation += 1; challenges.removeAll()
+        return ["snapshot": try snapshot()]
+    }
+    #if os(macOS)
+    static let deviceName = "Mac"
+    #else
+    static let deviceName = "iPhone"
+    #endif
+    /// Which groups this device enforces. Adding is free; removing is checked
+    /// by the model against the app-wide and the group's own unlock. Nil when
+    /// `type` is not one of these commands.
+    private func performDeviceRules(_ type: String, _ c: [String: Any]) throws -> [String: Any]? {
+        switch type {
+        case "setGroupOnDevice":
+            guard let text = c["groupID"] as? String, let id = UUID(uuidString: text),
+                  model.baseline.blockingGroups.contains(where: { $0.id == id }) else { throw SharedInterfaceError("This group no longer exists.") }
+            guard let onDevice = c["onDevice"] as? Bool else { throw SharedInterfaceError("Invalid setting.") }
+            try ensure(onDevice ? model.addGroupToDevice(id) : model.removeGroupFromDevice(id))
+        case "setAddsNewGroups":
+            guard let enabled = c["enabled"] as? Bool else { throw SharedInterfaceError("Invalid setting.") }
+            model.setAddsNewGroupsToDevice(enabled)
+        case "completeDeviceSetup":
+            guard let texts = c["groupIDs"] as? [String], let adds = c["addsNewGroups"] as? Bool else { throw SharedInterfaceError("Invalid setup answer.") }
+            let ids = Set(texts.compactMap(UUID.init(uuidString:)))
+            guard ids.count == texts.count else { throw SharedInterfaceError("Invalid setup answer.") }
+            try ensure(model.completeDeviceRuleSetup(included: ids, addsNewGroups: adds))
+        default:
+            return nil
         }
         generation += 1; challenges.removeAll()
         return ["snapshot": try snapshot()]
