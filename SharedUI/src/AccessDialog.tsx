@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { AccessChoice } from "./presentation.ts";
+import { reasonLabels, type AccessChoice } from "./presentation.ts";
 import { Modal } from "./components.tsx";
 import {
   minutesText,
@@ -74,7 +74,7 @@ export function AccessDialog({
           )}
           <p>
             {intro ??
-              "This requests a timed allowance. Your device will show and verify the required passage before granting it."}
+              "You will type a passage next. Your device checks it before anything opens, and blocking resumes on its own when the time is up."}
           </p>
           {choices && choices.length > 1 && (
             <label>
@@ -122,25 +122,18 @@ export function AccessDialog({
             </>
           )}
           <fieldset>
-            <legend>What brings you here?</legend>
-            <label className="check">
-              <input
-                type="radio"
-                name="reason"
-                checked={reason === "conscious"}
-                onChange={() => setReason("conscious")}
-              />
-              Conscious intervention
-            </label>
-            <label className="check">
-              <input
-                type="radio"
-                name="reason"
-                checked={reason === "edulgence"}
-                onChange={() => setReason("edulgence")}
-              />
-              E-dulgance
-            </label>
+            <legend>Why now?</legend>
+            {(["conscious", "edulgence"] as const).map((r) => (
+              <label className="check" key={r}>
+                <input
+                  type="radio"
+                  name="reason"
+                  checked={reason === r}
+                  onChange={() => setReason(r)}
+                />
+                {reasonLabels[r]}
+              </label>
+            ))}
           </fieldset>
           <label>
             What will you do with this time, and when will you stop?
@@ -151,7 +144,7 @@ export function AccessDialog({
               onChange={(e) => setReflection(e.target.value)}
             />
             <small>
-              At least four words. Saved with this temporary-access request.
+              At least four words. Kept with this request in Bypass history.
             </small>
           </label>
         </div>

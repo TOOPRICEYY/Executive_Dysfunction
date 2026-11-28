@@ -8,6 +8,7 @@ import type {
   Slot,
   Snapshot,
 } from "./contract.ts";
+import { offeredDurations, waitMinutes } from "./temporary-passage.ts";
 /** The host says enforcement is on. Sample data is always shown as written. */
 export function enforcementConfirmed(snapshot: Snapshot): boolean {
   return (
@@ -347,7 +348,7 @@ export function lockChip(
 }
 export function policyName(kind: ChangePolicy["kind"]): string {
   return {
-    none: "No confirmation",
+    none: "Not locked",
     passage: "Type a passage",
     delay: "Type a passage, then wait",
     checkpoints: "Repeated confirmations",
@@ -383,16 +384,106 @@ export const retreatStateText: Record<
   completed: "Completed",
   cancelled: "Ended early",
 };
+/** Granted access still inside its wait, said once on the group's row. */
+export function pendingAccessText(opensAt: string, now = new Date()): string {
+  return `Access requested · opens ${moment(opensAt, now, true)}`;
+}
+/** The two reasons a temporary-access request can give, in the person's words. */
+export const reasonLabels: Record<Bypass["reason"], string> = {
+  conscious: "I planned this",
+  edulgence: "I'm giving in",
+  unspecified: "Reason not recorded",
+};
 /**
- * Granted access still inside its wait. "Blocking until then" only while the
- * group really is blocking: access can be requested outside a block window.
+ * What a group's row offers for temporary access right now: the request
+ * itself, cancelling a pending one, resuming blocking, or a few words on why
+ * there is nothing to ask for. Null when the group is not blocking, so a calm
+ * row stays calm. Built from the host's own fields; the host re-checks all of it.
  */
-export function pendingAccessText(
-  opensAt: string,
-  blocking: boolean,
-  now = new Date(),
-): string {
-  return `Access requested · opens ${moment(opensAt, now, true)}.${blocking ? " Blocking until then." : ""}`;
+export type AccessOffer =
+  | { kind: "request"; text: string }
+  | { kind: "pending"; text: string }
+  | { kind: "open"; text: string }
+  | { kind: "none"; text: string };
+export function accessOffer(g: Group, now = new Date()): AccessOffer | null {
+  if (g.accessOpensAt && !g.suspendedUntil)
+    return { kind: "pending", text: pendingAccessText(g.accessOpensAt, now) };
+  if (g.suspendedUntil)
+    return { kind: "open", text: "Temporary access is open" };
+  const state = groupNow(g).state;
+  // "unsupported" is the host saying blocking is not confirmed here (a
+  // Windows filter not yet acknowledged may still be blocking): offer it too.
+  if (!isBlockingState(state) && g.status !== "unsupported") return null;
+  if (g.lockdownUntil || state === "lockdown")
+    return { kind: "none", text: "No temporary access during a lockdown" };
+  const policy = g.temporaryPolicy;
+  if (!policy.allowed)
+    return { kind: "none", text: "Temporary access is off for this group" };
+  const offered = offeredDurations(policy);
+  if (!offered.length)
+    return {
+      kind: "none",
+      text: `No temporary access right now${policy.unavailableReason ? `. ${policy.unavailableReason}` : ""}`,
+    };
+  const words =
+    g.temporaryPassageWords !== undefined
+      ? `${g.temporaryPassageWords}-word passage`
+      : policy.resetDays === null
+        ? `${policy.words}-word passage`
+        : `passage of ${policy.words}+ words`;
+  const wait = waitMinutes(policy);
+  const longest = Math.max(...offered);
+  return {
+    kind: "request",
+    text: [
+      words[0].toUpperCase() + words.slice(1),
+      wait ? `opens ${shortMinutes(wait)} later` : "",
+      `up to ${shortMinutes(longest)}`,
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  };
+}
+/** "45 min", "1 h", "1 h 30 min": for one-line summaries. */
+export function shortMinutes(minutes: number): string {
+  const h = Math.floor(minutes / 60),
+    m = minutes % 60;
+  if (!h) return `${m} min`;
+  return m ? `${h} h ${m} min` : `${h} h`;
+}
+/** What loosening a locked group takes, from its saved lock. */
+export function unlockRequirement(policy: ChangePolicy): string {
+  const passage = `a ${policy.words}-word passage`;
+  const window = policy.editWindowHours
+    ? ` Changes then stay open for ${policy.editWindowHours} ${policy.editWindowHours === 1 ? "hour" : "hours"}.`
+    : "";
+  const days = (n: number) => `${n} ${n === 1 ? "day" : "days"}`;
+  switch (policy.kind) {
+    case "none":
+      return "Not locked: every change saves straight away.";
+    case "passage":
+      return `Loosening it takes ${passage}.${window}`;
+    case "delay":
+      return `Loosening it takes ${passage}, then a wait of ${days(policy.delayDays)}.${window}`;
+    case "checkpoints":
+      return `Loosening it takes ${passage}, then ${days(policy.delayDays)} of daily confirmations.${window}`;
+    default:
+      return "Loosening it follows the app-wide lock.";
+  }
+}
+/**
+ * `moment()`, with how far away it is when that is more than a few days:
+ * "Dec 25, 9:00 AM (in 27 days)", "Nov 1, 9:00 AM (27 days ago)".
+ */
+export function relativeMoment(iso: string, now = new Date()): string {
+  const d = new Date(iso);
+  const day = (t: Date) =>
+    new Date(t.getFullYear(), t.getMonth(), t.getDate()).getTime();
+  const apart = Math.round((day(d) - day(now)) / 86_400_000);
+  const text = moment(iso, now);
+  if (apart > 6) return `${text} (in ${apart} days)`;
+  if (apart < -1) return `${text} (${-apart} days ago)`;
+  return text;
 }
 export function presetLock(kind: ChangePolicy["kind"]): string {
   return {

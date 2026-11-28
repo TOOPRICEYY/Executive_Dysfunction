@@ -54,49 +54,69 @@ export function withGroupDetails(group: Group, otherTargets = false): Group {
 const whole = (n: unknown, min: number, max: number) =>
   typeof n === "number" && Number.isInteger(n) && n >= min && n <= max;
 
-/** The first obvious problem with the details, or "". The host re-validates. */
-export function groupDetailsProblem(group: Group): string {
-  if (group.categories?.some((c) => !websiteCategories.includes(c)))
-    return "Choose supported website categories.";
-  const daily = group.budget?.dailyMinutes;
-  const weekly = group.budget?.weeklyMinutes;
-  if (daily != null && !whole(daily, 1, 1440))
-    return "A daily limit runs from 1 to 1,440 minutes.";
-  if (weekly != null && !whole(weekly, 1, 10080))
-    return "A weekly limit runs from 1 to 10,080 minutes.";
-  const edit = group.changePolicy.editWindowHours;
-  if (edit !== undefined && !whole(edit, 1, 72))
-    return "The edit window runs from 1 to 72 hours.";
-  const checkpoint = group.changePolicy.confirmationWindowHours;
-  if (checkpoint !== undefined && !whole(checkpoint, 1, 48))
-    return "The checkpoint window runs from 1 to 48 hours.";
-  return "";
+/** The group editor's sections, in the order a person thinks about a group. */
+export type EditorSection = "what" | "when" | "lock" | "access";
+export interface EditorIssue {
+  section: EditorSection;
+  message: string;
 }
 
 /** Apple accepts 1–480; Windows 10–480 and says so if refused. */
 export const temporaryMaximumRange = { min: 1, max: 480 };
 /**
  * The first problem that would stop the host accepting this group, in plain
- * words, or "". The editor never relies on browser form validation (a field
- * outside its range used to block Save without saying why); the host still
- * re-validates everything.
+ * words, with the editor section it belongs to, or null. The editor never
+ * relies on browser form validation (a field outside its range used to block
+ * Save without saying why); the host still re-validates everything.
  */
-export function groupEditorProblem(group: Group, details = false): string {
+export function groupEditorIssue(
+  group: Group,
+  details = false,
+): EditorIssue | null {
+  const at = (section: EditorSection, message: string) => ({
+    section,
+    message,
+  });
   const name = group.name.trim();
-  if (!name) return "Give this group a name.";
-  if (name.length > 120) return "Keep the name to 120 characters or fewer.";
+  if (!name) return at("what", "Give this group a name.");
+  if (name.length > 120)
+    return at("what", "Keep the name to 120 characters or fewer.");
+  if (details && group.categories?.some((c) => !websiteCategories.includes(c)))
+    return at("what", "Choose supported website categories.");
+  for (const slot of group.schedule.slots) {
+    if (!slot.weekdays.length)
+      return at("when", "Each time range needs at least one day.");
+    if (!whole(slot.startMinutes, 0, 1439) || !whole(slot.endMinutes, 0, 1440))
+      return at("when", "Each time range needs a start and an end time.");
+  }
+  if (details) {
+    const daily = group.budget?.dailyMinutes;
+    const weekly = group.budget?.weeklyMinutes;
+    if (daily != null && !whole(daily, 1, 1440))
+      return at("when", "A daily limit runs from 1 to 1,440 minutes.");
+    if (weekly != null && !whole(weekly, 1, 10080))
+      return at("when", "A weekly limit runs from 1 to 10,080 minutes.");
+  }
   const change = group.changePolicy;
   if (change.kind !== "none" && !whole(change.words, 20, 300))
-    return "The confirmation passage runs from 20 to 300 words.";
+    return at("lock", "The unlock passage runs from 20 to 300 words.");
   if (
     (change.kind === "delay" || change.kind === "checkpoints") &&
     !whole(change.delayDays, 1, 365)
   )
-    return "The unlock wait runs from 1 to 365 days.";
+    return at("lock", "The unlock wait runs from 1 to 365 days.");
+  if (details) {
+    const edit = change.editWindowHours;
+    if (edit !== undefined && !whole(edit, 1, 72))
+      return at("lock", "Staying unlocked runs from 1 to 72 hours.");
+    const checkpoint = change.confirmationWindowHours;
+    if (checkpoint !== undefined && !whole(checkpoint, 1, 48))
+      return at("lock", "The checkpoint window runs from 1 to 48 hours.");
+  }
   const temporary = group.temporaryPolicy;
   if (temporary.allowed) {
     if (!whole(temporary.words, 20, 300))
-      return "The access passage runs from 20 to 300 words.";
+      return at("access", "The access passage runs from 20 to 300 words.");
     if (
       !whole(
         temporary.maximumMinutes,
@@ -104,22 +124,29 @@ export function groupEditorProblem(group: Group, details = false): string {
         temporaryMaximumRange.max,
       )
     )
-      return "Maximum temporary access runs from 1 to 480 minutes (8 hours).";
+      return at(
+        "access",
+        "Maximum temporary access runs from 1 to 480 minutes (8 hours).",
+      );
     if (
       temporary.waitMinutes !== undefined &&
       !whole(temporary.waitMinutes, 0, 1440)
     )
-      return "The wait before access opens runs from 0 to 1,440 minutes.";
+      return at(
+        "access",
+        "The wait before access opens runs from 0 to 1,440 minutes.",
+      );
     if (temporary.resetDays !== null && !whole(temporary.resetDays, 1, 365))
-      return "The backoff reset runs from 1 to 365 days.";
+      return at(
+        "access",
+        "Returning to the base length runs from 1 to 365 days.",
+      );
   }
-  for (const slot of group.schedule.slots) {
-    if (!slot.weekdays.length)
-      return "Each exact-time window needs at least one day.";
-    if (!whole(slot.startMinutes, 0, 1439) || !whole(slot.endMinutes, 0, 1440))
-      return "Each exact-time window needs a start and an end time.";
-  }
-  return details ? groupDetailsProblem(group) : "";
+  return null;
+}
+/** `groupEditorIssue`'s message alone, or "". */
+export function groupEditorProblem(group: Group, details = false): string {
+  return groupEditorIssue(group, details)?.message ?? "";
 }
 
 export function appLockProblem(settings: AppLockSettings): string {

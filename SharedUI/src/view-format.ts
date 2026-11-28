@@ -1,11 +1,3 @@
-export const labels = {
-  blocking: "Blocking",
-  allowed: "Allowance window",
-  suspended: "Temporarily suspended",
-  disabled: "Disabled",
-  unsupported: "Not enforced",
-  lockdown: "Lockdown",
-};
 export const when = (iso: string) =>
   new Date(iso).toLocaleString(undefined, {
     month: "short",

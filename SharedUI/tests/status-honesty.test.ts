@@ -158,10 +158,11 @@ test("while live status cannot be read, nothing reads as confirmed blocking", ()
   assert.equal(s.groups[0].status, "blocking");
 });
 
-test("pending access says 'blocking until then' only while the group blocks", () => {
+test("pending access names when it opens and leaves blocking to the headline", () => {
   const opens = inHours(1);
-  assert.match(pendingAccessText(opens, true), /Blocking until then\.$/);
-  assert.doesNotMatch(pendingAccessText(opens, false), /Blocking/);
+  assert.match(pendingAccessText(opens), /^Access requested · opens /);
+  // Whether the group blocks meanwhile is the row headline's to say, once.
+  assert.doesNotMatch(pendingAccessText(opens), /[Bb]locking/);
 });
 
 test("waiting rows never show a raw timestamp from the host", () => {

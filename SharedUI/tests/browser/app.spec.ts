@@ -1,5 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { previewSnapshot } from "../../src/preview.ts";
+import { isCompact, openSection } from "./helpers.ts";
 test("native passage rejection does not unlock; acknowledgement preserves the editor draft", async ({
   page,
 }) => {
@@ -55,7 +56,9 @@ test("native passage rejection does not unlock; acknowledgement preserves the ed
   }, previewSnapshot());
   await page.goto("/");
   await page.getByRole("button", { name: "Edit News & opinion" }).click();
+  await openSection(page, "What it blocks");
   await page.getByLabel("Name", { exact: true }).fill("My preserved draft");
+  await openSection(page, "Lock");
   await page.getByRole("button", { name: "Start unlock…" }).click();
   const challenge = page.getByRole("dialog", { name: "Unlock group changes" });
   await challenge.getByLabel("Type the confirmation passage").fill("wrong");
@@ -82,9 +85,7 @@ test("missing host is not silently replaced with fake enforcement", async ({
 }) => {
   await page.goto("/");
   await expect(page.getByRole("alert")).toContainText("not connected");
-  await expect(
-    page.getByRole("heading", { name: "Interface preview" }),
-  ).toHaveCount(0);
+  await expect(page.getByText("UI preview", { exact: true })).toHaveCount(0);
 });
 test("single interface supports status, editor, policies and history without overflow", async ({
   page,
@@ -92,10 +93,11 @@ test("single interface supports status, editor, policies and history without ove
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto("/?preview=1");
+  await expect(page.getByText("UI preview", { exact: true })).toBeVisible();
+  // Open temporary access reads as paused, said once by the host's headline.
   await expect(
-    page.getByRole("heading", { name: "Interface preview" }),
-  ).toBeVisible();
-  await expect(page.getByText(/^Temporarily allowed until/)).toBeVisible();
+    page.getByRole("button", { name: "Edit Social feeds" }),
+  ).toContainText("Paused");
   await page.screenshot({
     path: testInfo.outputPath("status.png"),
     fullPage: true,
@@ -109,9 +111,8 @@ test("single interface supports status, editor, policies and history without ove
   expect(
     (await page.getByRole("dialog").boundingBox())!.width,
   ).toBeLessThanOrEqual(page.viewportSize()!.width);
-  await expect(
-    page.getByText("Change protection", { exact: true }),
-  ).toBeVisible();
+  await expect(page.getByRole("region", { name: "Lock", exact: true })).toBeVisible();
+  await openSection(page, "What it blocks");
   await page.getByLabel("Name", { exact: true }).fill("Careful social use");
   await page.getByRole("button", { name: "Save group" }).click();
   await expect(
@@ -123,12 +124,8 @@ test("single interface supports status, editor, policies and history without ove
   const bypasses = page.getByRole("button", { name: /^Bypasses/ });
   if ((await bypasses.getAttribute("aria-expanded")) === "false")
     await bypasses.click();
-  await page
-    .getByRole("button", { name: "View all bypasses & configure…" })
-    .click();
-  await expect(page.getByRole("dialog")).toContainText(
-    "Conscious intervention",
-  );
+  await page.getByRole("button", { name: "Bypass history" }).click();
+  await expect(page.getByRole("dialog")).toContainText("I planned this");
   await page.getByRole("button", { name: "Close dialog" }).click();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page
@@ -158,11 +155,18 @@ test("new group edits are shared and unsupported actions are not offered", async
   await page.getByRole("button", { name: "New blocking group" }).click();
   await page.getByLabel("Name", { exact: true }).fill("Evenings");
   await page.getByLabel("Website domains").fill("example.com\nexample.org");
-  await page.getByText(/^Exact times/).click();
-  await page.getByRole("button", { name: "Add window" }).click();
-  await page.getByLabel("Allow temporary access with a passage").check();
+  await openSection(page, "When");
+  if (!isCompact(page)) await page.getByText(/^Exact times/).click();
+  await page.getByRole("button", { name: "Add time range" }).click();
+  await page.getByRole("button", { name: "Done" }).click();
+  await expect(
+    page.getByRole("button", { name: /^Edit Weekdays / }),
+  ).toBeVisible();
+  await openSection(page, "Temporary access");
+  await page.getByLabel("Allow temporary access").check();
+  await openSection(page, "Lock");
   await page
-    .getByRole("combobox", { name: "Change policy", exact: true })
+    .getByRole("combobox", { name: "What unlocking takes" })
     .selectOption("none");
   await expect(
     page.getByText("Permanent changes are easier", { exact: false }),
@@ -216,7 +220,16 @@ test("refresh cannot silently rebase a pending edit onto a newer native revision
   await page.goto("/");
   await page.getByRole("button", { name: "Edit Social feeds" }).click();
   await page.evaluate(() => dispatchEvent(new Event("focus")));
-  await expect(page.locator("footer")).toContainText("after-refresh");
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window as any).sentCommands.filter(
+            (c: any) => c.type === "snapshot",
+          ).length,
+      ),
+    )
+    .toBeGreaterThanOrEqual(2);
   await page.getByRole("button", { name: "Save group" }).click();
   await expect(page.getByRole("dialog").getByRole("alert")).toContainText(
     "Stale edit rejected",
@@ -239,6 +252,7 @@ test("dialogs open at the top, notices stay on their page and each page has one 
   // A long editor used to open scrolled part-way down with a ring on "Close".
   expect(await dialog.evaluate((el) => el.scrollTop)).toBe(0);
   await expect(dialog).toBeFocused();
+  await openSection(page, "What it blocks");
   await page.getByLabel("Name", { exact: true }).fill("Quiet evenings");
   await page.getByRole("button", { name: "Save group" }).click();
   await expect(page.getByRole("status")).toContainText(
@@ -834,12 +848,8 @@ test("mac host: filter controls, lockdown locks, exports and group details are s
     .click();
   const editor = page.getByRole("dialog", { name: "New blocking group" });
   await editor.getByLabel("Name", { exact: true }).fill("Only work");
-  await editor.getByLabel("Enforcement").selectOption("allowOnly");
+  await editor.getByRole("combobox", { name: /^Blocks/ }).selectOption("allowOnly");
   await editor.getByRole("checkbox", { name: "Shopping", exact: true }).check();
-  await editor
-    .getByRole("checkbox", { name: "Daily limit", exact: true })
-    .check();
-  await editor.getByLabel("Daily limit (minutes)").fill("45");
   await editor.getByText("Identifiers & other platforms").click();
   await editor
     .getByLabel("Add Mac bundle identifiers")
@@ -847,6 +857,11 @@ test("mac host: filter controls, lockdown locks, exports and group details are s
   await editor
     .getByLabel("Windows executable paths")
     .fill("C:\\Games\\game.exe");
+  await openSection(page, "When");
+  await editor
+    .getByRole("checkbox", { name: "Daily limit", exact: true })
+    .check();
+  await editor.getByLabel("Daily limit (minutes)").fill("45");
   await noOverflow(page);
   await editor.getByRole("button", { name: "Save group" }).click();
   expect((await sent()).at(-1)).toMatchObject({
@@ -994,6 +1009,7 @@ test("iphone host: settings, protection and block-screen requests are shared", a
     .first()
     .click();
   const editor = page.getByRole("dialog", { name: "Edit blocking group" });
+  await openSection(page, "What it blocks");
   await expect(editor.getByText("Identifiers & other platforms")).toHaveCount(
     0,
   );

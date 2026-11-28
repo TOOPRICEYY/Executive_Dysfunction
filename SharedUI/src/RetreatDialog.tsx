@@ -12,6 +12,7 @@ import {
   retreatProblem,
   type RetreatForm,
 } from "./retreat-form.ts";
+import { policyName } from "./presentation.ts";
 
 /**
  * Creates a retreat, or changes a saved one. The host owns the rules: it
@@ -171,9 +172,9 @@ export function RetreatDialog({
             {!choices.length && <p>Create a Blocking Group first.</p>}
           </fieldset>
           <fieldset>
-            <legend>Changes and ending early</legend>
+            <legend>Lock</legend>
             <label>
-              Retreat lock
+              What changing or ending it early takes
               <select
                 value={form.changePolicy.kind}
                 onChange={(e) =>
@@ -181,12 +182,15 @@ export function RetreatDialog({
                 }
               >
                 {initial.changePolicy.kind === "inherited" && (
-                  <option value="inherited">Use the app default</option>
+                  <option value="inherited">{policyName("inherited")}</option>
                 )}
-                <option value="delay">Wait, then type a passage</option>
-                <option value="passage">Type a passage</option>
-                <option value="checkpoints">Repeated confirmations</option>
-                <option value="none">No confirmation required</option>
+                {(["delay", "passage", "checkpoints", "none"] as const).map(
+                  (k) => (
+                    <option key={k} value={k}>
+                      {policyName(k)}
+                    </option>
+                  ),
+                )}
               </select>
             </label>
             {["delay", "checkpoints"].includes(form.changePolicy.kind) && (

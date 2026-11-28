@@ -1,6 +1,12 @@
 import { test, expect, type Page } from "@playwright/test";
 import { previewSnapshot } from "../../src/preview.ts";
 import type { Snapshot } from "../../src/contract.ts";
+import {
+  isCompact,
+  noHorizontalOverflow,
+  openAllSections,
+  openSection,
+} from "./helpers.ts";
 
 /**
  * A WebView2-shaped host. Every command is recorded in `window.commands`.
@@ -151,6 +157,7 @@ test("a temporary-access maximum that is not whole hours saves unchanged", async
   await fakeHost(page, state);
   await page.goto("/");
   await page.getByRole("button", { name: `Edit ${name}` }).click();
+  await openAllSections(page);
   const field = page.getByLabel("Maximum temporary access (minutes)");
   await expect(field).toHaveValue("30");
   await page.getByLabel("Name", { exact: true }).fill("Renamed group");
@@ -168,6 +175,7 @@ test("the group editor names a problem instead of silently refusing to save", as
   await page
     .getByRole("button", { name: `Edit ${state.groups[0].name}` })
     .click();
+  await openSection(page, "Temporary access");
   const field = page.getByLabel("Maximum temporary access (minutes)");
   await field.fill("90");
   await expect(
@@ -176,14 +184,26 @@ test("the group editor names a problem instead of silently refusing to save", as
   await field.fill("");
   const problem = page.locator("[data-editor-problem]");
   await expect(problem).toContainText("1 to 480 minutes");
+  // The problem and Save stay in view together, whatever is scrolled.
+  await expect(problem).toBeInViewport();
   await expect(page.getByRole("button", { name: "Save group" })).toBeDisabled();
+  await expect(
+    page.getByRole("button", { name: "Save group" }),
+  ).toBeInViewport();
+  if (isCompact(page)) {
+    // On a phone a closed section's problem offers to show it.
+    await page.locator(".section-toggle", { hasText: /^Temporary access/ }).click();
+    await problem.getByRole("button", { name: "Show" }).click();
+    await expect(field).toBeVisible();
+  }
   await field.fill("600");
   await expect(problem).toContainText("1 to 480 minutes");
   await field.fill("45");
   await expect(problem).toHaveCount(0);
   // "Type a passage, then wait" starting from no wait used to block Save.
+  await openSection(page, "Lock");
   await page
-    .getByRole("combobox", { name: "Change policy", exact: true })
+    .getByRole("combobox", { name: "What unlocking takes" })
     .selectOption("delay");
   await expect(page.getByLabel("Unlock wait (days)")).toHaveValue("1");
   await page.getByRole("button", { name: "Save group" }).click();
@@ -214,6 +234,7 @@ test("choosing applications on a Mac adds to the list; a pre-seeded picker repla
   await page
     .getByRole("button", { name: `Edit ${state.groups[0].name}` })
     .click();
+  await openSection(page, "What it blocks");
   await page.getByRole("button", { name: "Choose applications" }).click();
   await expect(page.getByText("com.example.second")).toBeVisible();
   await expect(page.getByText("com.example.first")).toHaveCount(1);
@@ -236,12 +257,13 @@ test("the access dialog offers exactly the host's durations, and says when there
     unavailableReason: "This session's time is used up.",
   };
   state.groups[1].canEdit = true;
+  state.groups[1].status = "blocking";
+  state.groups[1].now = { state: "blocking", headline: "Blocking now" };
   await fakeHost(page, state);
   await page.goto("/");
   await page
-    .getByRole("button", { name: `Edit ${state.groups[0].name}` })
+    .getByRole("button", { name: `Temporary access for ${state.groups[0].name}` })
     .click();
-  await page.getByRole("button", { name: "Disable temporarily…" }).click();
   const dialog = page.getByRole("dialog", { name: /Temporary access/ });
   const select = dialog.getByLabel("For how long?");
   await expect(select).toHaveValue("10");
@@ -251,14 +273,14 @@ test("the access dialog offers exactly the host's durations, and says when there
       .evaluateAll((o) => o.map((v) => (v as HTMLOptionElement).value)),
   ).toEqual(["10", "30", "60"]);
   await dialog.getByRole("button", { name: "Cancel" }).click();
-  await page.getByRole("button", { name: "Cancel" }).click();
-  await page
-    .getByRole("button", { name: `Edit ${state.groups[1].name}` })
-    .click();
-  await expect(
-    page.getByRole("button", { name: "Disable temporarily…" }),
-  ).toBeDisabled();
-  await expect(page.getByText("This session's time is used up.")).toBeVisible();
+  // Nothing offered now: the row says why, with no dead button.
+  const line = page.locator(
+    `[data-group-access="${state.groups[1].id}"] .row-access`,
+  );
+  await expect(line).toHaveText(
+    "No temporary access right now. This session's time is used up.",
+  );
+  await expect(line.getByRole("button")).toHaveCount(0);
 });
 
 test("a block-screen request never keeps a duration the chosen group does not offer", async ({
@@ -295,11 +317,18 @@ test("a block-screen request never keeps a duration the chosen group does not of
   expect(sent).toMatchObject({ groupID: b.id, minutes: 10 });
 });
 
-test("temporary access granted from the editor does not make its Save fail", async ({
+test("temporary access asked ahead of a block, from the editor, does not make its Save fail", async ({
   page,
 }) => {
   const state = macHost();
   state.revision = "r1";
+  // Not blocking now: the row offers nothing, the editor offers asking ahead.
+  state.groups[0].status = "allowed";
+  state.groups[0].now = {
+    state: "upcoming",
+    changesAt: later(60),
+    headline: "Next block · in an hour",
+  };
   await fakeHost(page, state);
   await page.addInitScript(() => {
     const host = window as any;
@@ -336,8 +365,14 @@ test("temporary access granted from the editor does not make its Save fail", asy
   await page
     .getByRole("button", { name: `Edit ${state.groups[0].name}` })
     .click();
+  await expect(page.locator(".row-access")).toHaveCount(0);
+  await openSection(page, "What it blocks");
   await page.getByLabel("Name", { exact: true }).fill("Kept draft");
-  await page.getByRole("button", { name: "Disable temporarily…" }).click();
+  await openSection(page, "Temporary access");
+  await page
+    .locator("[data-access-ahead]")
+    .getByRole("button", { name: "Temporary access…" })
+    .click();
   const access = page.getByRole("dialog", { name: /Temporary access/ });
   await access
     .getByLabel("What will you do with this time, and when will you stop?")
@@ -405,6 +440,7 @@ async function challengeHost(
   await page
     .getByRole("button", { name: `Edit ${state.groups[0].name}` })
     .click();
+  await openSection(page, "Lock");
   await page.getByRole("button", { name: "Start unlock…" }).click();
   return page.getByRole("dialog", { name: "Unlock group changes" });
 }
@@ -552,6 +588,7 @@ test("closing asks before throwing away typed work, and only then", async ({
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await open.click();
+  await openSection(page, "What it blocks");
   await page.getByLabel("Name", { exact: true }).fill("A new name");
   await page.keyboard.press("Escape");
   const ask = page.locator("[data-discard]");
@@ -661,7 +698,7 @@ test("a host without retreats or lockdown shows no dead controls for them", asyn
   );
   await page.getByRole("button", { name: "History", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "Temporary access" }),
+    page.getByRole("heading", { name: "Bypasses" }),
   ).toBeVisible();
   await expect(page.getByText("Past retreats")).toHaveCount(0);
 });
@@ -690,9 +727,11 @@ test("a scheduled retreat says when it starts instead of a disabled end button",
   await page.getByRole("button", { name: "Retreats", exact: true }).click();
   const row = page.locator("article", { hasText: "Quiet week" });
   await expect(row).toContainText("Starts ");
-  await expect(row).toContainText("Until then it can be edited.");
-  await expect(row).toContainText("Changes: Repeated confirmations");
-  await expect(row).toContainText("Scheduled · v1");
+  await expect(row).toContainText("Editable until it starts.");
+  await expect(row).toContainText("Lock: Repeated confirmations");
+  await expect(row.locator(".chip")).toHaveText("Scheduled");
+  // No version numbers: nothing a person needs.
+  await expect(row).not.toContainText(/\bv1\b/);
   await expect(
     row.getByRole("button", { name: "Request early end" }),
   ).toHaveCount(0);
@@ -721,7 +760,9 @@ test("the compact add menu closes on Escape and on a tap outside it", async ({
   await expect(page.getByRole("menu")).toHaveCount(0);
 });
 
+/** The painted grid is the wide screen's; a phone edits a list of ranges. */
 async function openPainter(page: Page) {
+  if (isCompact(page)) await page.setViewportSize({ width: 820, height: 1100 });
   const state = macHost();
   state.groups[0].schedule = { mode: "block", slots: [] };
   await fakeHost(page, state);
@@ -824,8 +865,15 @@ test("the schedule can be painted from the keyboard", async ({ page }) => {
 test("on a touch screen every form field is at least 16px, so focusing one never zooms", async ({
   page,
 }) => {
-  await openPainter(page);
+  const state = macHost();
+  await fakeHost(page, state);
+  await page.goto("/");
   test.skip(!(await touchMode(page)), "Touch screens only");
+  await page
+    .getByRole("button", { name: `Edit ${state.groups[0].name}` })
+    .click();
+  await openAllSections(page);
+  await page.getByRole("button", { name: "Add time range" }).click();
   const sizes = await page.evaluate(() =>
     [...document.querySelectorAll("input, select, textarea")]
       .filter(
@@ -961,7 +1009,14 @@ test("windows service shape: nothing reads as blocking or shows a raw timestamp"
   await expect(page.getByText(/\d{4}-\d{2}-\d{2}T\d{2}:/)).toHaveCount(0);
   const pending = page.locator(`[data-group-pending="${state.groups[1].id}"]`);
   await expect(pending).toContainText("Access requested · opens");
-  await expect(pending).not.toContainText("Blocking until then");
+  await expect(pending).not.toContainText(/[Bb]locking/);
+  // Not confirmed is not "not blocking": the request is still one step away.
+  await expect(
+    page.getByRole("button", {
+      name: `Temporary access for ${state.groups[0].name}`,
+    }),
+  ).toBeVisible();
+  expect(await noHorizontalOverflow(page)).toBe(true);
   for (const name of ["Lockdown", "New retreat", "Retreats"])
     await expect(page.getByRole("button", { name, exact: true })).toHaveCount(
       0,
@@ -969,7 +1024,8 @@ test("windows service shape: nothing reads as blocking or shows a raw timestamp"
   await page
     .getByRole("button", { name: `Edit ${state.groups[2].name}` })
     .click();
-  await page.getByRole("button", { name: "Disable temporarily…" }).click();
+  await openSection(page, "Temporary access");
+  await page.getByRole("button", { name: "Temporary access…" }).click();
   const select = page
     .getByRole("dialog", { name: /Temporary access/ })
     .getByLabel("For how long?");

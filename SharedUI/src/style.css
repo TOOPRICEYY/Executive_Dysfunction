@@ -439,18 +439,18 @@
     color: var(--muted);
     flex-shrink: 0;
   }
-  /* Granted temporary access inside its wait: a secondary line under a row
-     that still reads as blocking. */
-  .row-with-pending {
+  /* A blocking row's temporary-access line: the request in one step, or
+     cancelling, resuming, or why there is nothing to ask for. */
+  .row-with-access {
     border-bottom: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
   }
-  .row-with-pending:last-child {
+  .row-with-access:last-child {
     border-bottom: 0;
   }
-  .row-with-pending > .object-row {
+  .row-with-access > .object-row {
     border-bottom: 0;
   }
-  .row-pending {
+  .row-access {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -462,11 +462,19 @@
     color: var(--ink);
     min-width: 0;
   }
-  .row-pending > span {
+  .row-access > span {
+    flex: 1 1 12em;
     min-width: 0;
     overflow-wrap: anywhere;
   }
-  .compact .row-pending {
+  .row-access.access-none > span {
+    color: var(--muted);
+  }
+  .row-access button {
+    min-height: 44px;
+    flex-shrink: 0;
+  }
+  .compact .row-access {
     padding: 0 12px 10px 28px;
   }
   .field-note {
@@ -474,20 +482,6 @@
     font-size: 12px;
     color: var(--muted);
     overflow-wrap: anywhere;
-  }
-  .access-pending small {
-    display: block;
-  }
-  .row-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 0 20px 12px 43px;
-  }
-  .row-actions button {
-    font-size: 11px;
-    min-height: 32px;
-    padding: 6px 10px;
   }
   .group-search {
     padding: 16px;
@@ -2121,6 +2115,199 @@
     font-weight: 700;
     color: var(--muted);
     text-transform: uppercase;
+  }
+
+  /* Editor sections: on a phone each collapses to its title and summary. */
+  .editor-section > header h3 {
+    margin: 0;
+  }
+  .section-toggle {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 44px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    text-align: left;
+    font: inherit;
+    font-size: 17px;
+    font-weight: 600;
+  }
+  .section-toggle:hover:not(:disabled) {
+    background: transparent;
+  }
+  .section-toggle small {
+    margin-top: 2px;
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .section-toggle[aria-expanded="false"] .collapse-caret {
+    transform: rotate(-90deg);
+  }
+  .editor-section.is-closed {
+    gap: 0;
+  }
+  .section-body {
+    display: grid;
+    gap: 16px;
+    min-width: 0;
+  }
+  .editor fieldset.limits,
+  .editor fieldset.category-grid {
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
+  }
+  .check > span {
+    display: grid;
+    gap: 2px;
+  }
+  .check > span small {
+    font-size: 12px;
+  }
+  .delete-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  .delete-row span {
+    font-weight: 700;
+  }
+  .dialog-actions .form-problem {
+    flex: 1 1 100%;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+  }
+
+  /* The schedule as a list of time ranges. */
+  .ranges {
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+  }
+  .ranges-intro {
+    font-size: 12px;
+  }
+  .range-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border: 1px solid var(--line);
+  }
+  .range-list > li + li {
+    border-top: 1px solid color-mix(in srgb, var(--line) 50%, transparent);
+  }
+  .range-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+  }
+  .range-row > span {
+    flex: 1 1 12em;
+    min-width: 0;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .range-row button {
+    min-height: 44px;
+  }
+  .ranges > button {
+    justify-self: start;
+    min-height: 44px;
+  }
+  .editor .range-form,
+  .range-form {
+    border: 0;
+    padding: 12px;
+    gap: 12px;
+    background: var(--soft);
+  }
+  .range-form legend {
+    padding: 0;
+    float: left;
+    font-weight: 700;
+  }
+  .range-form .weekdays {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(44px, 1fr));
+    margin: 0;
+    gap: 6px;
+    clear: left;
+  }
+  .day-toggle {
+    position: relative;
+    display: block;
+    min-height: 44px;
+  }
+  .day-toggle input {
+    position: absolute;
+    opacity: 0;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    cursor: pointer;
+  }
+  .day-toggle span {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding: 0 4px;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    font: 700 11px var(--mono);
+    text-transform: uppercase;
+  }
+  .day-toggle input:checked + span {
+    background: var(--accent);
+    color: #000;
+  }
+  .day-toggle input:focus-visible + span {
+    outline: 3px solid var(--focus);
+    outline-offset: 2px;
+  }
+  .range-form .time-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .range-form .time-row label {
+    flex: 1 1 8em;
+  }
+  .range-form .time-row input {
+    min-width: 0;
+  }
+  .range-form .actions {
+    justify-content: flex-end;
+  }
+
+  /* Dashboard: one column when nothing sits beside the groups. */
+  .dashboard-columns.single {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .now-header .row-badge {
+    margin-top: 8px;
+  }
+  .device-panel {
+    margin-top: 24px;
+  }
+  .device-panel .status-controls {
+    border-top: 0;
+    padding: 12px 0 0;
+  }
+  .schedule-panel,
+  .bypass-panel {
+    margin-bottom: 24px;
   }
 
   /* Compact (iPhone-class) structure. */

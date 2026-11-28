@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { Snapshot } from "./contract.ts";
 import { Modal } from "./components.tsx";
 import { when } from "./view-format.ts";
-import { endMoment } from "./presentation.ts";
+import { endMoment, reasonLabels } from "./presentation.ts";
 
 export function History({
   snapshot,
@@ -25,11 +25,11 @@ export function History({
     ...snapshot.bypasses.map((b) => [b.groupID, b.groupName] as const),
   ]);
   return (
-    <Modal title="Temporary access history" onClose={onClose} wide>
+    <Modal title="Bypass history" onClose={onClose} wide>
       <div className="dialog-content">
         <div className="time-row">
           <label>
-            Blocking group
+            Blocking Group
             <select value={group} onChange={(e) => setGroup(e.target.value)}>
               <option value="all">All groups</option>
               {[...groupNames].map(([id, name]) => (
@@ -54,7 +54,8 @@ export function History({
           </label>
         </div>
         <p>
-          {events.length} successful grants · this device’s available history
+          {events.length} {events.length === 1 ? "use" : "uses"} of temporary
+          access on this device
         </p>
         {events
           .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))
@@ -66,16 +67,10 @@ export function History({
                   {when(b.startedAt)} — {endMoment(b.endsAt, b.startedAt)}
                 </p>
               </div>
-              <span>
-                {b.reason === "conscious"
-                  ? "Conscious intervention"
-                  : b.reason === "edulgence"
-                    ? "E-dulgance"
-                    : "Intent not recorded"}
-              </span>
+              <span>{reasonLabels[b.reason]}</span>
             </article>
           ))}
-        {!events.length && <p>No grants in this range.</p>}
+        {!events.length && <p>No temporary access used in this range.</p>}
       </div>
     </Modal>
   );

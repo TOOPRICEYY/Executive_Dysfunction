@@ -7,10 +7,9 @@ import {
   useRef,
   useState,
 } from "react";
-import { LockKey, LockOpen } from "@phosphor-icons/react";
-import type { Group, UnlockState } from "./contract.ts";
-import { clock, days, daySegments, moment } from "./presentation.ts";
-import { labels, when } from "./view-format.ts";
+import { CaretDown, LockKey, LockOpen } from "@phosphor-icons/react";
+import type { UnlockState } from "./contract.ts";
+import { when } from "./view-format.ts";
 import { unlockView } from "./controls.ts";
 
 export function SectionHeading({
@@ -32,78 +31,59 @@ export function SectionHeading({
     </div>
   );
 }
-export function Empty({ title, detail }: { title: string; detail: string }) {
-  return (
-    <section className="empty">
-      <h2>{title}</h2>
-      <p>{detail}</p>
-    </section>
-  );
-}
-export function ScheduleStrip({ group }: { group: Group }) {
-  return (
-    <div
-      className="schedule-strip"
-      aria-label={`${group.schedule.mode === "allow" ? "Allowance" : "Blocking"} windows by day`}
-    >
-      {days.map((day) => (
-        <div key={day.id}>
-          <span>{day.name}</span>
-          <div className="day-track">
-            {daySegments(group.schedule.slots, day.id).map(
-              ([start, end], i) => (
-                <i
-                  key={i}
-                  style={{
-                    left: `${(start / 1440) * 100}%`,
-                    width: `${((end - start) / 1440) * 100}%`,
-                  }}
-                  title={`${day.name} ${clock(start)}–${clock(end)}`}
-                />
-              ),
-            )}
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-export function GroupCard({
-  group: g,
-  onEdit,
-  onAccess,
-  onResume,
+/**
+ * A panel whose body can be hidden, with a one-line summary that stays
+ * visible. Used for the dashboard's secondary sections.
+ */
+export function Collapsible({
+  title,
+  summary,
+  label,
+  open,
+  setOpen,
+  className = "",
+  children,
 }: {
-  group: Group;
-  onEdit(): void;
-  onAccess?: () => void;
-  onResume?: () => void;
+  title: React.ReactNode;
+  summary?: React.ReactNode;
+  /** The toggle's accessible name, when the title alone is not it. */
+  label?: string;
+  open: boolean;
+  setOpen(open: boolean): void;
+  className?: string;
+  children: React.ReactNode;
 }) {
+  const body = useId();
   return (
-    <article className={`group-card panel status-${g.status}`}>
-      <div className="section-heading">
-        <h3>{g.name}</h3>
-        <span className="tag">{labels[g.status]}</span>
-      </div>
-      <p className="group-detail">
-        {g.detail}
-        {g.suspendedUntil && <> · until {moment(g.suspendedUntil)}</>}
-      </p>
-      <ScheduleStrip group={g} />
-      <div className="card-bottom">
+    <section
+      className={`panel collapsible ${className}`.trim()}
+      aria-label={label}
+    >
+      <button
+        type="button"
+        className="collapse-head"
+        aria-expanded={open}
+        aria-controls={body}
+        aria-label={label}
+        onClick={() => setOpen(!open)}
+      >
         <span>
-          {g.domains.length} websites ·{" "}
-          {g.applicationSummary ?? `${g.applications.length} apps`}
+          <strong>{title}</strong>
+          {summary && <small>{summary}</small>}
         </span>
-        <div className="actions">
-          {onAccess && <button onClick={onAccess}>Temporary access</button>}
-          {onResume && <button onClick={onResume}>Resume blocking</button>}
-          <button aria-label={`Edit ${g.name}`} onClick={onEdit}>
-            Open group
-          </button>
+        <CaretDown
+          size={14}
+          weight="bold"
+          className="collapse-caret"
+          aria-hidden="true"
+        />
+      </button>
+      {open && (
+        <div className="collapse-body" id={body}>
+          {children}
         </div>
-      </div>
-    </article>
+      )}
+    </section>
   );
 }
 /** Closes the surrounding dialog, asking first if it holds unsaved work. */
