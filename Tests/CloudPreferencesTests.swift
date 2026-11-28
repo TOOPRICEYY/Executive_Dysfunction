@@ -857,4 +857,94 @@ extension CloudPreferencesTests {
         XCTAssertFalse(weakens(retreatEdit(holding: [social], to: [longer])))
         XCTAssertFalse(weakens(retreatEdit(holding: [social], to: [social])))
     }
+
+    // MARK: - App default resolves to a real lock (audit round 1, finding 2)
+
+    private func appDefaultFixture(published: CloudRuleLockdownPreference?) -> (CloudPreferencesDocument, UUID, UUID) {
+        let inheritingID = UUID(), explicitID = UUID()
+        let targets = CloudBlockingTargets(domains: [CloudDomainPreference(domain: "news.example", category: "news", source: "user")])
+        var inheriting = CloudBlockingGroup(id: inheritingID, name: "Inherits", isEnabled: true)
+        inheriting.targets = targets
+        inheriting.modificationPolicy = CloudRuleLockdownPreference(severity: "appDefault")
+        var explicit = CloudBlockingGroup(id: explicitID, name: "Explicit", isEnabled: true)
+        explicit.targets = targets
+        explicit.modificationPolicy = CloudRuleLockdownPreference(severity: "passageOnly", passageWordCount: 60)
+        let document = CloudPreferencesDocument(
+            baseline: CloudBaseline(blockingGroups: [inheriting, explicit]),
+            appDefaultPolicy: published.map { CloudAppDefaultPolicy(policy: $0, publisherID: UUID(), modifiedAt: Date(timeIntervalSince1970: 1)) }
+        )
+        return (document, inheritingID, explicitID)
+    }
+
+    private var threeDayAppLock: CloudRuleLockdownPreference { CloudRuleLockdownPreference(severity: "delayed", unlockDelayDays: 3, passageWordCount: 80) }
+
+    func testAppDefaultGroupCompilesToThePublishedAppWideLock() throws {
+        let (document, inheritingID, _) = appDefaultFixture(published: threeDayAppLock)
+        let rule = try XCTUnwrap(document.compiledRules().first { $0.id == inheritingID })
+        // Before the fix this was "none": the group had no lock at all.
+        XCTAssertEqual(rule.lockdown.severity, "delayed")
+        XCTAssertEqual(rule.lockdown.unlockDelayDays, 3)
+        XCTAssertEqual(rule.lockdown.passageWordCount, 80)
+        XCTAssertEqual(document.compiledRules(at: Date()).first { $0.id == inheritingID }?.lockdown, rule.lockdown)
+    }
+
+    func testAppDefaultWithoutAnyPublishedProtectionStillMeansNoLock() throws {
+        let (document, inheritingID, explicitID) = appDefaultFixture(published: nil)
+        XCTAssertEqual(document.compiledRules().first { $0.id == inheritingID }?.lockdown.severity, "none")
+        // An explicit group compiles identically with or without a published default.
+        let (published, _, _) = appDefaultFixture(published: threeDayAppLock)
+        func explicitRule(_ doc: CloudPreferencesDocument) -> CloudRuleLockdownPreference? {
+            doc.compiledRules().first { $0.name == "Explicit" }?.lockdown
+        }
+        XCTAssertEqual(explicitRule(document), explicitRule(published))
+        XCTAssertEqual(explicitRule(document)?.severity, "passageOnly")
+        _ = explicitID
+    }
+
+    func testDocumentWithoutAppDefaultEncodesAndDecodesAsBefore() throws {
+        let (document, _, _) = appDefaultFixture(published: nil)
+        let json = try XCTUnwrap(String(data: JSONEncoder().encode(document), encoding: .utf8))
+        XCTAssertFalse(json.contains("appDefaultPolicy"))
+        let legacy = Data(#"{"schemaVersion":3,"baseline":{"id":"00000000-0000-0000-0000-000000000001","modifiedAt":0,"blockingGroups":[],"modificationPolicy":{"severity":"none"}}}"#.utf8)
+        XCTAssertNil(try JSONDecoder().decode(CloudPreferencesDocument.self, from: legacy).appDefaultPolicy)
+        let (published, _, _) = appDefaultFixture(published: threeDayAppLock)
+        let roundTrip = try JSONDecoder().decode(CloudPreferencesDocument.self, from: JSONEncoder().encode(published))
+        XCTAssertEqual(roundTrip.appDefaultPolicy, published.appDefaultPolicy)
+    }
+
+    func testAppDefaultCannotBeLoosenedByAbsenceOrByAnotherDevice() {
+        let phone = UUID(), otherPhone = UUID()
+        let published = CloudAppDefaultPolicy(policy: threeDayAppLock, publisherID: phone, modifiedAt: Date(timeIntervalSince1970: 1))
+        // The Mac (no local setting) keeps the last value when an older build
+        // re-saved the document without it.
+        XCTAssertEqual(CloudAppDefaultPolicy.resolve(incoming: nil, lastKnown: published, local: nil), published)
+        XCTAssertEqual(CloudAppDefaultPolicy.resolve(incoming: published, lastKnown: nil, local: nil), published)
+        // Another iPhone with a looser setting cannot lower it, even via absence.
+        let none = CloudAppDefaultPolicy.unprotected
+        XCTAssertEqual(CloudAppDefaultPolicy.resolve(incoming: published, lastKnown: nil, local: (none, otherPhone))?.policy, threeDayAppLock)
+        XCTAssertEqual(CloudAppDefaultPolicy.resolve(incoming: nil, lastKnown: published, local: (none, otherPhone))?.policy, threeDayAppLock)
+        // ...but may raise it.
+        let stricter = CloudRuleLockdownPreference(severity: "delayed", unlockDelayDays: 7, passageWordCount: 80)
+        XCTAssertEqual(CloudAppDefaultPolicy.resolve(incoming: published, lastKnown: nil, local: (stricter, otherPhone))?.policy, stricter)
+        // The publisher loosens its own value (its own app-wide unlock gated that).
+        XCTAssertEqual(CloudAppDefaultPolicy.resolve(incoming: published, lastKnown: nil, local: (none, phone))?.policy, none)
+        // Nothing to protect and nothing published: the document stays as before.
+        XCTAssertNil(CloudAppDefaultPolicy.resolve(incoming: nil, lastKnown: nil, local: (none, phone)))
+    }
+
+    func testIPhoneProjectionKeepsAppDefaultForLiveResolution() throws {
+        let (document, inheritingID, explicitID) = appDefaultFixture(published: nil)
+        let projected = document.compiledRulesResolvingAppDefaultLive(localAppDefault: threeDayAppLock)
+        XCTAssertEqual(projected.first { $0.id == inheritingID }?.lockdown.severity, "appDefault")
+        XCTAssertEqual(projected.first { $0.id == explicitID }?.lockdown, document.compiledRules().first { $0.id == explicitID }?.lockdown)
+    }
+
+    func testLegacyOwnershipMigrationDoesNotEraseAppDefault() {
+        let activity = CloudActivityGroup(name: "Feeds", domains: [CloudDomainPreference(domain: "a.example", category: "social", source: "user")])
+        var group = CloudBlockingGroup(name: "Linked", activityGroupIDs: [activity.id])
+        group.modificationPolicy = CloudRuleLockdownPreference(severity: "appDefault")
+        let owned = group.owningTargets(from: [activity])
+        XCTAssertNotNil(owned.targets)
+        XCTAssertEqual(owned.modificationPolicy.severity, "appDefault")
+    }
 }

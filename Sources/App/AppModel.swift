@@ -124,6 +124,14 @@ final class AppModel: ObservableObject {
         retreatUnlockProcesses = SharedConfiguration.loadRetreatUnlockProcesses()
         ruleTimeAllowances = SharedConfiguration.loadRuleTimeAllowances()
         pendingTemporaryAccessRequest = ShieldTemporaryAccessCoordinator.loadPendingRequest()
+        // Publish this iPhone's app-wide protection in the synced document so
+        // the Mac resolves "App default" groups to it (never looser than the
+        // value it last saw). This iPhone itself keeps resolving them live
+        // against its own setting; see `localRuleProjection`.
+        cloudStore.appDefaultResolver = CloudAppDefaultRetention.resolver(
+            defaults: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard,
+            local: { AppModel.cloudPolicy(for: SharedConfiguration.loadLockdownConfiguration()) }
+        )
         bootstrapPortableArchitecture()
         refreshLockdown()
         refreshRuleLockdowns()
@@ -295,6 +303,8 @@ final class AppModel: ObservableObject {
         }
         lockdownConfiguration = configuration
         SharedConfiguration.saveLockdownConfiguration(configuration)
+        // The Mac resolves "App default" groups with the published value.
+        try? cloudStore.publishAppDefaultPolicyIfNeeded()
         if !configuration.isEnabled { storeUnlockProcess(nil) }
         refreshLockdown()
         refreshRuleLockdowns()
@@ -520,15 +530,20 @@ final class AppModel: ObservableObject {
     }
 
     private var retreatAppDefaultPolicy: CloudRuleLockdownPreference {
+        Self.cloudPolicy(for: lockdownConfiguration)
+    }
+
+    /// The app-wide change protection as a portable edit-lock policy.
+    nonisolated static func cloudPolicy(for configuration: LockdownConfiguration) -> CloudRuleLockdownPreference {
         CloudRuleLockdownPreference(
-            severity: lockdownConfiguration.isEnabled
-                ? (lockdownConfiguration.repeatConfirmations ? "repeatedConfirmations" :
-                    (lockdownConfiguration.unlockDelayDays > 0 ? "delayed" : "passageOnly"))
+            severity: configuration.isEnabled
+                ? (configuration.repeatConfirmations ? "repeatedConfirmations" :
+                    (configuration.unlockDelayDays > 0 ? "delayed" : "passageOnly"))
                 : "none",
-            unlockDelayDays: lockdownConfiguration.unlockDelayDays,
-            passageWordCount: lockdownConfiguration.passageWordCount,
-            confirmationWindowHours: lockdownConfiguration.confirmationWindowHours,
-            editWindowHours: lockdownConfiguration.editWindowHours
+            unlockDelayDays: configuration.unlockDelayDays,
+            passageWordCount: configuration.passageWordCount,
+            confirmationWindowHours: configuration.confirmationWindowHours,
+            editWindowHours: configuration.editWindowHours
         )
     }
 
@@ -1199,6 +1214,7 @@ final class AppModel: ObservableObject {
     }
 
     private func bootstrapPortableArchitecture() {
+        try? cloudStore.publishAppDefaultPolicyIfNeeded()
         var document = (try? cloudStore.load()) ?? CloudPreferencesDocument()
         if document.activityGroups.isEmpty,
            document.baseline.blockingGroups.isEmpty,
@@ -1376,7 +1392,10 @@ final class AppModel: ObservableObject {
             }
         }
 
-        return document.compiledRules(at: date).map { cloud in
+        // "App default" groups resolve against this iPhone's own app-wide
+        // protection, live, as native rules always have; they no longer
+        // collapse to "none" on the way through the synced document.
+        return document.compiledRulesResolvingAppDefaultLive(at: date, localAppDefault: retreatAppDefaultPolicy).map { cloud in
             var rule = CloudRuleBridge.applying(cloud, to: existingByID[cloud.id])
             if let group = blockingByID[cloud.id] {
                 rule.selection = selectionForBlockingGroup(group)
@@ -1448,15 +1467,15 @@ final class AppModel: ObservableObject {
         proposedDocument: CloudPreferencesDocument,
         at date: Date
     ) -> Bool {
-        let existing = cloudDocument.compiledRules(at: date).first { $0.id == id }
-        let proposed = proposedDocument.compiledRules(at: date).first { $0.id == id }
+        let existing = cloudDocument.compiledRules(at: date, appDefault: CloudAppDefaultPolicy.unprotected).first { $0.id == id }
+        let proposed = proposedDocument.compiledRules(at: date, appDefault: CloudAppDefaultPolicy.unprotected).first { $0.id == id }
         return existing != nil && existing == proposed
     }
 
     private func portableTargetsAreSameOrStricter(_ id: UUID, proposedDocument: CloudPreferencesDocument, at date: Date) -> Bool {
         CloudPortableTargetRestriction.canReplace(
-            cloudDocument.compiledRules(at: date).first { $0.id == id },
-            with: proposedDocument.compiledRules(at: date).first { $0.id == id }
+            cloudDocument.compiledRules(at: date, appDefault: CloudAppDefaultPolicy.unprotected).first { $0.id == id },
+            with: proposedDocument.compiledRules(at: date, appDefault: CloudAppDefaultPolicy.unprotected).first { $0.id == id }
         )
     }
 

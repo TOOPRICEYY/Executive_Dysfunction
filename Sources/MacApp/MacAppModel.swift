@@ -123,6 +123,10 @@ final class MacAppModel: ObservableObject {
                 )
             }
         }
+        // The Mac has no app-wide setting of its own: it resolves "App
+        // default" groups with the iPhone's published one, and keeps the last
+        // value it saw when a document arrives without it.
+        store.appDefaultResolver = CloudAppDefaultRetention.resolver(defaults: .standard)
         MacLockLedger.migrateLegacyState()
         TamperJournal.shared.install(storage: MacLockLedger.shared, origin: "mac-app")
         ClockTamperGuard.shared.install(defaults: MacLockLedger.shared)

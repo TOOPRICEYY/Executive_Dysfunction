@@ -867,4 +867,24 @@ extension LockdownTests {
         XCTAssertEqual(cloud.lockdown.effectiveTemporaryAccessWaitMinutes, 15)
         XCTAssertEqual(CloudRuleBridge.applying(cloud, to: nil).lockdownPolicy.effectiveTemporaryAccessWaitMinutes, 15)
     }
+
+    // Audit round 1, finding 2: an "App default" group synced through the
+    // document reaches this iPhone as a native rule that inherits the app-wide
+    // protection, instead of collapsing to an unlocked "none".
+    func testAppDefaultGroupFromTheDocumentIsLockedByTheAppWideProtection() throws {
+        var group = CloudBlockingGroup(name: "Inherits", isEnabled: true)
+        group.targets = CloudBlockingTargets(domains: [CloudDomainPreference(domain: "news.example", category: "news", source: "user")])
+        group.modificationPolicy = CloudRuleLockdownPreference(severity: "appDefault")
+        let document = CloudPreferencesDocument(baseline: CloudBaseline(blockingGroups: [group]))
+        var appLock = LockdownConfiguration()
+        appLock.isEnabled = true
+        appLock.unlockDelayDays = 3
+        let cloud = try XCTUnwrap(document.compiledRulesResolvingAppDefaultLive(localAppDefault: AppModel.cloudPolicy(for: appLock)).first)
+        let rule = CloudRuleBridge.applying(cloud, to: nil)
+        XCTAssertEqual(rule.lockdownPolicy.severity, .appDefault)
+        XCTAssertTrue(rule.lockdownPolicy.configuration(appDefault: appLock).isEnabled)
+        XCTAssertEqual(rule.lockdownPolicy.configuration(appDefault: appLock).unlockDelayDays, 3)
+        // With no app-wide protection the same group stays freely editable.
+        XCTAssertFalse(rule.lockdownPolicy.configuration(appDefault: LockdownConfiguration()).isEnabled)
+    }
 }
