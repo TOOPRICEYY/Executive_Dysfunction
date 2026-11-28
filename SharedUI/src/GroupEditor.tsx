@@ -16,12 +16,15 @@ import {
 import { Modal, NumberField } from "./components.tsx";
 import {
   categoryLabels,
-  groupDetailsProblem,
+  groupEditorProblem,
+  temporaryMaximumRange,
   withGroupDetails,
 } from "./controls.ts";
 import { websiteCategories, type DomainCategory } from "./contract.ts";
 import {
   accessTimingDescription,
+  minutesText,
+  offeredDurations,
   temporaryPassageDescription,
   waitMinutes,
 } from "./temporary-passage.ts";
@@ -398,7 +401,7 @@ export function GroupEditor({
   const [draft, setDraft] = useState(() =>
     details ? withGroupDetails(group, otherTargets) : group,
   );
-  const detailsProblem = details ? groupDetailsProblem(draft) : "";
+  const problem = groupEditorProblem(draft, details);
   const domainList = () => [
     ...new Set(domains.split(/[\s,]+/).filter(Boolean)),
   ];
@@ -439,9 +442,10 @@ export function GroupEditor({
     >
       <form
         className="editor"
+        noValidate
         onSubmit={(e) => {
           e.preventDefault();
-          if (detailsProblem) return;
+          if (problem) return;
           void onSave({
             ...draft,
             name: draft.name.trim(),
@@ -496,7 +500,6 @@ export function GroupEditor({
               <label>
                 Name
                 <input
-                  required
                   maxLength={120}
                   value={draft.name}
                   placeholder="Blocking group name"
@@ -647,7 +650,17 @@ export function GroupEditor({
                     const reply = await onPick();
                     if (reply?.applications)
                       patch({
-                        applications: reply.applications,
+                        // A picker that opened on the current selection (iPhone)
+                        // returns the whole list; one that shows only what was
+                        // just chosen (Mac, Windows) adds to it.
+                        applications: reply.replaces
+                          ? reply.applications
+                          : [
+                              ...new Set([
+                                ...draft.applications,
+                                ...reply.applications,
+                              ]),
+                            ],
                         applicationSummary: reply.applicationSummary,
                         selectionToken: reply.selectionToken,
                       });
@@ -733,7 +746,6 @@ export function GroupEditor({
                             if (Number.isFinite(h + m))
                               slotPatch(s.id, { startMinutes: h * 60 + m });
                           }}
-                          required
                         />
                       </label>
                       <label>
@@ -752,7 +764,6 @@ export function GroupEditor({
                             if (Number.isFinite(h + m))
                               slotPatch(s.id, { endMinutes: h * 60 + m });
                           }}
-                          required
                         />
                       </label>
                       <button
@@ -843,7 +854,7 @@ export function GroupEditor({
                     <button
                       type="button"
                       className="danger"
-                      disabled={busy}
+                      disabled={busy || !offeredDurations(current.temporaryPolicy).length}
                       onClick={onAccess}
                     >
                       {current.suspendedUntil || current.accessOpensAt
@@ -851,8 +862,9 @@ export function GroupEditor({
                         : "Disable temporarily…"}
                     </button>
                     <small>
-                      {temporaryPassageDescription(current)} Up to{" "}
-                      {current.temporaryPolicy.maximumMinutes / 60} hour(s).
+                      {offeredDurations(current.temporaryPolicy).length
+                        ? `${temporaryPassageDescription(current)} Up to ${minutesText(current.temporaryPolicy.maximumMinutes)} at a time, extensions included.`
+                        : `No time can be requested right now.${current.temporaryPolicy.unavailableReason ? ` ${current.temporaryPolicy.unavailableReason}` : ""}`}
                     </small>
                   </div>
                 )
@@ -894,6 +906,7 @@ export function GroupEditor({
                       </label>
                       {value !== null && (
                         <NumberField
+free
                           label={label}
                           value={value}
                           min={1}
@@ -919,14 +932,21 @@ export function GroupEditor({
                 Change policy
                 <select
                   value={draft.changePolicy.kind}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const kind = e.target.value as Group["changePolicy"]["kind"];
                     patch({
                       changePolicy: {
                         ...draft.changePolicy,
-                        kind: e.target.value as Group["changePolicy"]["kind"],
+                        kind,
+                        // A wait of 0 days is not a wait: start from one.
+                        delayDays:
+                          (kind === "delay" || kind === "checkpoints") &&
+                          !(draft.changePolicy.delayDays >= 1)
+                            ? 1
+                            : draft.changePolicy.delayDays,
                       },
-                    })
-                  }
+                    });
+                  }}
                 >
                   {group.changePolicy.kind === "inherited" && (
                     <option value="inherited">
@@ -941,6 +961,7 @@ export function GroupEditor({
               </label>
               {["delay", "checkpoints"].includes(draft.changePolicy.kind) && (
                 <NumberField
+free
                   label="Unlock wait (days)"
                   value={draft.changePolicy.delayDays}
                   min={1}
@@ -954,6 +975,7 @@ export function GroupEditor({
               )}
               {draft.changePolicy.kind !== "none" && (
                 <NumberField
+free
                   label="Confirmation passage (words)"
                   value={draft.changePolicy.words}
                   min={20}
@@ -966,6 +988,7 @@ export function GroupEditor({
               {details &&
                 !["none", "inherited"].includes(draft.changePolicy.kind) && (
                   <NumberField
+free
                     label="Edit window after unlocking (hours)"
                     value={draft.changePolicy.editWindowHours ?? 24}
                     min={1}
@@ -982,6 +1005,7 @@ export function GroupEditor({
                 )}
               {details && draft.changePolicy.kind === "checkpoints" && (
                 <NumberField
+free
                   label="Checkpoint window (hours)"
                   value={draft.changePolicy.confirmationWindowHours ?? 24}
                   min={1}
@@ -1022,6 +1046,7 @@ export function GroupEditor({
               {draft.temporaryPolicy.allowed && (
                 <>
                   <NumberField
+free
                     label="Base access passage (words)"
                     value={draft.temporaryPolicy.words}
                     min={20}
@@ -1033,29 +1058,37 @@ export function GroupEditor({
                     }
                   />
                   <NumberField
-                    label="Maximum temporary access (hours)"
-                    value={draft.temporaryPolicy.maximumMinutes / 60}
-                    min={1}
-                    max={8}
-                    onChange={(h) =>
+free
+                    label="Maximum temporary access (minutes)"
+                    value={draft.temporaryPolicy.maximumMinutes}
+                    min={temporaryMaximumRange.min}
+                    max={temporaryMaximumRange.max}
+                    hint={
+                      Number.isInteger(draft.temporaryPolicy.maximumMinutes) &&
+                      draft.temporaryPolicy.maximumMinutes >= 60
+                        ? minutesText(draft.temporaryPolicy.maximumMinutes)
+                        : undefined
+                    }
+                    onChange={(maximumMinutes) =>
                       patch({
                         temporaryPolicy: {
                           ...draft.temporaryPolicy,
-                          maximumMinutes: h * 60,
+                          maximumMinutes,
                         },
                       })
                     }
                   />
                   <NumberField
+free
                     label="Wait before access opens (minutes)"
-                    value={waitMinutes(draft.temporaryPolicy)}
+                    value={draft.temporaryPolicy.waitMinutes ?? 0}
                     min={0}
                     max={1440}
                     onChange={(minutes) =>
                       patch({
                         temporaryPolicy: {
                           ...draft.temporaryPolicy,
-                          waitMinutes: Math.min(1440, Math.max(0, minutes)),
+                          waitMinutes: minutes,
                         },
                       })
                     }
@@ -1085,6 +1118,7 @@ export function GroupEditor({
                   {draft.temporaryPolicy.resetDays !== null && (
                     <>
                       <NumberField
+free
                         label="Reset backoff after (days)"
                         value={draft.temporaryPolicy.resetDays}
                         min={1}
@@ -1109,7 +1143,11 @@ export function GroupEditor({
               {warning && <div className="banner warning">{warning}</div>}
             </Section>
           </fieldset>
-          {detailsProblem && <small role="status">{detailsProblem}</small>}
+          {problem && (
+            <p className="form-problem" role="status" data-editor-problem>
+              {problem}
+            </p>
+          )}
         </div>
         <div className="dialog-actions">
           <span className="action-note">
@@ -1142,9 +1180,7 @@ export function GroupEditor({
             disabled={
               !canSave ||
               busy ||
-              !draft.name.trim() ||
-              !!detailsProblem ||
-              draft.schedule.slots.some((s) => s.weekdays.length === 0)
+              !!problem
             }
             type="submit"
           >

@@ -134,6 +134,33 @@ final class SharedInterfaceGroupTests: XCTestCase {
         dto.temporaryPolicy.maximumMinutes = 481
         XCTAssertThrowsError(try dto.merging(into: original))
     }
+    /// The shared access dialog offers exactly these minutes, so they must be
+    /// what the handler accepts: the model's list, less what the timing rule
+    /// refuses, and a reason when nothing is left.
+    func testTemporaryOfferIsWhatTheHostAccepts() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let all = TemporaryAccessDuration.allCases
+        let free = SharedInterfaceTemporaryOffer.accepted(base: all, existing: nil, waitMinutes: 0, lockdownUntil: nil, now: now)
+        XCTAssertEqual(free.minutes, [1, 5, 10, 30, 60])
+        XCTAssertNil(free.reason)
+
+        // Live access ending in 5 minutes, with a 10-minute wait: any new grant
+        // would leave a gap, which the handler refuses.
+        let live = RuleTimeAllowance(ruleID: UUID(), expiresAt: now.addingTimeInterval(300), totalMinutesGranted: 10,
+                                     grantCount: 1, restoreUsageShield: false)
+        let gap = SharedInterfaceTemporaryOffer.accepted(base: all, existing: live, waitMinutes: 10, lockdownUntil: nil, now: now)
+        XCTAssertEqual(gap.minutes, [])
+        XCTAssertTrue(gap.reason?.hasPrefix("Access is already scheduled.") ?? false, gap.reason ?? "")
+
+        let held = SharedInterfaceTemporaryOffer.accepted(base: [], existing: nil, waitMinutes: 0,
+                                                         lockdownUntil: now.addingTimeInterval(3_600), now: now)
+        XCTAssertEqual(held.minutes, [])
+        XCTAssertTrue(held.reason?.hasPrefix("A lockdown holds this group") ?? false)
+
+        let spent = SharedInterfaceTemporaryOffer.accepted(base: [], existing: live, waitMinutes: 0, lockdownUntil: nil, now: now)
+        XCTAssertTrue(spent.reason?.contains("maximum is used up") ?? false)
+        XCTAssertNil(SharedInterfaceTemporaryOffer.accepted(base: [], existing: nil, waitMinutes: 0, lockdownUntil: nil, now: now).reason)
+    }
     /// Regression: the shared screen sends dates in whole seconds, so a
     /// running retreat's `Date()`-precise end came back a fraction earlier and
     /// a plain rename was refused as shortening it.

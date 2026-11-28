@@ -104,6 +104,16 @@ export interface TemporaryPolicy {
    * weakening the host refuses on a locked group.
    */
   waitMinutes?: number;
+  /**
+   * The minutes the host accepts for this group right now (its own list, the
+   * session maximum and what is already used or scheduled), 1–1440 each. The
+   * access dialog offers exactly these. Present but empty: nothing can be
+   * requested now. Absent (an older host): the UI falls back to its own list
+   * filtered by `maximumMinutes`; the host re-checks either way.
+   */
+  durations?: number[];
+  /** With an empty `durations`: why nothing can be requested now, in the host's words. */
+  unavailableReason?: string;
 }
 /** Host-evaluated "what is this group doing now" (GroupNowStatus on Apple). */
 export type NowState =
@@ -424,6 +434,11 @@ export type Command =
 export interface Reply {
   snapshot?: Snapshot;
   applications?: string[];
+  /**
+   * With `applications`: they are the whole new list (a picker that opened on
+   * the current selection). Absent: they are added to the group's list.
+   */
+  replaces?: boolean;
   applicationSummary?: string;
   selectionToken?: string;
   message?: string;
@@ -866,6 +881,12 @@ function isTemporaryPolicy(t: unknown): t is TemporaryPolicy {
     integer(v.words, 20, 300) &&
     integer(v.maximumMinutes, 1, 1440) &&
     (v.resetDays === null || integer(v.resetDays, 1, 365)) &&
-    (v.waitMinutes === undefined || integer(v.waitMinutes, 0, 1440))
+    (v.waitMinutes === undefined || integer(v.waitMinutes, 0, 1440)) &&
+    (v.durations === undefined ||
+      (Array.isArray(v.durations) &&
+        v.durations.length <= 64 &&
+        v.durations.every((m) => integer(m, 1, 1440)))) &&
+    (v.unavailableReason === undefined ||
+      typeof v.unavailableReason === "string")
   );
 }

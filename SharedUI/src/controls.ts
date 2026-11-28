@@ -73,6 +73,55 @@ export function groupDetailsProblem(group: Group): string {
   return "";
 }
 
+/** Apple accepts 1–480; Windows 10–480 and says so if refused. */
+export const temporaryMaximumRange = { min: 1, max: 480 };
+/**
+ * The first problem that would stop the host accepting this group, in plain
+ * words, or "". The editor never relies on browser form validation (a field
+ * outside its range used to block Save without saying why); the host still
+ * re-validates everything.
+ */
+export function groupEditorProblem(group: Group, details = false): string {
+  const name = group.name.trim();
+  if (!name) return "Give this group a name.";
+  if (name.length > 120) return "Keep the name to 120 characters or fewer.";
+  const change = group.changePolicy;
+  if (change.kind !== "none" && !whole(change.words, 20, 300))
+    return "The confirmation passage runs from 20 to 300 words.";
+  if (
+    (change.kind === "delay" || change.kind === "checkpoints") &&
+    !whole(change.delayDays, 1, 365)
+  )
+    return "The unlock wait runs from 1 to 365 days.";
+  const temporary = group.temporaryPolicy;
+  if (temporary.allowed) {
+    if (!whole(temporary.words, 20, 300))
+      return "The access passage runs from 20 to 300 words.";
+    if (
+      !whole(
+        temporary.maximumMinutes,
+        temporaryMaximumRange.min,
+        temporaryMaximumRange.max,
+      )
+    )
+      return "Maximum temporary access runs from 1 to 480 minutes (8 hours).";
+    if (
+      temporary.waitMinutes !== undefined &&
+      !whole(temporary.waitMinutes, 0, 1440)
+    )
+      return "The wait before access opens runs from 0 to 1,440 minutes.";
+    if (temporary.resetDays !== null && !whole(temporary.resetDays, 1, 365))
+      return "The backoff reset runs from 1 to 365 days.";
+  }
+  for (const slot of group.schedule.slots) {
+    if (!slot.weekdays.length)
+      return "Each exact-time window needs at least one day.";
+    if (!whole(slot.startMinutes, 0, 1439) || !whole(slot.endMinutes, 0, 1440))
+      return "Each exact-time window needs a start and an end time.";
+  }
+  return details ? groupDetailsProblem(group) : "";
+}
+
 export function appLockProblem(settings: AppLockSettings): string {
   if (!whole(settings.unlockDelayDays, 0, 365))
     return "Choose an unlock wait of up to 365 days.";

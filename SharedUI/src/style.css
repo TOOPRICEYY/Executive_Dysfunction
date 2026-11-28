@@ -2042,6 +2042,15 @@
     text-transform: uppercase;
     margin: 0;
   }
+  .form-problem {
+    margin: 0;
+    color: var(--warning);
+    font-weight: 700;
+  }
+  input[aria-invalid="true"] {
+    border-color: var(--danger);
+    box-shadow: inset 0 0 0 1px var(--danger);
+  }
   .painter-help.warn {
     color: var(--warning);
     text-transform: none;

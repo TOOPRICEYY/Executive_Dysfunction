@@ -48,6 +48,33 @@ import type {
 import { isDiagnosticsReport, isDomainCategories } from "./contract.ts";
 import { nativeAdapter } from "./bridge.ts";
 import { createPreviewAdapter } from "./preview.ts";
+
+/**
+ * A group as saved, without the host's live state (status, pauses, unlock
+ * progress, what can be requested now), so two snapshots can be compared for
+ * "did anyone change this group?".
+ */
+function definition(g: Group | undefined): string {
+  if (!g) return "";
+  const {
+    status: _status,
+    detail: _detail,
+    now: _now,
+    unlock: _unlock,
+    canEdit: _canEdit,
+    suspendedUntil: _suspended,
+    accessOpensAt: _opens,
+    lockdownUntil: _lockdown,
+    temporaryPassageWords: _words,
+    ...saved
+  } = g;
+  const {
+    durations: _durations,
+    unavailableReason: _reason,
+    ...temporary
+  } = g.temporaryPolicy;
+  return JSON.stringify({ ...saved, temporaryPolicy: temporary });
+}
 import "./style.css";
 
 const native = nativeAdapter();
@@ -85,6 +112,8 @@ function App({ connection }: { connection: Adapter | null }) {
   const busyRef = useRef(false);
   const [editor, setEditor] = useState<Group | null>(null);
   const editorRevision = useRef("");
+  /** The saved definition the open editor started from (see `definition`). */
+  const editorBase = useRef("");
   const [access, setAccess] = useState<Group | null>(null);
   const [history, setHistory] = useState<string | null>(null);
   const [lockdownOpen, setLockdownOpen] = useState(false);
@@ -212,10 +241,31 @@ function App({ connection }: { connection: Adapter | null }) {
   const [plusOpen, setPlusOpen] = useState(false);
   const edit = (group: Group) => {
     editorRevision.current = snapshot?.revision ?? "";
+    editorBase.current = definition(
+      snapshot?.groups.find((g) => g.id === group.id),
+    );
     // Rows may come from the display view; the editor works on the host's own.
     setEditor(
       structuredClone(snapshot?.groups.find((g) => g.id === group.id) ?? group),
     );
+  };
+  /**
+   * The editor's own unlock, re-lock and temporary-access steps are changes
+   * too, so the host moves to a new revision. Keep editing on it only when the
+   * group's saved definition is what the editor started from; if anything else
+   * changed it meanwhile (a sync), keep the old revision so the host refuses
+   * the save rather than overwrite that change.
+   */
+  const keepEditing = (reply: Reply | null) => {
+    if (!reply?.snapshot) return;
+    const next = reply.snapshot;
+    setEditor((old) => {
+      if (!old) return old;
+      const live = next.groups.find((g) => g.id === old.id);
+      if (!live || definition(live) !== editorBase.current) return old;
+      editorRevision.current = next.revision;
+      return { ...old, canEdit: live.canEdit };
+    });
   };
   const newBlockingGroup = supports("editGroups")
     ? () => edit(newGroup())
@@ -726,7 +776,7 @@ function App({ connection }: { connection: Adapter | null }) {
                     type: "cancelTemporaryAccess",
                     revision: snapshot.revision,
                     groupID: editor.id,
-                  })
+                  }).then(keepEditing)
               : undefined
           }
           canSave={supports("editGroups")}
@@ -755,20 +805,7 @@ function App({ connection }: { connection: Adapter | null }) {
                     groupID: editor.id,
                   });
                   // Re-locking is a change; keep editing on the new revision.
-                  if (reply?.snapshot) {
-                    editorRevision.current = reply.snapshot.revision;
-                    setEditor((old) =>
-                      old
-                        ? {
-                            ...old,
-                            canEdit:
-                              reply.snapshot!.groups.find(
-                                (g) => g.id === old.id,
-                              )?.canEdit ?? false,
-                          }
-                        : old,
-                    );
-                  }
+                  keepEditing(reply);
                 }
               : undefined
           }
@@ -814,7 +851,8 @@ function App({ connection }: { connection: Adapter | null }) {
       )}
       {access && snapshot && (
         <AccessDialog
-          group={access}
+          // The live group, so what it offers follows the host's updates.
+          group={snapshot.groups.find((g) => g.id === access.id) ?? access}
           busy={busy}
           error={error}
           onClose={() => setAccess(null)}
@@ -1023,22 +1061,15 @@ function App({ connection }: { connection: Adapter | null }) {
                 reply.snapshot
               )
                 keepRetreatRevision(reply.snapshot.revision);
+              // An unlock or a temporary-access grant made from the open
+              // editor must not make its Save fail on a stale revision.
+              const action = challengeAction.current;
               if (
-                challengeAction.current?.type === "requestGroupUnlock" &&
-                reply.snapshot
-              ) {
-                editorRevision.current = reply.snapshot.revision;
-                setEditor((old) =>
-                  old
-                    ? {
-                        ...old,
-                        canEdit:
-                          reply.snapshot!.groups.find((g) => g.id === old.id)
-                            ?.canEdit ?? false,
-                      }
-                    : old,
-                );
-              }
+                (action?.type === "requestGroupUnlock" ||
+                  action?.type === "requestTemporaryAccess") &&
+                action.groupID === editor?.id
+              )
+                keepEditing(reply);
             }
           }}
         />

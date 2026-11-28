@@ -158,6 +158,40 @@ struct SharedInterfaceGroup: Codable {
     }
 }
 
+/// The temporary access a request is accepted with right now, for the
+/// shared contract's `temporaryPolicy.durations`.
+enum SharedInterfaceTemporaryOffer {
+    /// `base` is what the model's own check allows (remaining session budget,
+    /// lockdown); a duration the timing rule refuses is left out too. With
+    /// nothing left, why, in words the screen can show.
+    static func accepted(
+        base: [TemporaryAccessDuration],
+        existing: RuleTimeAllowance?,
+        waitMinutes: Int,
+        lockdownUntil: Date?,
+        now: Date
+    ) -> (minutes: [Int], reason: String?) {
+        var refusedUntil: Date?
+        let accepted = base.filter { duration in
+            if case let .refused(endsAt) = TimeAllowancePolicy.timing(existing: existing, duration: duration, waitMinutes: waitMinutes, now: now) {
+                refusedUntil = endsAt; return false
+            }
+            return true
+        }
+        if !accepted.isEmpty { return (accepted.map(\.rawValue), nil) }
+        if let refusedUntil {
+            return ([], "Access is already scheduled. Request more after it ends \(GroupNowStatus.moment(refusedUntil, now: now, preposition: true)).")
+        }
+        if let lockdownUntil, lockdownUntil > now {
+            return ([], "A lockdown holds this group until \(GroupNowStatus.moment(lockdownUntil, now: now)).")
+        }
+        if let existing, existing.isActive(at: now) {
+            return ([], "This group's temporary-access maximum is used up. More can be requested after the current access ends \(GroupNowStatus.moment(existing.expiresAt, now: now, preposition: true)).")
+        }
+        return ([], nil)
+    }
+}
+
 struct SharedInterfaceError: LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }

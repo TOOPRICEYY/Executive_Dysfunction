@@ -9,6 +9,27 @@ import {
   type RequestEnvelope,
 } from "./contract.ts";
 
+/**
+ * How long a command may take before the UI gives up waiting. Some wait on a
+ * person in a system sheet (an app picker, a save panel, the Screen Time
+ * prompt): timing those out after 15 seconds dropped the real result while
+ * the sheet was still open. Others do slow on-device work.
+ */
+export function timeoutFor(type: Command["type"], base: number): number {
+  switch (type) {
+    case "pickApplications":
+    case "setEnforcement":
+    case "exportDiagnostics":
+    case "exportDebugTrace":
+    case "resetScreenTime":
+      return Math.max(base, 600_000);
+    case "classifyWebsites":
+    case "submitChallenge":
+      return Math.max(base, 120_000);
+    default:
+      return base;
+  }
+}
 /** Transport is injected, never inferred from an arbitrary page URL. */
 export interface Transport {
   post(request: RequestEnvelope): void;
@@ -52,6 +73,7 @@ export function createBridge(transport: Transport, timeout = 15_000): Adapter {
       (result.applications !== undefined &&
         (!Array.isArray(result.applications) ||
           result.applications.some((v) => typeof v !== "string"))) ||
+      (result.replaces !== undefined && typeof result.replaces !== "boolean") ||
       (result.message !== undefined && typeof result.message !== "string") ||
       (result.applicationSummary !== undefined &&
         typeof result.applicationSummary !== "string") ||
@@ -83,9 +105,7 @@ export function createBridge(transport: Transport, timeout = 15_000): Adapter {
               ),
             );
           },
-          command.type === "pickApplications"
-            ? Math.max(timeout, 600_000)
-            : timeout,
+          timeoutFor(command.type, timeout),
         );
         pending.set(id, { resolve, reject, timer });
         try {

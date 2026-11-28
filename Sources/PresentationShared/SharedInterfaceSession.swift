@@ -151,6 +151,19 @@ final class SharedInterfaceSession: ObservableObject {
         }
         return "Access opens \(TemporaryAccessWait.describe(minutes: wait).lowercased()) after you finish the passage, then lasts \(duration.title). Blocking continues until then, and you can cancel before it opens. \(typing)"
     }
+    /// The minutes a temporary-access request for this group is accepted
+    /// with right now: the same model check `requestTemporaryAccess` makes
+    /// (remaining session budget, lockdown), less any the timing rule would
+    /// refuse. With nothing left, why — so the screen can say so up front.
+    private func acceptedDurations(_ id: UUID, now: Date) -> (minutes: [Int], reason: String?) {
+        #if os(macOS)
+        let base = model.allowsTemporaryPause(for: id) ? model.availablePauseDurations(for: id, at: now) : []
+        #else
+        let base = model.lockdownExpirations[id] == nil ? model.availableTemporaryAccessDurations(for: id, now: now) : []
+        #endif
+        return SharedInterfaceTemporaryOffer.accepted(base: base, existing: livePause(id),
+            waitMinutes: model.temporaryAccessWaitMinutes(for: id), lockdownUntil: model.lockdownExpirations[id], now: now)
+    }
     private static let policyKinds = ["none": "none", "passageOnly": "passage", "delayed": "delay", "repeatedConfirmations": "checkpoints"]
     /// The models report sync as a sentence; the shared contract needs a state as well.
     static func syncState(_ status: String) -> String {
@@ -357,7 +370,11 @@ final class SharedInterfaceSession: ObservableObject {
             var value = try object(SharedInterfaceGroup(group))
             // Optional resetDays must be explicit null in the shared contract.
             var temp = value["temporaryPolicy"] as! [String: Any]
-            if temp["resetDays"] == nil { temp["resetDays"] = NSNull() }; value["temporaryPolicy"] = temp
+            if temp["resetDays"] == nil { temp["resetDays"] = NSNull() }
+            let offer = acceptedDurations(group.id, now: now)
+            temp["durations"] = offer.minutes
+            if let reason = offer.reason { temp["unavailableReason"] = reason }
+            value["temporaryPolicy"] = temp
             #if os(macOS)
             let passageWords = model.pausePassageWordCount(for: group.id, at: now)
             #else
@@ -443,11 +460,15 @@ final class SharedInterfaceSession: ObservableObject {
             // A block screen may name this copy; the answer needs its compiled
             // policy. `answerAccessRequest` re-checks it against `model.rules`.
             let p = rule.lockdown
-            value["temporaryPolicy"] = ["allowed": p.allowsTimeExtensions,
+            let offer = acceptedDurations(rule.id, now: now)
+            var temporary: [String: Any] = ["allowed": p.allowsTimeExtensions,
                 "words": min(300, max(20, p.effectiveTemporaryAccessPassageWordCount)),
                 "maximumMinutes": min(1440, max(1, p.effectiveMaximumTemporaryAccessMinutes)),
                 "resetDays": p.temporaryAllowanceResetDays.map { min(365, max(1, $0)) } ?? NSNull(),
-                "waitMinutes": p.effectiveTemporaryAccessWaitMinutes] as [String: Any]
+                "waitMinutes": min(1440, max(0, p.effectiveTemporaryAccessWaitMinutes)),
+                "durations": offer.minutes]
+            if let reason = offer.reason { temporary["unavailableReason"] = reason }
+            value["temporaryPolicy"] = temporary
             let passageWords = model.timeAllowancePassageWordCount(for: rule.id)
             if passageWords >= 20 { value["temporaryPassageWords"] = min(38_400, passageWords) }
             #endif
@@ -1215,7 +1236,9 @@ final class SharedInterfaceSession: ObservableObject {
         if accept {
             selections = selections.filter { $0.value.0 != id }
             let token = UUID().uuidString; selections[token] = (id, selection)
-            continuation.resume(returning: ["applications": [], "selectionToken": token,
+            // The system picker opened on the saved selection, so what it
+            // returns is the whole new selection, not an addition to it.
+            continuation.resume(returning: ["applications": [], "replaces": true, "selectionToken": token,
                 "applicationSummary": "\(selection.applicationTokens.count) apps · \(selection.categoryTokens.count) categories · \(selection.webDomainTokens.count) Screen Time websites"])
         } else { continuation.resume(returning: ["message": "Selection cancelled."]) }
     }

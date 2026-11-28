@@ -1,5 +1,5 @@
 import type React from "react";
-import { useEffect, useRef, useId } from "react";
+import { useEffect, useRef, useId, useState } from "react";
 import { LockKey, LockOpen } from "@phosphor-icons/react";
 import type { Group, UnlockState } from "./contract.ts";
 import { clock, days, daySegments, moment } from "./presentation.ts";
@@ -233,27 +233,51 @@ export function NumberField({
   min,
   max,
   onChange,
+  free = false,
+  hint,
 }: {
   label: string;
   value: number;
   min: number;
   max: number;
   onChange(value: number): void;
+  /**
+   * Keep what is typed, even empty or out of range, and report anything that
+   * is not a whole number as NaN. The form validates in code and says what
+   * is wrong; nothing is left to browser validation.
+   */
+  free?: boolean;
+  /** Plain-language reading of the value, e.g. "1 hour 30 minutes". */
+  hint?: string;
 }) {
+  const [text, setText] = useState(String(value));
+  // Follow changes made elsewhere (a reset, a host update) without fighting
+  // what is being typed.
+  useEffect(() => {
+    if (Number.isFinite(value) && Number(text) !== value) setText(String(value));
+  }, [value]);
+  const invalid = free && !(Number.isInteger(value) && value >= min && value <= max);
   return (
     <label className="number-field">
       {label}
       <input
         type="number"
-        value={value}
+        inputMode="numeric"
+        value={free ? text : value}
         min={min}
         max={max}
-        required
+        step={1}
+        aria-invalid={invalid || undefined}
         onChange={(e) => {
-          const n = Number(e.target.value);
-          if (Number.isInteger(n)) onChange(n);
+          const raw = e.target.value;
+          const n = raw.trim() === "" ? NaN : Number(raw);
+          if (free) {
+            setText(raw);
+            onChange(Number.isInteger(n) ? n : NaN);
+          } else if (Number.isInteger(n)) onChange(n);
         }}
       />
+      {hint && <small className="field-note">{hint}</small>}
     </label>
   );
 }

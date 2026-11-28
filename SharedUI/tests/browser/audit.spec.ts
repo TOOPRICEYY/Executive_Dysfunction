@@ -113,3 +113,218 @@ test("when live status cannot be read, nothing still says it is blocking", async
   await expect(page.locator("[data-status-stale]")).toHaveCount(0);
   await expect(row).toContainText("Blocking now");
 });
+
+/** A Mac host that can edit groups, with group 0 unlocked and editable. */
+function macHost(): Snapshot {
+  const s = enforcingPhone();
+  s.platform = "macos";
+  s.capabilities = ["editGroups", "temporaryAccess", "pickApplications"];
+  s.enforcement = {
+    state: "active",
+    title: "Web filter on",
+    headline: "Web filter on",
+    detail: "Fake host.",
+  };
+  const g = s.groups[0];
+  g.canEdit = true;
+  g.changePolicy = { kind: "none", words: 40, delayDays: 0 };
+  delete g.unlock;
+  g.temporaryPolicy = {
+    allowed: true,
+    words: 40,
+    maximumMinutes: 30,
+    resetDays: null,
+    waitMinutes: 0,
+  };
+  return s;
+}
+const saved = (page: Page) =>
+  page.evaluate(() =>
+    (window as any).commands.filter((c: any) => c.type === "saveGroup"),
+  );
+
+test("a temporary-access maximum that is not whole hours saves unchanged", async ({
+  page,
+}) => {
+  const state = macHost();
+  const name = state.groups[0].name;
+  await fakeHost(page, state);
+  await page.goto("/");
+  await page.getByRole("button", { name: `Edit ${name}` }).click();
+  const field = page.getByLabel("Maximum temporary access (minutes)");
+  await expect(field).toHaveValue("30");
+  await page.getByLabel("Name", { exact: true }).fill("Renamed group");
+  await page.getByRole("button", { name: "Save group" }).click();
+  await expect.poll(async () => (await saved(page)).length).toBe(1);
+  expect((await saved(page))[0].group.temporaryPolicy.maximumMinutes).toBe(30);
+});
+
+test("the group editor names a problem instead of silently refusing to save", async ({
+  page,
+}) => {
+  const state = macHost();
+  await fakeHost(page, state);
+  await page.goto("/");
+  await page.getByRole("button", { name: `Edit ${state.groups[0].name}` }).click();
+  const field = page.getByLabel("Maximum temporary access (minutes)");
+  await field.fill("90");
+  await expect(page.locator("label.number-field", { has: field })).toContainText(
+    "1 hour 30 minutes",
+  );
+  await field.fill("");
+  const problem = page.locator("[data-editor-problem]");
+  await expect(problem).toContainText("1 to 480 minutes");
+  await expect(page.getByRole("button", { name: "Save group" })).toBeDisabled();
+  await field.fill("600");
+  await expect(problem).toContainText("1 to 480 minutes");
+  await field.fill("45");
+  await expect(problem).toHaveCount(0);
+  // "Type a passage, then wait" starting from no wait used to block Save.
+  await page
+    .getByRole("combobox", { name: "Change policy", exact: true })
+    .selectOption("delay");
+  await expect(page.getByLabel("Unlock wait (days)")).toHaveValue("1");
+  await page.getByRole("button", { name: "Save group" }).click();
+  await expect.poll(async () => (await saved(page)).length).toBe(1);
+  const group = (await saved(page))[0].group;
+  expect(group.changePolicy).toMatchObject({ kind: "delay", delayDays: 1 });
+  expect(group.temporaryPolicy.maximumMinutes).toBe(45);
+});
+
+test("choosing applications on a Mac adds to the list; a pre-seeded picker replaces it", async ({
+  page,
+}) => {
+  const state = macHost();
+  state.groups[0].applications = ["com.example.first"];
+  await fakeHost(page, state);
+  await page.addInitScript(() => {
+    (window as any).onHostCommand = (c: any) =>
+      c.type === "pickApplications"
+        ? {
+            result: (window as any).replaces
+              ? { applications: ["com.example.only"], replaces: true }
+              : // NSOpenPanel returns only what was just chosen.
+                { applications: ["com.example.second"] },
+          }
+        : undefined;
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: `Edit ${state.groups[0].name}` }).click();
+  await page.getByRole("button", { name: "Choose applications" }).click();
+  await expect(page.getByText("com.example.second")).toBeVisible();
+  await expect(page.getByText("com.example.first")).toHaveCount(1);
+  await page.evaluate(() => ((window as any).replaces = true));
+  await page.getByRole("button", { name: "Choose applications" }).click();
+  await expect(page.getByText("com.example.only")).toBeVisible();
+  await expect(page.getByText("com.example.first")).toHaveCount(0);
+});
+
+test("the access dialog offers exactly the host's durations, and says when there are none", async ({
+  page,
+}) => {
+  const state = macHost();
+  state.platform = "windows";
+  state.groups[0].temporaryPolicy.maximumMinutes = 60;
+  state.groups[0].temporaryPolicy.durations = [10, 30, 60];
+  state.groups[1].temporaryPolicy = {
+    ...state.groups[0].temporaryPolicy,
+    durations: [],
+    unavailableReason: "This session's time is used up.",
+  };
+  state.groups[1].canEdit = true;
+  await fakeHost(page, state);
+  await page.goto("/");
+  await page.getByRole("button", { name: `Edit ${state.groups[0].name}` }).click();
+  await page.getByRole("button", { name: "Disable temporarily…" }).click();
+  const dialog = page.getByRole("dialog", { name: /Temporary access/ });
+  const select = dialog.getByLabel("For how long?");
+  await expect(select).toHaveValue("10");
+  expect(
+    await select.locator("option").evaluateAll((o) =>
+      o.map((v) => (v as HTMLOptionElement).value),
+    ),
+  ).toEqual(["10", "30", "60"]);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: `Edit ${state.groups[1].name}` }).click();
+  await expect(
+    page.getByRole("button", { name: "Disable temporarily…" }),
+  ).toBeDisabled();
+  await expect(page.getByText("This session's time is used up.")).toBeVisible();
+});
+
+test("a block-screen request never keeps a duration the chosen group does not offer", async ({
+  page,
+}) => {
+  const state = enforcingPhone();
+  state.capabilities = ["editGroups", "temporaryAccess", "accessRequests"];
+  const [a, b] = state.groups;
+  a.temporaryPolicy = { ...a.temporaryPolicy, allowed: true, durations: [1, 5, 60] };
+  b.temporaryPolicy = { ...b.temporaryPolicy, allowed: true, durations: [10, 30] };
+  state.accessRequest = { id: "req-1", groupIDs: [a.id, b.id] };
+  await fakeHost(page, state);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Answer…" }).click();
+  const dialog = page.getByRole("dialog", { name: /Temporary access/ });
+  await dialog.getByLabel("For how long?").selectOption("60");
+  await dialog.getByLabel("Which group?").selectOption(b.id);
+  await expect(dialog.getByLabel("For how long?")).toHaveValue("10");
+  await dialog
+    .getByLabel("What will you do with this time, and when will you stop?")
+    .fill("answer one message then stop");
+  await dialog.getByRole("button", { name: "Continue to passage" }).click();
+  const sent = await page.evaluate(() =>
+    (window as any).commands.find((c: any) => c.type === "answerAccessRequest"),
+  );
+  expect(sent).toMatchObject({ groupID: b.id, minutes: 10 });
+});
+
+test("temporary access granted from the editor does not make its Save fail", async ({
+  page,
+}) => {
+  const state = macHost();
+  state.revision = "r1";
+  await fakeHost(page, state);
+  await page.addInitScript(() => {
+    const host = window as any;
+    host.onHostCommand = (c: any, s: any) => {
+      if (c.type === "requestTemporaryAccess")
+        return {
+          result: {
+            challenge: {
+              id: "c1",
+              title: "Temporary access",
+              passage: "stay with the plan",
+              detail: "Type it.",
+              expiresAt: new Date(Date.now() + 600_000).toISOString(),
+            },
+          },
+        };
+      if (c.type === "submitChallenge") {
+        s.revision = "r2";
+        s.groups[0].suspendedUntil = new Date(Date.now() + 600_000).toISOString();
+        return undefined;
+      }
+      if (c.type === "saveGroup" && c.revision !== s.revision)
+        return { ok: false, error: "Settings changed. Close this dialog and reopen it before saving." };
+      return undefined;
+    };
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: `Edit ${state.groups[0].name}` }).click();
+  await page.getByLabel("Name", { exact: true }).fill("Kept draft");
+  await page.getByRole("button", { name: "Disable temporarily…" }).click();
+  const access = page.getByRole("dialog", { name: /Temporary access/ });
+  await access
+    .getByLabel("What will you do with this time, and when will you stop?")
+    .fill("check one thing then stop");
+  await access.getByRole("button", { name: "Continue to passage" }).click();
+  const challenge = page.getByRole("dialog", { name: "Temporary access" });
+  await challenge.getByLabel("Type the confirmation passage").fill("stay with the plan");
+  await challenge.getByRole("button", { name: "Confirm passage" }).click();
+  await expect(page.getByLabel("Name", { exact: true })).toHaveValue("Kept draft");
+  await page.getByRole("button", { name: "Save group" }).click();
+  await expect.poll(async () => (await saved(page)).length).toBe(1);
+  expect((await saved(page))[0].revision).toBe("r2");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+});

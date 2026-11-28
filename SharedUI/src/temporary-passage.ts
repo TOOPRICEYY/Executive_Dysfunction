@@ -11,6 +11,17 @@ export function minutesText(minutes: number): string {
   return rest ? `${unit(h, "hour")} ${unit(rest, "minute")}` : unit(h, "hour");
 }
 
+/** What an older host that sends no `durations` was always offered. */
+export const fallbackDurations = [1, 5, 10, 30, 60];
+/**
+ * The minutes the access dialog offers: exactly the host's `durations` when it
+ * sends them (an empty list means none now), otherwise the old fixed list
+ * within the group's maximum.
+ */
+export function offeredDurations(policy: TemporaryPolicy): number[] {
+  if (policy.durations) return [...policy.durations];
+  return fallbackDurations.filter((m) => m <= policy.maximumMinutes);
+}
 /** The saved wait; an older host that sends none has no wait. */
 export const waitMinutes = (policy: TemporaryPolicy) =>
   Math.min(1440, Math.max(0, policy.waitMinutes ?? 0));
