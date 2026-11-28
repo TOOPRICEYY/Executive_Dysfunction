@@ -55,6 +55,12 @@ int main() {
         p = Policy(); p.revision = 1;
         Check(!state.Accept(p, sizeof(p), 1001).valid, "stale data rejected");
         Check(state.ActivePaths(1001).empty(), "invalid update cannot mutate accepted state");
+        std::vector<std::u16string> rejected{u"stale"};
+        const std::vector<std::u16string> paths{u"c:\\apps\\a.exe", u"c:\\apps\\gone.exe", u"c:\\apps\\b.exe"};
+        const auto kept = holdfast::ResolvablePaths(paths, [](const std::u16string& path) { return path != u"c:\\apps\\gone.exe"; }, rejected);
+        Check(kept == std::vector<std::u16string>{u"c:\\apps\\a.exe", u"c:\\apps\\b.exe"}, "unresolvable path dropped, others still enforced");
+        Check(rejected == std::vector<std::u16string>{u"c:\\apps\\gone.exe"}, "unresolvable path reported");
+        Check(holdfast::ResolvablePaths({}, [](const std::u16string&) { return false; }, rejected).empty() && rejected.empty(), "empty input clears the report");
         std::cout << assertions << " policy checks passed\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }

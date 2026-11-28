@@ -3,6 +3,14 @@
 #include <set>
 
 namespace holdfast {
+std::vector<std::u16string> ResolvablePaths(const std::vector<std::u16string>& paths,
+    const std::function<bool(const std::u16string&)>& resolvable, std::vector<std::u16string>& rejected) {
+    std::vector<std::u16string> accepted;
+    rejected.clear();
+    for (const auto& path : paths) (resolvable(path) ? accepted : rejected).push_back(path);
+    return accepted;
+}
+
 std::u16string NormalizePath(const ED_GUARD_CHAR* raw) {
     std::u16string result;
     for (size_t i = 0; i < ED_GUARD_MAX_PATH_CHARS && raw[i]; ++i) {

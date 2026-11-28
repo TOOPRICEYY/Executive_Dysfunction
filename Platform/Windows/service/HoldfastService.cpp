@@ -122,28 +122,30 @@ void WriteStatus(const char* phase, const holdfast::PolicyState& state, size_t p
     if (out) ::MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
 
-bool SafeResolvedPaths(const std::vector<std::u16string>& paths) {
+bool SafeResolvedPath(const std::u16string& path) {
     wchar_t windows[MAX_PATH]{};
     if (!::GetWindowsDirectoryW(windows, ARRAYSIZE(windows))) return false;
     std::wstring protectedRoot(windows);
     protectedRoot += L"\\";
-    for (const auto& path : paths) {
-        const std::wstring native(path.begin(), path.end());
-        HANDLE file = ::CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) return false;
-        wchar_t resolved[32768]{};
-        const DWORD count = ::GetFinalPathNameByHandleW(file, resolved, ARRAYSIZE(resolved), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-        ::CloseHandle(file);
-        if (!count || count >= ARRAYSIZE(resolved)) return false;
-        std::wstring canonical(resolved);
-        if (canonical.starts_with(L"\\\\?\\")) canonical.erase(0, 4);
-        // Refuse aliases/junctions and system images; the file WFP resolves must
-        // be precisely the path the administrator reviewed.
-        if (_wcsicmp(canonical.c_str(), native.c_str()) != 0 ||
-            _wcsnicmp(canonical.c_str(), protectedRoot.c_str(), protectedRoot.size()) == 0) return false;
-    }
-    return true;
+    const std::wstring native(path.begin(), path.end());
+    HANDLE file = ::CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    // Heap buffer: this also runs on the workspace pipe thread.
+    std::vector<wchar_t> resolved(32768);
+    const DWORD count = ::GetFinalPathNameByHandleW(file, resolved.data(), static_cast<DWORD>(resolved.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    ::CloseHandle(file);
+    if (!count || count >= resolved.size()) return false;
+    std::wstring canonical(resolved.data());
+    if (canonical.starts_with(L"\\\\?\\")) canonical.erase(0, 4);
+    // Refuse aliases/junctions and system images; the file WFP resolves must
+    // be precisely the path the administrator reviewed.
+    return _wcsicmp(canonical.c_str(), native.c_str()) == 0 &&
+        _wcsnicmp(canonical.c_str(), protectedRoot.c_str(), protectedRoot.size()) != 0;
+}
+
+bool SafeResolvedPaths(const std::vector<std::u16string>& paths) {
+    return std::all_of(paths.begin(), paths.end(), SafeResolvedPath);
 }
 
 bool ReadAcceptedRevision(uint64_t& value) {
@@ -198,11 +200,16 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
         return;
     }
     bool reconciled = false;
+    std::vector<std::u16string> planned;    // The desired set `applied` was built from.
+    std::vector<std::u16string> unresolved; // Desired paths left out because they no longer resolve.
     DWORD lastError = ERROR_SUCCESS;
     uint64_t healthTick = 0;
 #ifdef HOLDFAST_WORKSPACE
     std::unique_ptr<WorkspaceService> workspace;
-    try { workspace = std::make_unique<WorkspaceService>(PolicyPath().parent_path(), gStopEvent, SafeResolvedPaths); }
+    try {
+        workspace = std::make_unique<WorkspaceService>(PolicyPath().parent_path(), gStopEvent, SafeResolvedPaths,
+            [](const wchar_t* event, unsigned long code) { AppendDiagnostic(L"event=%ls error=%lu", event, code); });
+    }
     catch (...) { AppendDiagnostic(L"event=workspace-load-failed"); }
 #endif
     while (::WaitForSingleObject(gStopEvent, 1000) == WAIT_TIMEOUT) {
@@ -228,26 +235,33 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
         if (::GetTickCount64() - healthTick >= 5000) {
             healthTick = ::GetTickCount64();
             if (reconciled && !applied.empty() && !enforcer->Healthy()) reconciled = false;
+            if (!unresolved.empty()) planned.clear(); // Re-check: a missing application may be back.
         }
-        if (!reconciled || desired != applied) {
-            if (!SafeResolvedPaths(desired)) {
-                // Invalid targets never leave an unrelated/stale set installed.
-                enforcer.reset(); enforcer = std::make_unique<WfpNetworkEnforcer>();
-                applied.clear(); reconciled = false; lastError = ERROR_INVALID_NAME;
+        if (!reconciled || desired != planned) {
+            // A path that no longer resolves (or now resolves elsewhere) is left out
+            // and reported; every other application stays blocked. Never fail open.
+            std::vector<std::u16string> skipped;
+            const auto enforceable = holdfast::ResolvablePaths(desired, SafeResolvedPath, skipped);
+            if (skipped != unresolved && !skipped.empty()) AppendDiagnostic(
+                L"event=unresolved-paths count=%lu", static_cast<unsigned long>(skipped.size()));
+            unresolved = std::move(skipped);
+            if (reconciled && enforceable == applied) {
+                planned = desired; // Nothing to rebuild.
             } else {
-                const auto result = enforcer->Replace(desired);
+                const auto result = enforcer->Replace(enforceable);
                 lastError = result.errorCode;
                 reconciled = result.success;
-                applied = result.success ? desired : std::vector<std::u16string>{};
+                applied = result.success ? enforceable : std::vector<std::u16string>{};
+                planned = result.success ? desired : std::vector<std::u16string>{};
                 if (result.success || ShouldLogFailure()) AppendDiagnostic(
                     L"event=wfp-reconcile revision=%llu ruleCount=%lu wfpFilters=%lu success=%u stage=%ls error=%lu",
-                    state->revision(), static_cast<unsigned long>(desired.size()), result.filtersAdded,
+                    state->revision(), static_cast<unsigned long>(enforceable.size()), result.filtersAdded,
                     result.success ? 1u : 0u, result.stage, result.errorCode);
             }
         }
         WriteStatus(!reconciled ? "error" : applied.empty() ? "idle" : "enforcing", *state, applied.size(), lastError);
 #ifdef HOLDFAST_WORKSPACE
-        if (workspace) workspace->Acknowledge(reconciled, applied.size() * 2, lastError);
+        if (workspace) workspace->Acknowledge(reconciled, applied.size() * 2, lastError, unresolved);
 #endif
     }
     enforcer.reset(); // Dynamic WFP session deletion also works on process crash.
