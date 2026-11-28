@@ -358,19 +358,15 @@ final class DesktopRemovalAuthorizationTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         var locked = policy(severity: "passageOnly", delayDays: 0, passageWords: 30)
         XCTAssertTrue(DesktopCommitmentHold.current(policy: locked, runningRetreats: [], at: now).isLocked)
-        XCTAssertFalse(DesktopCommitmentHold.current(policy: locked, runningRetreats: [], at: now).hasDelayOrCheckpoints)
         locked.lockdownSessions = [DesktopLockdownSession(id: UUID(), ruleIDs: [], startedAt: now, endsAt: now.addingTimeInterval(60),
                                                           lockdown: lock("none", words: 90), earlyExitPassage: "")]
         let withSession = DesktopCommitmentHold.current(policy: locked, runningRetreats: [], at: now)
-        XCTAssertTrue(withSession.hasDelayOrCheckpoints)
         XCTAssertEqual(withSession.strictestPassageWordCount, 90)
-        XCTAssertFalse(DesktopCommitmentHold.current(policy: locked, runningRetreats: [], at: now.addingTimeInterval(61)).hasDelayOrCheckpoints)
         let retreat = CloudRetreatChangePolicy(requiresAuthorization: true, unlockDelayDays: 5, repeatConfirmations: false,
                                                passageWordCount: 120, confirmationWindowHours: 24, editWindowHours: 1)
         let unlocked = policy(severity: "none")
         let withRetreat = DesktopCommitmentHold.current(policy: unlocked, runningRetreats: [retreat], at: now)
         XCTAssertTrue(withRetreat.isLocked)
-        XCTAssertTrue(withRetreat.hasDelayOrCheckpoints)
         XCTAssertFalse(DesktopCommitmentHold.current(policy: unlocked, runningRetreats: [], at: now).isLocked)
     }
 
@@ -415,9 +411,15 @@ final class DesktopRemovalAuthorizationTests: XCTestCase {
         XCTAssertEqual(DesktopBlockingDisableGate.timeBoxedPause, 10 * 60)
     }
 
-    func testPassageDisableIsAPauseOnlyWhileSomethingWithAWaitHolds() {
+    /// Owner decision: whenever anything holds (a passage-only lock too), the
+    /// passage disable is the 10-minute pause; persistent only with nothing.
+    func testPassageDisableIsAPauseWheneverAnythingHolds() {
         XCTAssertEqual(DesktopBlockingDisableGate.mode(for: .none), .persistent)
-        XCTAssertEqual(DesktopBlockingDisableGate.mode(for: DesktopCommitmentHold(lockedRules: [lock("passageOnly")])), .persistent)
+        XCTAssertEqual(DesktopBlockingDisableGate.mode(for: DesktopCommitmentHold(lockedRules: [lock("passageOnly")])),
+                       .timeBoxed(10 * 60))
+        let passageOnly = DesktopCommitmentHold(lockedRules: [lock("passageOnly", words: 70)])
+        XCTAssertEqual(DesktopBlockingDisableGate.makeChallenge(for: policy(severity: "none"), hold: passageOnly, priorUses: 1)
+                        .requiredPassage.split(separator: " ").count, 140)
         XCTAssertEqual(DesktopBlockingDisableGate.mode(for: DesktopCommitmentHold(lockedRules: [lock("delayed", delay: 1)])),
                        .timeBoxed(10 * 60))
         XCTAssertEqual(DesktopBlockingDisableGate.mode(for: DesktopCommitmentHold(lockedRules: [lock("repeatedConfirmations")])),

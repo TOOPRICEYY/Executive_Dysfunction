@@ -42,14 +42,6 @@ struct DesktopCommitmentHold: Equatable, Sendable {
     /// Any lock, lockdown session or running Retreat.
     var isLocked: Bool { !lockedRules.isEmpty || !sessions.isEmpty || !retreats.isEmpty }
 
-    /// A lock that asks for more than a passage: a delay or checkpoints, or
-    /// any active lockdown session or running Retreat.
-    var hasDelayOrCheckpoints: Bool {
-        !sessions.isEmpty || !retreats.isEmpty || lockedRules.contains {
-            $0.severity == "repeatedConfirmations" || ($0.severity != "passageOnly" && $0.unlockDelayDays > 0)
-        }
-    }
-
     /// The longest passage any of them asks for (0 when nothing is locked).
     var strictestPassageWordCount: Int {
         (lockedRules.map(\.passageWordCount) + sessions.map(\.passageWordCount) + retreats.map(\.passageWordCount))
@@ -92,23 +84,23 @@ enum DesktopBlockingDisableGate {
     static let defaultPassageWordCount = 40
     static let passageWordCountRange = 20...300
     /// How long a passage disable (or a launch-option safety valve) lasts
-    /// while something holds this Mac: a lock with a delay or checkpoints, an
-    /// active lockdown session or a running Retreat. The single constant for
-    /// that duration everywhere; a test pins it.
+    /// while anything holds this Mac: any locked group (passage-only
+    /// included), an active lockdown session or a running Retreat. The single
+    /// constant for that duration everywhere; a test pins it.
     static let timeBoxedPause: TimeInterval = 10 * 60
 
     enum Mode: Equatable, Sendable {
-        /// Off until the person turns it back on (nothing with a delay holds).
+        /// Off until the person turns it back on (nothing holds at all).
         case persistent
         /// Off for this long, then the filter re-arms on its own.
         case timeBoxed(TimeInterval)
     }
 
     /// The passage disable stays the always-available way out (connectivity
-    /// comes first), but while a commitment with a wait holds, it is a pause
-    /// that ends on its own rather than an off switch.
+    /// comes first), but while any lock, lockdown session or Retreat holds,
+    /// it is a pause that ends on its own rather than an off switch.
     static func mode(for hold: DesktopCommitmentHold) -> Mode {
-        hold.hasDelayOrCheckpoints ? .timeBoxed(timeBoxedPause) : .persistent
+        hold.isLocked ? .timeBoxed(timeBoxedPause) : .persistent
     }
 
     /// The strictest of every locked group, lockdown session and running
@@ -123,7 +115,7 @@ enum DesktopBlockingDisableGate {
         switch mode {
         case .persistent:
             return ("Disable web blocking",
-                    "Web blocking stays off on this Mac until you turn it on again. This is recorded in bypass history. Type the passage; you have 30 minutes.")
+                    "Nothing is locked on this Mac, so web blocking stays off until you turn it on again. This is recorded in bypass history. Type the passage; you have 30 minutes.")
         case let .timeBoxed(duration):
             let minutes = Int((duration / 60).rounded())
             let returns = now.addingTimeInterval(duration).formatted(date: .omitted, time: .shortened)
