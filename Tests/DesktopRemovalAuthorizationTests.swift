@@ -516,4 +516,27 @@ final class DesktopRemovalAuthorizationTests: XCTestCase {
         edited.bootSessionIdentifier = "boot-b"
         XCTAssertTrue(DesktopActivationLatchMirror.isForeign(edited, ledger: ledger))
     }
+
+    // MARK: - Audit round 2, finding 12
+
+    func testPublisherBuildFloorRefusesOnlyOlderBuilds() throws {
+        XCTAssertTrue(DesktopPublisherBuildFloor.accepts(proposed: nil, floor: nil))
+        XCTAssertTrue(DesktopPublisherBuildFloor.accepts(proposed: 110, floor: nil))
+        XCTAssertTrue(DesktopPublisherBuildFloor.accepts(proposed: 120, floor: 120))
+        XCTAssertTrue(DesktopPublisherBuildFloor.accepts(proposed: 121, floor: 120))
+        XCTAssertFalse(DesktopPublisherBuildFloor.accepts(proposed: 119, floor: 120))
+        XCTAssertFalse(DesktopPublisherBuildFloor.accepts(proposed: nil, floor: 120))
+        // The field is optional: a policy from an older build still decodes,
+        // and the floor survives the round trip the filter's baseline makes.
+        var policy = policy()
+        policy.publisherBuild = 120
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .millisecondsSince1970
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+        XCTAssertEqual(try decoder.decode(DesktopEnforcementPolicy.self, from: encoder.encode(policy)).publisherBuild, 120)
+        policy.publisherBuild = nil
+        XCTAssertNil(try decoder.decode(DesktopEnforcementPolicy.self, from: encoder.encode(policy)).publisherBuild)
+        // Not content: an app update alone does not restart the provider.
+        var rebuilt = policy; rebuilt.publisherBuild = 121
+        XCTAssertTrue(rebuilt.hasSameContent(as: policy))
+    }
 }

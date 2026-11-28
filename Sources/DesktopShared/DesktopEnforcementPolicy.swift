@@ -39,6 +39,11 @@ struct DesktopEnforcementPolicy: Codable, Equatable {
     var lockdownSessions: [DesktopLockdownSession]?
     /// Shared cancellation cannot authorize unrelated rule weakening.
     var lockdownCancellationAuthorization: DesktopLockdownCancellationAuthorization? = nil
+    /// The build (CFBundleVersion) of the app that published this policy. The
+    /// filter refuses a policy from an app build older than one it has
+    /// already accepted (`DesktopPublisherBuildFloor`). Optional so policies
+    /// from older builds decode; not part of `hasSameContent`.
+    var publisherBuild: Int? = nil
 
     static let empty = DesktopEnforcementPolicy(
         revision: 0,
@@ -997,6 +1002,32 @@ private enum VendorPolicyDiagnosticOutcome: String, Equatable {
     case accepted
     case malformedRejected = "malformed-rejected"
     case missingRevision = "missing-revision"
+    case olderPublisherRejected = "older-publisher-rejected"
+}
+
+/// The filter's only check on who published a policy: never an app build
+/// older than one it already accepted. A policy without a build (written
+/// by a build from before this field) is accepted only until a build that
+/// sets it has been accepted.
+///
+/// This is deliberately all the vendor path checks. A stronger-only check
+/// there once rejected every later policy after a group was deleted, and
+/// the filter enforced a stale snapshot forever. The floor cannot do that:
+/// any newer or equal build is accepted, and installing the current build
+/// always clears a refusal. Known limit: an older app copy can still replace
+/// the filter itself with its own older version through system-extension
+/// activation, which this check cannot see.
+enum DesktopPublisherBuildFloor {
+    static func accepts(proposed: Int?, floor: Int?) -> Bool {
+        guard let floor else { return true }
+        guard let proposed else { return false }
+        return proposed >= floor
+    }
+
+    /// This app's build, published with every policy.
+    static var currentAppBuild: Int? {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap { Int($0) }
+    }
 }
 
 private struct VendorPolicyDiagnosticKey: Equatable {
@@ -1057,7 +1088,18 @@ final class ResilientDesktopPolicyLoader: @unchecked Sendable {
         if let proposedRevision = DesktopPolicyConfigurationTransport.revision(
             from: vendorConfiguration
         ), proposedRevision != ingestedVendorRevision {
-            if proposedRevision < cached.revision {
+            if let proposed = DesktopPolicyConfigurationTransport.policy(from: vendorConfiguration),
+               !DesktopPublisherBuildFloor.accepts(proposed: proposed.publisherBuild, floor: cached.publisherBuild) {
+                // An older kept copy of the app: its gates may be weaker.
+                // Latched, so the filter does not re-decode it on every flow;
+                // the next publish carries a new revision.
+                ingestedVendorRevision = proposedRevision
+                logVendorTransitionLocked(
+                    .olderPublisherRejected,
+                    proposedRevision: proposedRevision,
+                    cachedRevision: cached.revision
+                )
+            } else if proposedRevision < cached.revision {
                 logVendorTransitionLocked(
                     .rollbackRejected,
                     proposedRevision: proposedRevision,
@@ -1134,6 +1176,7 @@ final class ResilientDesktopPolicyLoader: @unchecked Sendable {
             lock.lock()
             isRefreshing = false
             if let loaded, loaded.revision >= cached.revision,
+               DesktopPublisherBuildFloor.accepts(proposed: loaded.publisherBuild, floor: cached.publisherBuild),
                DesktopPolicyRestrictionEvaluator.canReplace(existing: cached, with: loaded, at: now) {
                 let loaded = loaded
                     .carryingForwardSessions(from: cached, at: now)

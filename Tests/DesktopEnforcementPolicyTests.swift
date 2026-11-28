@@ -492,6 +492,23 @@ final class DesktopEnforcementPolicyTests: XCTestCase {
         XCTAssertEqual(applied.revision, 20, "an older revision must not replace a newer one")
     }
 
+    /// Audit round 2, finding 12: an older kept app copy cannot republish
+    /// through the vendor path once a newer build was accepted.
+    func testVendorConfigurationRefusesAnOlderPublisherBuild() throws {
+        let loader = ResilientDesktopPolicyLoader(acceptedStore: InMemoryAcceptedPolicyStore())
+        var current = DesktopEnforcementPolicy(revision: 30, issuedAt: Date(),
+            rules: [makeDesktopRule(name: "Current", domains: ["blocked.example"])])
+        current.publisherBuild = 120
+        _ = loader.current(vendorConfiguration: try DesktopPolicyConfigurationTransport.vendorConfiguration(for: current))
+        var old = DesktopEnforcementPolicy(revision: 31, issuedAt: Date(), rules: [makeDesktopRule(name: "Current", domains: [])])
+        old.publisherBuild = 110
+        XCTAssertEqual(loader.current(vendorConfiguration: try DesktopPolicyConfigurationTransport.vendorConfiguration(for: old)).revision, 30)
+        var legacy = old; legacy.publisherBuild = nil; legacy.revision = 32
+        XCTAssertEqual(loader.current(vendorConfiguration: try DesktopPolicyConfigurationTransport.vendorConfiguration(for: legacy)).revision, 30)
+        var newer = old; newer.publisherBuild = 120; newer.revision = 33
+        XCTAssertEqual(loader.current(vendorConfiguration: try DesktopPolicyConfigurationTransport.vendorConfiguration(for: newer)).revision, 33)
+    }
+
     private var alwaysActiveDate: Date {
         DateComponents(calendar: .current, year: 2025, month: 1, day: 6, hour: 12).date!
     }

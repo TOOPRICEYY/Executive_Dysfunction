@@ -2010,6 +2010,7 @@ final class MacAppModel: ObservableObject {
         )
         do {
             policy.lockdownCancellationAuthorization = cancellation
+            policy.publisherBuild = DesktopPublisherBuildFloor.currentAppBuild
             try desktopPolicyStore.publish(policy)
             // Do not suppress a retry after a transient file/keychain failure.
             // A policy counts as published only after its durable write succeeds.
