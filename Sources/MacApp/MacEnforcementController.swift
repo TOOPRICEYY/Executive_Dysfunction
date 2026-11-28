@@ -341,6 +341,33 @@ final class MacEnforcementController: NSObject, ObservableObject {
             return false
         }
     }
+    /// Durable across relaunches; see `MacEnforcementSafetyPersistence.filterHasBeenEnabledKey`.
+    var filterHasBeenEnabledBefore: Bool {
+        MacEnforcementSafetyPersistence.filterHasBeenEnabled(
+            defaults: .standard,
+            providerStatusFileExists: FileManager.default.fileExists(atPath: FilterStatusStore.fileURL.path)
+        )
+    }
+
+    var actionGateState: DesktopEnforcementActionGate.State {
+        let phase: DesktopEnforcementActionGate.Phase
+        switch status {
+        case .notInstalled: phase = .notInstalled
+        case .awaitingApproval: phase = .awaitingApproval
+        case .activating: phase = .activating
+        default: phase = .other
+        }
+        return DesktopEnforcementActionGate.State(
+            phase: phase,
+            isBlockingDisabled: isBlockingDisabled,
+            hasDeliveryError: deliveryError != nil,
+            activationSafetyRequiresRestart: activationSafetyRequiresRestart,
+            isResettingEnforcement: isResettingEnforcement,
+            isRemoving: isRemoving,
+            filterHasBeenEnabledBefore: filterHasBeenEnabledBefore
+        )
+    }
+
     private var latestPolicy = DesktopEnforcementPolicy.empty
     private var lastDeliveryAttempt = Date.distantPast
     private var redeliveryAttempts = 0
@@ -491,6 +518,10 @@ final class MacEnforcementController: NSObject, ObservableObject {
         activationSafetyReason = requiresRestartForActivationSafety
             ? activationSafetyRecord?.reason
             : nil
+        if forcedDisable, !defaults.bool(forKey: Self.blockingDisabledKey) {
+            // A launch argument turned an enabled filter off with no passage.
+            TamperJournal.shared.record(.safetyDisable, detail: "launch-argument-disable")
+        }
         isBlockingDisabled = forcedDisable
             || defaults.bool(forKey: Self.blockingDisabledKey)
             || requiresRestartForActivationSafety
@@ -692,10 +723,19 @@ final class MacEnforcementController: NSObject, ObservableObject {
     /// extension. This recovery path deliberately has no delay or passage: a
     /// filter that has taken the machine offline must always have an escape
     /// hatch that works now. The choice persists across app launches.
+    /// Trigger used only by the passage-checked disable, which writes its own
+    /// bypass-history event and tamper-journal entry.
+    static let passageDisableTrigger = "passage-disable"
+
     func disableBlockingImmediately(
         trigger: String = "manual-emergency-disable",
         requireRestartBeforeReenable: Bool = false
     ) {
+        // Every turn-off that did not come through the passage is journaled, so
+        // a safety path (or a first-enable cancel) is never a silent off switch.
+        if !isBlockingDisabled, trigger != Self.passageDisableTrigger {
+            TamperJournal.shared.record(.safetyDisable, detail: trigger)
+        }
         if isResettingEnforcement,
            let attemptIdentifier = sameBootResetAttemptIdentifier {
             failSameBootReset(
@@ -4314,6 +4354,7 @@ final class MacEnforcementController: NSObject, ObservableObject {
                             "Network Extension in-flight activation record cleared reason=provider-ready generation=\(current.preferenceGeneration, privacy: .public)"
                         )
                     }
+                    MacEnforcementSafetyPersistence.recordFilterEnabled(defaults: .standard)
                     self.status = .active
                     self.enforcementPreparationMessage = nil
                     for trigger in ["provider-startup-watchdog", "retry-guard-preparation-incomplete", "retry-guard-preparation-invalid", "system-extension-activation-evidence-timeout", "preference-read-timeout"] {

@@ -848,9 +848,40 @@ final class MacAppModel: ObservableObject {
         enforcement.install()
     }
 
-    func disableDesktopBlockingImmediately() {
-        guard !uiPreviewMode else { return }
-        enforcement.disableBlockingForSafety(trigger: "manual-emergency-disable")
+    enum CancelEnableOutcome: Equatable {
+        case cancelled
+        /// The filter has enforced on this Mac before, so backing out of a
+        /// re-activation is an ordinary disable and needs its passage.
+        case needsPassage(DesktopBlockingDisableChallenge)
+        case unavailable
+    }
+
+    /// Backs out of an activation. Free only for a first activation that never
+    /// ran (`DesktopEnforcementActionGate.cancelEnable`); otherwise it returns
+    /// the same passage challenge as "Disable blocking".
+    func cancelDesktopEnable(now: Date = Date()) -> CancelEnableOutcome {
+        guard !uiPreviewMode else { return .unavailable }
+        switch DesktopEnforcementActionGate.cancelEnable(in: enforcement.actionGateState) {
+        case .unavailable:
+            return .unavailable
+        case .requiresPassage:
+            return .needsPassage(makeDesktopBlockingDisableChallenge(now: now))
+        case .immediate:
+            enforcement.disableBlockingForSafety(trigger: "cancel-first-enable")
+            mirrorTamperJournal()
+            return .cancelled
+        }
+    }
+
+    /// Repeats a disable whose preference write failed. Only offered, and only
+    /// accepted, while blocking is already disabled, so it never turns an
+    /// enforcing filter off.
+    @discardableResult
+    func retryDesktopDisable() -> Bool {
+        guard !uiPreviewMode,
+              DesktopEnforcementActionGate.offers(.retryDisable, in: enforcement.actionGateState) else { return false }
+        enforcement.disableBlockingForSafety(trigger: "retry-disable")
+        return true
     }
 
     func resetDesktopEnforcementWithoutRestart() {
@@ -925,7 +956,7 @@ final class MacAppModel: ObservableObject {
             at: now
         )
         mirrorTamperJournal()
-        enforcement.disableBlockingImmediately()
+        enforcement.disableBlockingImmediately(trigger: MacEnforcementController.passageDisableTrigger)
         return .authorized
     }
 
@@ -1231,6 +1262,7 @@ final class MacAppModel: ObservableObject {
     }
 
     private var tamperJournalMirrored = false
+    private var lastMirroredTamperEventID: UUID?
 
     /// Locked rules whose weakening arrived without this Mac's unlock and is
     /// waiting out the rule's delay. Shown so a held change is never silent.
@@ -1288,8 +1320,13 @@ final class MacAppModel: ObservableObject {
         // the iCloud copy current so the iPhone (and an accountability
         // partner) can see them.
         let filterTamperEvents = readResult.status?.tamperEvents ?? []
-        if TamperJournal.shared.merge(filterTamperEvents) || !tamperJournalMirrored {
+        // Also republish when this process recorded something itself (the
+        // controller journals every passage-free disable).
+        let newestTamperEventID = TamperJournal.shared.events().last?.id
+        if TamperJournal.shared.merge(filterTamperEvents) || !tamperJournalMirrored
+            || newestTamperEventID != lastMirroredTamperEventID {
             tamperJournalMirrored = true
+            lastMirroredTamperEventID = TamperJournal.shared.events().last?.id
             TamperJournalCloudMirror.publish(TamperJournal.shared.events())
         }
         logStatusReadTransition(readResult)

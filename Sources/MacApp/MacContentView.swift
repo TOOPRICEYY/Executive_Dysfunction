@@ -700,12 +700,12 @@ private struct MacEnforcementBanner: View {
                             }
                             if controller.deliveryError != nil {
                                 Button("Retry Disable") {
-                                    model.disableDesktopBlockingImmediately()
+                                    model.retryDesktopDisable()
                                 }
                             }
                         } else if controller.deliveryError != nil {
                             Button("Retry Disable") {
-                                model.disableDesktopBlockingImmediately()
+                                model.retryDesktopDisable()
                             }
                             .buttonStyle(.borderedProminent)
                         } else {
@@ -736,15 +736,11 @@ private struct MacEnforcementBanner: View {
                         Button("Open System Settings") {
                             model.openNetworkExtensionSettings()
                         }
-                        Button("Cancel Enable", role: .destructive) {
-                            model.disableDesktopBlockingImmediately()
-                        }
+                        cancelEnableButton
                     } else if controller.status == .activating {
                         ProgressView("Enabling web enforcement safely…")
                             .controlSize(.small)
-                        Button("Cancel Enable", role: .destructive) {
-                            model.disableDesktopBlockingImmediately()
-                        }
+                        cancelEnableButton
                     } else {
                         Button("Install Web Enforcement", action: install)
                             .buttonStyle(.borderedProminent)
@@ -771,6 +767,20 @@ private struct MacEnforcementBanner: View {
         .sheet(item: $blockingDisableChallenge) { challenge in
             MacBlockingDisableSheet(challenge: challenge, model: model)
         }
+    }
+
+    /// Free only while a first activation has never run; a re-activation of a
+    /// filter that already enforced here opens the disable passage instead.
+    private var cancelEnableButton: some View {
+        let needsPassage = DesktopEnforcementActionGate.cancelEnable(in: controller.actionGateState) == .requiresPassage
+        return Button(needsPassage ? "Cancel Enable With Passage…" : "Cancel Enable", role: .destructive) {
+            if case let .needsPassage(challenge) = model.cancelDesktopEnable() {
+                blockingDisableChallenge = challenge
+            }
+        }
+        .help(needsPassage
+            ? "The web filter has been on before, so turning it off needs the confirmation passage"
+            : "Backs out of the first enable; nothing is being blocked yet")
     }
 
     private var statusIcon: String {

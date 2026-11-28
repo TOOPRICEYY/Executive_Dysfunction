@@ -31,6 +31,7 @@ enum TamperEventKind: String, CaseIterable, Sendable {
     case tunnelApplicationBlocked
     case emergencyDisable
     case removalRequested
+    case safetyDisable
 
     var title: String {
         switch self {
@@ -42,6 +43,7 @@ enum TamperEventKind: String, CaseIterable, Sendable {
         case .tunnelApplicationBlocked: "VPN or proxy app blocked"
         case .emergencyDisable: "All web blocks disabled with passage"
         case .removalRequested: "Filter removal requested"
+        case .safetyDisable: "Web filter turned off without a passage"
         }
     }
 }

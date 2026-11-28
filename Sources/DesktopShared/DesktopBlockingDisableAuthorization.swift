@@ -69,3 +69,75 @@ enum DesktopBlockingDisableGate {
         return .authorized
     }
 }
+
+/// The recovery steps the Mac enforcement panel offers, and the single rule
+/// that decides each one. The shared-interface snapshot builds its list from
+/// `offers`, and the command handler refuses any id `offers` does not allow in
+/// the current state, so an action can never be accepted where it is not shown.
+enum DesktopEnforcementActionGate {
+    enum Phase: Equatable, Sendable {
+        case notInstalled
+        case awaitingApproval
+        case activating
+        case other
+    }
+
+    struct State: Equatable, Sendable {
+        var phase: Phase
+        var isBlockingDisabled: Bool
+        var hasDeliveryError: Bool
+        var activationSafetyRequiresRestart: Bool
+        var isResettingEnforcement: Bool
+        var isRemoving: Bool
+        /// True once the filter has run on this Mac. See
+        /// `MacEnforcementSafetyPersistence.filterHasBeenEnabledKey`.
+        var filterHasBeenEnabledBefore: Bool
+    }
+
+    enum Action: String, CaseIterable, Sendable {
+        case resetEnforcement
+        case retryDisable
+        case openSystemSettings
+        case cancelEnable
+        case removeNetworkExtension
+    }
+
+    enum CancelEnable: Equatable, Sendable {
+        case unavailable
+        /// A first activation stuck before the filter ever ran: backing out
+        /// weakens nothing, so it stays one click.
+        case immediate
+        /// The filter was already enforcing here. A re-activation (a policy
+        /// update, a relaunch) passes through `.activating` too, and must not
+        /// become a passage-free off switch.
+        case requiresPassage
+    }
+
+    static func cancelEnable(in state: State) -> CancelEnable {
+        guard !state.isRemoving, !state.isBlockingDisabled,
+              state.phase == .awaitingApproval || state.phase == .activating else { return .unavailable }
+        return state.filterHasBeenEnabledBefore ? .requiresPassage : .immediate
+    }
+
+    static func offers(_ action: Action, in state: State) -> Bool {
+        switch action {
+        case .resetEnforcement:
+            // Keeps blocking off; it only clears the app's own safety latch.
+            return state.activationSafetyRequiresRestart
+        case .retryDisable:
+            // Repeats a disable that is already the desired state; it can
+            // never turn an enforcing filter off.
+            return state.isBlockingDisabled && state.hasDeliveryError
+        case .openSystemSettings:
+            return !state.isRemoving && state.phase == .awaitingApproval
+        case .cancelEnable:
+            return cancelEnable(in: state) != .unavailable
+        case .removeNetworkExtension:
+            return !state.isRemoving && state.phase != .notInstalled && !state.isResettingEnforcement
+        }
+    }
+
+    static func offeredActions(in state: State) -> [Action] {
+        Action.allCases.filter { offers($0, in: state) }
+    }
+}

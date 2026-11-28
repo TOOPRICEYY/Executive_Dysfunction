@@ -287,37 +287,41 @@ final class SharedInterfaceSession: ObservableObject {
         var enforcement: [String: Any] = ["state": !enabled ? "disabled" : warning ? "error" : confirmed ? "active" : "unknown",
             "title": model.enforcement.status.description, "detail": detail, "headline": headline]
         // Recovery lives in the shared screens: a locked or failed filter says
-        // why and offers the one step that clears it.
+        // why and offers the one step that clears it. Every action listed comes
+        // from DesktopEnforcementActionGate, which the handler checks again.
         if controller.activationSafetyRequiresRestart {
             enforcement["problem"] = controller.isResettingEnforcement
                 ? "Resetting enforcement safely. Blocking stays off until the reset has verified this Mac's connection."
                 : "The web filter is safety locked after a failed start, so it cannot be turned on yet. Reset enforcement, or restart this Mac, then turn it on again."
-            enforcement["actions"] = [["id": "resetEnforcement", "label": "Reset enforcement without restart",
-                "detail": "Keeps blocking off, removes and verifies the filter preference, and tests connectivity before clearing the safety lock.",
-                "running": controller.isResettingEnforcement] as [String: Any]]
         } else if controller.isBlockingDisabled, let failure = controller.deliveryError {
             enforcement["problem"] = failure
-            enforcement["actions"] = [["id": "retryDisable", "label": "Retry turning the filter off"] as [String: Any]]
         } else if let recovery = controller.recoveryWarning {
             enforcement["problem"] = recovery
         }
-        // The ordinary steps the native filter controls offered, with the same
-        // gates: removal needs its fixed passage, enforced by the controller.
-        if !controller.isRemoving {
-            var controls: [[String: Any]] = []
-            if controller.status == .awaitingApproval {
-                controls.append(["id": "openSystemSettings", "label": "Open System Settings", "placement": "controls",
-                    "detail": "Approve the Holdfast web filter under Login Items & Extensions › Network Extensions."])
+        let gateState = controller.actionGateState
+        let offered: [[String: Any]] = DesktopEnforcementActionGate.offeredActions(in: gateState).map { action in
+            switch action {
+            case .resetEnforcement:
+                return ["id": action.rawValue, "label": "Reset enforcement without restart",
+                    "detail": "Keeps blocking off, removes and verifies the filter preference, and tests connectivity before clearing the safety lock.",
+                    "running": controller.isResettingEnforcement]
+            case .retryDisable:
+                return ["id": action.rawValue, "label": "Retry turning the filter off"]
+            case .openSystemSettings:
+                return ["id": action.rawValue, "label": "Open System Settings", "placement": "controls",
+                    "detail": "Approve the Holdfast web filter under Login Items & Extensions › Network Extensions."]
+            case .cancelEnable:
+                return DesktopEnforcementActionGate.cancelEnable(in: gateState) == .requiresPassage
+                    ? ["id": action.rawValue, "label": "Cancel enable…", "placement": "controls", "danger": true,
+                       "detail": "The web filter has been on before on this Mac, so turning it off needs the passage typed exactly."]
+                    : ["id": action.rawValue, "label": "Cancel enable", "placement": "controls"]
+            case .removeNetworkExtension:
+                return ["id": action.rawValue, "label": "Remove Network Extension…", "placement": "controls", "danger": true,
+                    "detail": "Turns the web filter off and uninstalls it. Needs the removal passage typed exactly."]
             }
-            if !controller.isBlockingDisabled, controller.status == .awaitingApproval || controller.status == .activating {
-                controls.append(["id": "cancelEnable", "label": "Cancel enable", "placement": "controls"])
-            }
-            if controller.status != .notInstalled, !controller.isResettingEnforcement {
-                controls.append(["id": "removeNetworkExtension", "label": "Remove Network Extension…", "placement": "controls", "danger": true,
-                    "detail": "Turns the web filter off and uninstalls it. Needs the removal passage typed exactly."])
-            }
-            if !controls.isEmpty { enforcement["actions"] = (enforcement["actions"] as? [[String: Any]] ?? []) + controls }
-        } else {
+        }
+        if !offered.isEmpty { enforcement["actions"] = offered }
+        if controller.isRemoving {
             enforcement["detail"] = controller.status == .rebootRequired
                 ? "Restart this Mac to finish removing the Network Extension."
                 : "Removing the Network Extension…"
@@ -828,22 +832,31 @@ final class SharedInterfaceSession: ObservableObject {
         }
         if type == "enforcementAction" {
             #if os(macOS)
-            let controller = model.enforcement
-            switch c["id"] as? String {
-            case "resetEnforcement": model.resetDesktopEnforcementWithoutRestart()
-            case "retryDisable": model.disableDesktopBlockingImmediately()
-            case "openSystemSettings": model.openNetworkExtensionSettings()
-            case "cancelEnable":
-                // Offered only while the filter is waiting for approval or
-                // starting, exactly as natively; nothing is enforced yet.
-                guard controller.status == .awaitingApproval || controller.status == .activating else {
-                    throw SharedInterfaceError("The web filter is no longer starting. Refresh to see its state.")
+            // Re-check the exact condition under which the snapshot offered
+            // this id; a stale or crafted request is refused.
+            guard let id = c["id"] as? String, let action = DesktopEnforcementActionGate.Action(rawValue: id) else {
+                throw SharedInterfaceError("Unknown recovery step.")
+            }
+            guard DesktopEnforcementActionGate.offers(action, in: model.enforcement.actionGateState) else {
+                throw SharedInterfaceError("That step is not available in the web filter's current state. Refresh to see its state.")
+            }
+            switch action {
+            case .resetEnforcement: model.resetDesktopEnforcementWithoutRestart()
+            case .retryDisable: model.retryDesktopDisable()
+            case .openSystemSettings: model.openNetworkExtensionSettings()
+            case .cancelEnable:
+                switch model.cancelDesktopEnable() {
+                case .cancelled: break
+                case .unavailable: throw SharedInterfaceError("The web filter is no longer starting. Refresh to see its state.")
+                case let .needsPassage(challenge):
+                    // Same passage, bypass-history event and journal entry as
+                    // "Disable web blocking".
+                    return try issue(title: "Disable web blocking", passage: challenge.requiredPassage) { [weak self] typed in
+                        guard let self else { throw SharedInterfaceError("The window was closed.") }
+                        try ensure(model.disableDesktopBlocking(challenge: challenge, passage: typed) == .authorized)
+                    }
                 }
-                model.disableDesktopBlockingImmediately()
-            case "removeNetworkExtension":
-                guard controller.status != .notInstalled, !controller.isRemoving, !controller.isResettingEnforcement else {
-                    throw SharedInterfaceError("The Network Extension cannot be removed right now. Refresh to see its state.")
-                }
+            case .removeNetworkExtension:
                 return try issue(title: "Remove Network Extension", passage: DesktopNetworkExtensionRemovalGate.requiredPassage,
                     detail: "Type the passage exactly, including capitals and punctuation. The web filter turns off and is uninstalled; macOS may ask for your password or a restart.") { [weak self] typed in
                     guard let self else { throw SharedInterfaceError("The window was closed.") }
@@ -851,7 +864,6 @@ final class SharedInterfaceSession: ObservableObject {
                         throw SharedInterfaceError("The passage must match exactly, including capitals and punctuation.")
                     }
                 }
-            default: throw SharedInterfaceError("Unknown recovery step.")
             }
             generation += 1; challenges.removeAll()
             return ["snapshot": try snapshot()]
