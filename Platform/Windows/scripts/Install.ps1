@@ -13,6 +13,7 @@ if ($hasUI) {
     $binaries += 'HoldfastUI.exe'
     # WinSparkle auto-updates (Docs/AutoUpdates.md); absent from older packages.
     if (Test-Path (Join-Path $source 'WinSparkle.dll') -PathType Leaf) { $binaries += 'WinSparkle.dll' }
+    if (Test-Path (Join-Path $source 'HoldfastUpdateVerify.exe') -PathType Leaf) { $binaries += 'HoldfastUpdateVerify.exe' }
     foreach ($asset in @('index.html', 'app.js', 'app.css')) {
         if (!(Test-Path (Join-Path $source "SharedUI\$asset") -PathType Leaf)) { throw "Missing shared interface asset: $asset" }
     }

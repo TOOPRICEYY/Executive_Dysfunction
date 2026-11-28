@@ -91,31 +91,49 @@ if [[ ! -f "$FEED" ]]; then
   esac
 fi
 
-# Refuse anything that is not strictly newer than the feed: Sparkle would not
-# offer it anyway, and a lower build here usually means the wrong zip.
+RELEASE_TAG="mac-$VERSION-$BUILD"
+# Refuse an older build: Sparkle would not offer it anyway, and a lower build
+# here usually means the wrong zip. The same build is accepted only as a resume
+# (a dry run followed by --upload, or a retried upload): the feed's item must
+# carry this exact zip, proven by its length and its EdDSA signature (Ed25519
+# is deterministic, so identical bytes give an identical signature).
+RESUME=0
 if [[ -f "$FEED" ]]; then
   latest="$(grep -oE '<sparkle:version>[0-9]+</sparkle:version>|sparkle:version="[0-9]+"' "$FEED" \
     | grep -oE '[0-9]+' | sort -n | tail -1 || true)"
-  if [[ -n "$latest" ]] && (( BUILD <= latest )); then
-    die "build $BUILD is not newer than build $latest already in $FEED_NAME"
+  if [[ -n "$latest" ]] && (( BUILD < latest )); then
+    die "build $BUILD is older than build $latest already in $FEED_NAME"
+  elif [[ -n "$latest" ]] && (( BUILD == latest )); then
+    item="$(awk -v b="<sparkle:version>$BUILD</sparkle:version>" \
+      '/<item>/ {buf = ""; s = 1} s {buf = buf $0 "\n"} /<\/item>/ {if (s && index(buf, b)) printf "%s", buf; s = 0}' "$FEED")"
+    signature="$("$SPARKLE_BIN/sign_update" "${SIGNING_ARGS[@]}" -p "$ZIP")"
+    [[ -n "$signature" \
+      && "$item" == *"<sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>"* \
+      && "$item" == *"/$RELEASE_TAG/${ZIP:t}\""* \
+      && "$item" == *"length=\"$(stat -f '%z' "$ZIP")\""* \
+      && "$item" == *"sparkle:edSignature=\"$signature\""* ]] \
+      || die "build $BUILD is already in $FEED_NAME with a different archive; bump CURRENT_PROJECT_VERSION"
+    RESUME=1
+    print "Build $BUILD is already in $FEED_NAME with this exact zip; resuming."
   fi
 fi
 
-RELEASE_TAG="mac-$VERSION-$BUILD"
-# generate_appcast reads every archive in the folder; keep only this one.
-find "$FEED_DIR" -maxdepth 1 -type f \( -name '*.zip' -o -name '*.html' -o -name '*.md' \) -delete
-cp "$ZIP" "$FEED_DIR/"
-if [[ -n "$NOTES" ]]; then
-  cp "$NOTES" "$FEED_DIR/${ZIP:t:r}.${NOTES:e}"
-fi
+if (( ! RESUME )); then
+  # generate_appcast reads every archive in the folder; keep only this one.
+  find "$FEED_DIR" -maxdepth 1 -type f \( -name '*.zip' -o -name '*.html' -o -name '*.md' \) -delete
+  cp "$ZIP" "$FEED_DIR/"
+  if [[ -n "$NOTES" ]]; then
+    cp "$NOTES" "$FEED_DIR/${ZIP:t:r}.${NOTES:e}"
+  fi
 
-print "==> Signing the update and the feed"
-"$SPARKLE_BIN/generate_appcast" "${SIGNING_ARGS[@]}" \
-  --download-url-prefix "https://github.com/$REPO/releases/download/$RELEASE_TAG/" \
-  --link "https://github.com/$REPO/releases" \
-  --maximum-deltas 0 \
-  ${NOTES:+--embed-release-notes} \
-  "$FEED_DIR"
+  print "==> Signing the update and the feed"
+  "$SPARKLE_BIN/generate_appcast" "${SIGNING_ARGS[@]}" \
+    --download-url-prefix "https://github.com/$REPO/releases/download/$RELEASE_TAG/" \
+    --link "https://github.com/$REPO/releases" \
+    --maximum-deltas 0 \
+    ${NOTES:+--embed-release-notes} \
+    "$FEED_DIR"
+fi
 [[ -f "$FEED" ]] || die "generate_appcast did not write $FEED"
 grep -Fq "<sparkle:version>$BUILD</sparkle:version>" "$FEED" || die "the new build is missing from $FEED_NAME"
 grep -Fq 'sparkle:edSignature=' "$FEED" || die "the feed has no EdDSA enclosure signature"
@@ -126,7 +144,7 @@ if (( ! UPLOAD )); then
   print "\nReady. Upload, in this order:"
   print "  1. ${ZIP:t}  ->  release $RELEASE_TAG of $REPO"
   print "  2. $FEED  ->  release $FEED_TAG (replacing $FEED_NAME)"
-  print "Or re-run with --upload."
+  print "Or re-run with --upload (safe to repeat for the same zip)."
   exit 0
 fi
 

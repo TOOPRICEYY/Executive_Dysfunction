@@ -9,7 +9,11 @@
 #
 # The zips come from Platform/Windows/scripts/New-UpdatePackage.ps1. All zips
 # in one run must be the same version and build (one appcast item with one
-# enclosure per architecture). Docs/AutoUpdates.md describes the whole flow.
+# enclosure per architecture). Each is published as a signed .hfupdate file.
+# Running again for an already-prepared build with identical zips resumes
+# (e.g. --upload after a dry run, or after a failed upload); a different zip
+# under an existing build number, or an older build, is refused.
+# Docs/AutoUpdates.md describes the whole flow.
 set -euo pipefail
 
 ROOT="${0:A:h:h}"
@@ -59,17 +63,20 @@ for zip in "${ZIPS[@]}"; do
   (( ${SEEN_ARCH[(Ie)$arch]} == 0 )) || die "two packages for $arch"
   SEEN_ARCH+=("$arch")
   listing="$(unzip -Z1 "$zip")"
-  for required in HoldfastService.exe HoldfastCtl.exe HoldfastUI.exe WinSparkle.dll version.json \
+  for required in HoldfastService.exe HoldfastCtl.exe HoldfastUI.exe HoldfastUpdateVerify.exe WinSparkle.dll version.json \
       scripts/Install.ps1 scripts/Install-Update.ps1 SharedUI/index.html; do
     [[ $'\n'"$listing"$'\n' == *$'\n'"$required"$'\n'* ]] || die "$name is missing $required"
   done
   manifest="$(unzip -p "$zip" version.json | tr -d '[:space:]')"
   [[ "$manifest" == "{\"version\":\"$zip_version\",\"build\":$zip_build}" ]] \
     || die "$name: version.json ($manifest) does not match the file name"
-  # The UI must carry the same public key, or it would reject this very update.
-  unzip -p "$zip" HoldfastUI.exe > "$WORK/HoldfastUI.exe"
-  LC_ALL=C grep -qaF "$SPARKLE_KEY" "$WORK/HoldfastUI.exe" \
-    || die "$name: HoldfastUI.exe does not embed the public key in Config/SparklePublicEDKey.txt"
+  # The UI and the verifier must carry the same public key, or the installed
+  # copy would reject this very update.
+  for exe in HoldfastUI.exe HoldfastUpdateVerify.exe; do
+    unzip -p "$zip" "$exe" > "$WORK/$exe"
+    LC_ALL=C grep -qaF "$SPARKLE_KEY" "$WORK/$exe" \
+      || die "$name: $exe does not embed the public key in Config/SparklePublicEDKey.txt"
+  done
   if [[ -z "$VERSION" ]]; then VERSION="$zip_version" BUILD="$zip_build"; fi
   [[ "$zip_version" == "$VERSION" && "$zip_build" == "$BUILD" ]] || die "all packages must share one version and build"
 done
@@ -78,6 +85,37 @@ URL_PREFIX="https://github.com/$REPO/releases/download/$RELEASE_TAG"
 
 mkdir -p "$FEED_DIR"
 FEED="$FEED_DIR/appcast-windows.xml"
+OUT_DIR="$FEED_DIR/$RELEASE_TAG"
+mkdir -p "$WORK/out"
+
+# Each package zip becomes a .hfupdate file: zip || ed25519 signature over the
+# zip (64 bytes) || "HFUPDATE-ED25519". The elevated Install-Update.ps1 checks
+# that inner signature with the installed HoldfastUpdateVerify.exe before it
+# extracts anything. WinSparkle checks its own signature over the whole file.
+# Ed25519 is deterministic, so the same zip always yields the same bytes here.
+print "==> Signing"
+UPDATES=()
+for zip in "${ZIPS[@]}"; do
+  arch="${${zip:t}#Holdfast-Windows-}"; arch="${arch%%-*}"
+  os="windows-${(L)arch}"
+  inner="$("$SPARKLE_BIN/sign_update" "${SIGNING_ARGS[@]}" -p "$zip")"
+  [[ -n "$inner" ]] || die "sign_update produced no signature for ${zip:t}"
+  "$SPARKLE_BIN/sign_update" "${SIGNING_ARGS[@]}" --verify "$zip" "$inner" >/dev/null \
+    || die "package signature for ${zip:t} does not verify"
+  print -rn -- "$inner" | base64 --decode > "$WORK/inner.sig"
+  [[ "$(wc -c < "$WORK/inner.sig" | tr -d ' ')" == 64 ]] || die "unexpected signature size for ${zip:t}"
+  update="$WORK/out/${zip:t:r}.hfupdate"
+  { cat "$zip" "$WORK/inner.sig"; print -rn -- 'HFUPDATE-ED25519'; } > "$update"
+  (( $(stat -f '%z' "$update") == $(stat -f '%z' "$zip") + 80 )) || die "could not assemble ${update:t}"
+  UPDATES+=("$update")
+  signature="$("$SPARKLE_BIN/sign_update" "${SIGNING_ARGS[@]}" -p "$update")"
+  [[ -n "$signature" ]] || die "sign_update produced no signature for ${update:t}"
+  "$SPARKLE_BIN/sign_update" "${SIGNING_ARGS[@]}" --verify "$update" "$signature" >/dev/null \
+    || die "signature for ${update:t} does not verify"
+  length="$(stat -f '%z' "$update")"
+  ENCLOSURES+="      <enclosure url=\"$URL_PREFIX/${update:t}\" sparkle:os=\"$os\" length=\"$length\" type=\"application/octet-stream\" sparkle:edSignature=\"$signature\"/>"$'\n'
+done
+
 if [[ ! -f "$FEED" ]]; then
   code="$(curl -sSL -o "$WORK/feed.xml" -w '%{http_code}' "$FEED_URL" || true)"
   case "$code" in
@@ -86,68 +124,81 @@ if [[ ! -f "$FEED" ]]; then
     *) die "could not fetch $FEED_URL (HTTP $code); refusing to publish without the existing feed" ;;
   esac
 fi
-OLD_ITEMS=""
+RESUME=0 OLD_ITEMS=""
 if [[ -f "$FEED" ]]; then
   latest="$(grep -oE '<sparkle:version>[0-9]+</sparkle:version>' "$FEED" | grep -oE '[0-9]+' | sort -n | tail -1 || true)"
-  if [[ -n "$latest" ]] && (( BUILD <= latest )); then
-    die "build $BUILD is not newer than build $latest already in the feed"
+  if [[ -n "$latest" ]] && (( BUILD < latest )); then
+    die "build $BUILD is older than build $latest already in the feed"
+  elif [[ -n "$latest" ]] && (( BUILD == latest )); then
+    # Resume only if the feed already lists exactly these bytes: same version,
+    # and every enclosure identical (URL, length and signature over the file).
+    item="$(awk -v b="<sparkle:version>$BUILD</sparkle:version>" \
+      '/<item>/ {buf = ""; s = 1} s {buf = buf $0 "\n"} /<\/item>/ {if (s && index(buf, b)) printf "%s", buf; s = 0}' "$FEED")"
+    [[ "$item" == *"<sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>"* ]] \
+      || die "build $BUILD is already in the feed with a different version"
+    [[ "$(print -r -- "$item" | grep -c '<enclosure ' || true)" == "${#UPDATES}" ]] \
+      || die "build $BUILD is already in the feed with a different set of packages"
+    for line in "${(@f)ENCLOSURES}"; do
+      [[ -z "$line" || "$item" == *"${line#"      "}"* ]] \
+        || die "build $BUILD is already in the feed with different package bytes"
+    done
+    RESUME=1
+    print "Build $BUILD is already in the feed with identical packages; resuming."
+  else
+    # Everything from the first <item> to the last </item>, unchanged.
+    OLD_ITEMS="$(awk '/<item>/ && !s {s=1} s {buf = buf $0 "\n"} /<\/item>/ && s {out = out buf; buf = ""} END {printf "%s", out}' "$FEED")"
   fi
-  # Everything from the first <item> to the last </item>, unchanged.
-  OLD_ITEMS="$(awk '/<item>/ && !s {s=1} s {buf = buf $0 "\n"} /<\/item>/ && s {out = out buf; buf = ""} END {printf "%s", out}' "$FEED")"
 fi
 
-print "==> Signing"
-for zip in "${ZIPS[@]}"; do
-  arch="${${zip:t}#Holdfast-Windows-}"; arch="${arch%%-*}"
-  os="windows-${(L)arch}"
-  signature="$("$SPARKLE_BIN/sign_update" "${SIGNING_ARGS[@]}" -p "$zip")"
-  [[ -n "$signature" ]] || die "sign_update produced no signature for ${zip:t}"
-  "$SPARKLE_BIN/sign_update" "${SIGNING_ARGS[@]}" --verify "$zip" "$signature" >/dev/null \
-    || die "signature for ${zip:t} does not verify"
-  length="$(stat -f '%z' "$zip")"
-  ENCLOSURES+="      <enclosure url=\"$URL_PREFIX/${zip:t}\" sparkle:os=\"$os\" length=\"$length\" type=\"application/zip\" sparkle:edSignature=\"$signature\"/>"$'\n'
+# Only now, with the feed checks passed, replace the prepared files.
+mkdir -p "$OUT_DIR"
+for i in {1..${#UPDATES}}; do
+  mv -f "${UPDATES[$i]}" "$OUT_DIR/"
+  UPDATES[$i]="$OUT_DIR/${UPDATES[$i]:t}"
 done
 
-DESCRIPTION=""
-if [[ -n "$NOTES" ]]; then
-  grep -q ']]>' "$NOTES" && die "release notes may not contain ]]>"
-  DESCRIPTION="      <description><![CDATA[$(<"$NOTES")]]></description>"$'\n'
+if (( ! RESUME )); then
+  DESCRIPTION=""
+  if [[ -n "$NOTES" ]]; then
+    grep -q ']]>' "$NOTES" && die "release notes may not contain ]]>"
+    DESCRIPTION="      <description><![CDATA[$(<"$NOTES")]]></description>"$'\n'
+  fi
+  PUBDATE="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')"
+  {
+    print -r -- '<?xml version="1.0" encoding="utf-8"?>'
+    print -r -- '<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">'
+    print -r -- '  <channel>'
+    print -r -- '    <title>Holdfast for Windows</title>'
+    print -r -- "    <link>https://github.com/$REPO/releases</link>"
+    print -r -- '    <item>'
+    print -r -- "      <title>Holdfast $VERSION ($BUILD)</title>"
+    print -r -- "      <pubDate>$PUBDATE</pubDate>"
+    print -r -- "      <sparkle:version>$BUILD</sparkle:version>"
+    print -r -- "      <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>"
+    print -rn -- "$DESCRIPTION$ENCLOSURES"
+    print -r -- '    </item>'
+    [[ -n "$OLD_ITEMS" ]] && print -r -- "$OLD_ITEMS"
+    print -r -- '  </channel>'
+    print -r -- '</rss>'
+  } > "$WORK/appcast-windows.xml"
+  xmllint --noout "$WORK/appcast-windows.xml" 2>/dev/null || die "generated appcast is not well-formed XML"
+  mv "$WORK/appcast-windows.xml" "$FEED"
+  print "Wrote $FEED"
 fi
-PUBDATE="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')"
-{
-  print -r -- '<?xml version="1.0" encoding="utf-8"?>'
-  print -r -- '<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">'
-  print -r -- '  <channel>'
-  print -r -- '    <title>Holdfast for Windows</title>'
-  print -r -- "    <link>https://github.com/$REPO/releases</link>"
-  print -r -- '    <item>'
-  print -r -- "      <title>Holdfast $VERSION ($BUILD)</title>"
-  print -r -- "      <pubDate>$PUBDATE</pubDate>"
-  print -r -- "      <sparkle:version>$BUILD</sparkle:version>"
-  print -r -- "      <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>"
-  print -rn -- "$DESCRIPTION$ENCLOSURES"
-  print -r -- '    </item>'
-  [[ -n "$OLD_ITEMS" ]] && print -r -- "$OLD_ITEMS"
-  print -r -- '  </channel>'
-  print -r -- '</rss>'
-} > "$WORK/appcast-windows.xml"
-xmllint --noout "$WORK/appcast-windows.xml" 2>/dev/null || die "generated appcast is not well-formed XML"
-mv "$WORK/appcast-windows.xml" "$FEED"
-print "Wrote $FEED"
 
 if (( ! UPLOAD )); then
   print "\nReady. Upload, in this order:"
-  for zip in "${ZIPS[@]}"; do print "  ${zip:t}  ->  release $RELEASE_TAG of $REPO"; done
+  for update in "${UPDATES[@]}"; do print "  $update  ->  release $RELEASE_TAG of $REPO"; done
   print "  $FEED  ->  release $FEED_TAG (replacing appcast-windows.xml)"
-  print "Or re-run with --upload."
+  print "Or re-run with --upload (safe to repeat for the same packages)."
   exit 0
 fi
 
 command -v gh >/dev/null || die "--upload needs the gh CLI"
 if gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
-  gh release upload "$RELEASE_TAG" "${ZIPS[@]}" -R "$REPO" --clobber
+  gh release upload "$RELEASE_TAG" "${UPDATES[@]}" -R "$REPO" --clobber
 else
-  gh release create "$RELEASE_TAG" "${ZIPS[@]}" -R "$REPO" --title "Holdfast for Windows $VERSION ($BUILD)" \
+  gh release create "$RELEASE_TAG" "${UPDATES[@]}" -R "$REPO" --title "Holdfast for Windows $VERSION ($BUILD)" \
     --notes "EdDSA-signed update packages. Installed copies update through WinSparkle."
 fi
 if ! gh release view "$FEED_TAG" -R "$REPO" >/dev/null 2>&1; then

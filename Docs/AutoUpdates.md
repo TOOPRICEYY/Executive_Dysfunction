@@ -21,6 +21,7 @@ analysis ends with the risks that remain, stated plainly.
 | Windows feed URL | `HOLDFAST_UPDATE_FEED_URL` in `Platform/Windows/ui/CMakeLists.txt` |
 | WinSparkle wiring | `Platform/Windows/ui/HoldfastUI.cpp` |
 | Elevated update applier | `Platform/Windows/scripts/Install-Update.ps1` |
+| Elevated signature check (Monocypher `4.0.2` Ed25519, SHA-256 pinned) | `Platform/Windows/tools/HoldfastUpdateVerify.cpp` |
 | Windows update zip | `Platform/Windows/scripts/New-UpdatePackage.ps1` |
 | Windows appcast and upload (runs on the Mac) | `Scripts/publish-windows-update.zsh` |
 
@@ -136,7 +137,13 @@ Until the key is set:
    - checks the app's signature, Gatekeeper acceptance, stapled ticket and key;
    - fetches the published `appcast-mac.xml`, and refuses to continue on any
      error other than "no feed yet";
-   - refuses a build that is not strictly newer than the feed;
+   - refuses a build older than the feed's latest. The feed's latest build is
+     accepted only as a **resume**: the feed item must already carry this exact
+     zip (same version, file name, length and EdDSA signature; Ed25519 is
+     deterministic). That case skips `generate_appcast` and goes straight to
+     the checks and upload, so a dry run followed by `--upload`, or a retry
+     after a failed upload, works. A different zip under an existing build
+     number is refused;
    - runs Sparkle's `generate_appcast`. That EdDSA-signs the zip and signs the
      feed itself, because the app sets `SURequireSignedFeed`. Delta updates are
      off;
@@ -161,8 +168,13 @@ Until the key is set:
      `SHA256=6037df37fc263bd1650a1c4949681a9d40ffe991d01f35892a406cb5d103c976`.
      That hash was taken from the GitHub release download on 2026-11-28.
      Cross-check it yourself once before the first release.
-   - The package gains `WinSparkle.dll`, `version.json`,
-     `scripts\Install-Update.ps1` and `licenses\WinSparkle-COPYING.txt`.
+   - CMake also downloads `monocypher-4.0.2.tar.gz` from Monocypher's GitHub
+     release and checks it against
+     `SHA256=38d07179738c0c90677dba3ceb7a7b8496bcfea758ba1a53e803fed30ae0879c`.
+     That hash was also taken from the GitHub download on 2026-11-28.
+   - The package gains `WinSparkle.dll`, `HoldfastUpdateVerify.exe`,
+     `version.json`, `scripts\Install-Update.ps1`,
+     `licenses\WinSparkle-COPYING.txt` and `licenses\Monocypher-LICENCE.md`.
 2. Run `scripts\New-UpdatePackage.ps1 -Architecture ARM64`. It produces
    `updates\Holdfast-Windows-ARM64-<version>-<build>.zip`.
 3. Copy the zip(s) to the Mac and run
@@ -170,21 +182,32 @@ Until the key is set:
    It:
    - checks the package's contents and that `version.json` matches the file
      name;
-   - checks that `HoldfastUI.exe` embeds the same public key;
-   - refuses non-increasing builds;
-   - signs each zip with Sparkle's `sign_update` (Keychain or
-     `HOLDFAST_SPARKLE_ED_KEY_FILE`) and verifies the signature;
+   - checks that `HoldfastUI.exe` and `HoldfastUpdateVerify.exe` embed the same
+     public key;
+   - wraps each zip into `Holdfast-Windows-<arch>-<v>-<b>.hfupdate`: the zip,
+     then the 64-byte Ed25519 signature `sign_update` makes over the zip, then
+     the 16-byte marker `HFUPDATE-ED25519`. The elevated installer checks that
+     inner signature;
+   - signs each `.hfupdate` file again with `sign_update` for WinSparkle
+     (Keychain or `HOLDFAST_SPARKLE_ED_KEY_FILE`), and verifies both
+     signatures;
+   - refuses a build older than the feed's latest. The latest build is accepted
+     only as a resume, when the feed item already lists identical enclosures
+     (same set of architectures, URLs, lengths and signatures). A different zip
+     under an existing build number is refused. The prepared `.hfupdate` files
+     are written to `build/update-feed/windows/windows-<v>-<b>/` only after
+     these checks pass;
    - writes `appcast-windows.xml` with one enclosure per architecture
      (`sparkle:os="windows-arm64"`/`"windows-x64"`) and checks it with
      `xmllint`;
-   - with `--upload`, puts the zips on `windows-<v>-<b>` first, then the feed on
-     `update-feed`.
+   - with `--upload`, puts the `.hfupdate` files on `windows-<v>-<b>` first,
+     then the feed on `update-feed`. Repeating the run is safe.
 
    WinSparkle also ships `winsparkle-tool.exe`, which can sign on Windows. It
    is not used here, so the private key never has to leave the Mac.
 4. The **first** WinSparkle-capable build has to be installed by hand with
-   `Install.ps1`. Older installs have no updater and no installed
-   `Install-Update.ps1`.
+   `Install.ps1`. Older installs have no updater, no installed
+   `Install-Update.ps1` and no installed `HoldfastUpdateVerify.exe`.
 
 ## How an update is applied
 
@@ -208,19 +231,26 @@ Until the key is set:
 **Windows.**
 1. WinSparkle checks daily, or when you choose **Check for updates…** in the
    window's system menu (Alt+Space, or right-click the title bar).
-2. It downloads the zip and verifies its EdDSA signature.
-3. It calls Holdfast's installer callback. The callback accepts only `.zip`
-   files and starts the **installed**
+2. It downloads the `.hfupdate` file and verifies its EdDSA signature. That
+   check runs in the user's writable temp folder, so nothing below trusts it.
+3. It calls Holdfast's installer callback, which starts the **installed**
    `%ProgramFiles%\Holdfast\scripts\Install-Update.ps1` through UAC
    (`runas`). The UI then closes.
-4. `Install-Update.ps1` copies the archive into a SYSTEM/Administrators-only
-   `%ProgramData%\Holdfast\update-staging`, expands it and refuses reparse
-   points.
-5. It refuses a package whose own `version.json` build is not higher than the
+4. `Install-Update.ps1` copies the file into a fresh
+   SYSTEM/Administrators-only `%ProgramData%\Holdfast\update-staging`.
+5. It runs the **installed** `%ProgramFiles%\Holdfast\HoldfastUpdateVerify.exe`
+   (never one from the package) on that protected copy. The tool checks the
+   inner Ed25519 signature against the public key compiled into it, using
+   Monocypher. On success it writes exactly the verified bytes to `update.zip`
+   in staging. Any failure (no key built in, bad marker, bad signature, read or
+   write error) exits non-zero, and the update stops before anything is
+   extracted or run.
+6. It expands the verified zip and refuses reparse points.
+7. It refuses a package whose own `version.json` build is not higher than the
    installed one.
-6. It runs the package's `Install.ps1`, the same upgrade path as a manual
+8. It runs the package's `Install.ps1`, the same upgrade path as a manual
    install, which preserves `policy.bin` and saved intent.
-7. It always restarts `HoldfastEnforcement` if it is not running at the end,
+9. It always restarts `HoldfastEnforcement` if it is not running at the end,
    then reopens the UI unelevated.
 
 ## Lock-safety analysis
@@ -345,13 +375,14 @@ What that means for an update:
   `Install-Update.ps1` closes that gap by comparing the build inside the signed
   package's `version.json` with the installed `version.json`. It refuses
   anything not strictly newer.
-- **Verify-then-use gap.** WinSparkle verifies the download in the user's
-  writable temp folder. `Install-Update.ps1` copies it into admin-only staging
-  immediately, but a local user could in principle swap the file in between.
-  Using the swapped file still needs the UAC consent of an administrator, who
-  could run any installer anyway. Signing the binaries with Authenticode and
-  checking that in `Install-Update.ps1` would close the gap. It is not done
-  because the Windows build is not Authenticode-signed today.
+- **No verify-then-use gap.** A user-level process can still replace the
+  download in temp after WinSparkle checks it. That no longer matters: the
+  elevated script verifies its own admin-only copy with the installed verifier
+  and the compiled-in key, and uses only the bytes it verified. A swapped file
+  fails closed. The trust root is the admin-owned Program Files install, and
+  the `.hfupdate` signature can only come from the private key. A replayed
+  older but genuine update passes the signature check and is then stopped by
+  the `version.json` comparison above.
 - **What the user can change.** WinSparkle keeps its settings (automatic checks,
   skipped versions) in `HKCU\Software\Holdfast\Holdfast\WinSparkle`. The app
   forces automatic checks back on at every launch. None of these settings
@@ -396,8 +427,10 @@ What that means for an update:
 - **Windows "Check for updates…" lives in the system menu**, because the UI
   window is otherwise entirely `SharedUI`. Adding a SharedUI entry would mean a
   new host command.
-- **Windows update packages are zips** applied by `Install-Update.ps1`, not an
-  MSI or EXE installer, so they reuse the existing, reviewed `Install.ps1`.
+- **Windows update packages are signed zips** (`.hfupdate`) applied by
+  `Install-Update.ps1`, not an MSI or EXE installer, so they reuse the
+  existing, reviewed `Install.ps1`. The inner signature is a trailer rather
+  than a signed manifest, so it is checked before any zip parsing.
 
 ## Verifying the Mac build
 

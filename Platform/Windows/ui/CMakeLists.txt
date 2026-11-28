@@ -92,6 +92,24 @@ if(HOLDFAST_AUTO_UPDATE)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${winsparkle_bin}/WinSparkle.dll" "$<TARGET_FILE_DIR:HoldfastUI>")
     install(FILES "${winsparkle_bin}/WinSparkle.dll" DESTINATION .)
     install(FILES "${winsparkle_root}/COPYING" DESTINATION licenses RENAME WinSparkle-COPYING.txt)
+
+    # The elevated Install-Update.ps1 re-verifies the download with this tool,
+    # installed in admin-only Program Files, before extracting anything.
+    # Monocypher (pinned release and SHA-256) provides RFC 8032 Ed25519.
+    enable_language(C)
+    FetchContent_Declare(holdfast_monocypher
+        URL https://github.com/LoupVaillant/Monocypher/releases/download/4.0.2/monocypher-4.0.2.tar.gz
+        URL_HASH SHA256=38d07179738c0c90677dba3ceb7a7b8496bcfea758ba1a53e803fed30ae0879c
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_MakeAvailable(holdfast_monocypher)
+    add_executable(HoldfastUpdateVerify ../tools/HoldfastUpdateVerify.cpp
+        "${holdfast_monocypher_SOURCE_DIR}/src/monocypher.c"
+        "${holdfast_monocypher_SOURCE_DIR}/src/optional/monocypher-ed25519.c")
+    target_compile_features(HoldfastUpdateVerify PRIVATE cxx_std_20)
+    target_include_directories(HoldfastUpdateVerify PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated"
+        "${holdfast_monocypher_SOURCE_DIR}/src" "${holdfast_monocypher_SOURCE_DIR}/src/optional")
+    install(TARGETS HoldfastUpdateVerify RUNTIME DESTINATION .)
+    install(FILES "${holdfast_monocypher_SOURCE_DIR}/LICENCE.md" DESTINATION licenses RENAME Monocypher-LICENCE.md)
 endif()
 
 if(BUILD_TESTING)

@@ -193,11 +193,13 @@ constexpr UINT checkForUpdatesCommand = 0x1F10; // system-menu IDs: below 0xF000
 bool updaterStarted = false;
 int __cdecl UpdaterCanShutdown() { return 1; }
 void __cdecl UpdaterShutdownRequest() { if (mainWindow) PostMessageW(mainWindow, WM_CLOSE, 0, 0); }
-// Called by WinSparkle only after the download's EdDSA signature verified.
+// Called by WinSparkle after it verified the download's EdDSA signature. That
+// check ran in the user's temp folder, so Install-Update.ps1 verifies again,
+// elevated, with the installed HoldfastUpdateVerify.exe.
 int __cdecl UpdaterRunInstaller(const wchar_t* downloaded) {
     try {
-        const fs::path archive(downloaded ? downloaded : L"");
-        if (_wcsicmp(archive.extension().c_str(), L".zip") != 0) return WINSPARKLE_RETURN_ERROR;
+        if (!downloaded || !*downloaded) return WINSPARKLE_RETURN_ERROR;
+        const fs::path archive(downloaded);
         const auto script = executableDirectory / L"scripts" / L"Install-Update.ps1";
         if (!fs::is_regular_file(script)) return WINSPARKLE_RETURN_ERROR;
         wchar_t system[MAX_PATH]{};

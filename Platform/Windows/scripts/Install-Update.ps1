@@ -1,6 +1,11 @@
 #Requires -RunAsAdministrator
 # Applies an update that WinSparkle downloaded and EdDSA-verified.
 #
+# WinSparkle's check happens in the user's writable temp folder, so it is not
+# trusted here. The download is copied into admin-only staging and verified
+# again by the installed HoldfastUpdateVerify.exe (public key compiled in)
+# before anything is extracted or run. Every failure stops the update.
+#
 # HoldfastUI starts the *installed* copy of this script (Program Files, owned by
 # SYSTEM/Administrators) through UAC, so a standard user cannot run it without
 # an administrator's credentials. It never uninstalls anything: it hands the
@@ -19,10 +24,15 @@ Start-Transcript -Path (Join-Path $data 'update.log') -Append | Out-Null
 try {
     if ((Get-Item $data).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing reparse-point data directory: $data" }
     $source = (Resolve-Path -LiteralPath $Archive).Path
-    if ([IO.Path]::GetExtension($source) -ne '.zip') { throw 'Updates are delivered as signed .zip packages only.' }
+    # The trust root: the installed verifier, never one from the package.
+    $verifier = Join-Path $destination 'HoldfastUpdateVerify.exe'
+    foreach ($trusted in @($destination, $verifier)) {
+        if (!(Test-Path $trusted)) { throw "Missing $trusted; reinstall Holdfast with Install.ps1." }
+        if ((Get-Item $trusted -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing reparse point: $trusted" }
+    }
 
-    # Move the verified archive out of the user's writable temp folder first,
-    # into a fresh directory only SYSTEM and Administrators can write.
+    # Copy the download out of the user's writable temp folder into a fresh
+    # directory only SYSTEM and Administrators can write, then verify that copy.
     if (Test-Path $staging) {
         $items = @((Get-Item $staging -Force)) + @(Get-ChildItem $staging -Recurse -Force)
         if ($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) { throw "Refusing redirected staging directory: $staging" }
@@ -31,14 +41,17 @@ try {
     New-Item -ItemType Directory -Path $staging | Out-Null
     & icacls.exe $staging /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Cannot protect the update staging directory' }
+    $signed = Join-Path $staging 'update.hfupdate'
+    Copy-Item -LiteralPath $source -Destination $signed
     $zip = Join-Path $staging 'update.zip'
-    Copy-Item -LiteralPath $source -Destination $zip
+    & $verifier $signed $zip
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path $zip -PathType Leaf)) { throw "The update failed signature verification (exit $LASTEXITCODE); nothing was installed." }
     $package = Join-Path $staging 'package'
     Expand-Archive -LiteralPath $zip -DestinationPath $package
     if (Get-ChildItem $package -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) {
         throw 'Refusing an update package that contains reparse points'
     }
-    foreach ($required in @('HoldfastService.exe', 'HoldfastCtl.exe', 'HoldfastUI.exe', 'version.json', 'scripts\Install.ps1')) {
+    foreach ($required in @('HoldfastService.exe', 'HoldfastCtl.exe', 'HoldfastUI.exe', 'HoldfastUpdateVerify.exe', 'version.json', 'scripts\Install.ps1')) {
         if (!(Test-Path (Join-Path $package $required) -PathType Leaf)) { throw "Update package is missing $required" }
     }
 

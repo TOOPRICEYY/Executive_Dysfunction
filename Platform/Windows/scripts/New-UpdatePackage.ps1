@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = Split-Path $PSScriptRoot -Parent
 $package = Join-Path $root "package-$Architecture"
-foreach ($required in @('HoldfastService.exe', 'HoldfastCtl.exe', 'HoldfastUI.exe', 'WinSparkle.dll', 'version.json',
+foreach ($required in @('HoldfastService.exe', 'HoldfastCtl.exe', 'HoldfastUI.exe', 'HoldfastUpdateVerify.exe', 'WinSparkle.dll', 'version.json',
         'scripts\Install.ps1', 'scripts\Install-Update.ps1', 'SharedUI\index.html')) {
     if (!(Test-Path (Join-Path $package $required) -PathType Leaf)) { throw "Package is missing $required; build with -SharedUI first." }
 }
@@ -20,4 +20,4 @@ $zip = Join-Path $output "Holdfast-Windows-$Architecture-$($version.version)-$($
 if (Test-Path $zip) { Remove-Item $zip -Force }
 Compress-Archive -Path (Join-Path $package '*') -DestinationPath $zip
 Write-Host "Update package: $zip"
-Write-Host 'Copy it to the Mac and run Scripts/publish-windows-update.zsh on it. Do not install it directly from an untrusted location.'
+Write-Host 'Copy it to the Mac and run Scripts/publish-windows-update.zsh on it; that wraps it in the signed .hfupdate file the updater accepts.'
