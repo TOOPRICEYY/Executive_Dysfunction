@@ -134,11 +134,23 @@ test("while live status cannot be read, nothing reads as confirmed blocking", ()
   assert.equal(nowHeadline(v), "Check device enforcement");
   assert.equal(unenforcedNote(v), "not confirmed");
   for (const g of v.groups) {
-    const row = shownNow(groupNow(g), groupEnforced(g), new Date(), "not confirmed");
+    const row = shownNow(
+      groupNow(g),
+      groupEnforced(g),
+      new Date(),
+      "not confirmed",
+    );
     assert.doesNotMatch(row.headline, /^Blocking now|^Locked down/);
   }
   for (const lane of lanesFor(v)) {
-    const label = laneLabel(lane.now, 60, true, new Date(), lane.enforced, "not confirmed");
+    const label = laneLabel(
+      lane.now,
+      60,
+      true,
+      new Date(),
+      lane.enforced,
+      "not confirmed",
+    );
     assert.notEqual(label, "Blocking");
     assert.notEqual(label, "Locked down");
   }
@@ -167,7 +179,10 @@ test("waiting rows never show a raw timestamp from the host", () => {
 });
 
 test("retreat policy ids and states are shown in words", () => {
-  assert.equal(changePolicyText("repeatedConfirmations"), "Repeated confirmations");
+  assert.equal(
+    changePolicyText("repeatedConfirmations"),
+    "Repeated confirmations",
+  );
   assert.equal(changePolicyText("appDefault"), "App default");
   assert.equal(changePolicyText("delayed"), "Type a passage, then wait");
   assert.equal(changePolicyText("Daily confirm"), "Daily confirm");

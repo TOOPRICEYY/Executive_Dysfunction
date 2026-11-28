@@ -174,8 +174,7 @@ function GroupRowButton({
         {g.lockdownUntil && now.state === "lockdown" ? (
           <span className="row-badge">
             <ShieldCheck size={13} aria-hidden="true" /> Lockdown · until{" "}
-            {moment(g.lockdownUntil)} · overrides schedule and temporary
-            access
+            {moment(g.lockdownUntil)} · overrides schedule and temporary access
           </span>
         ) : (
           g.suspendedUntil && (
@@ -886,54 +885,54 @@ export function Dashboard({
   );
 
   const retreatsPanel = !onRetreats ? null : compact && !live.length ? (
-      <button className="slim-row" onClick={onNewRetreat ?? onRetreats}>
-        <House size={16} aria-hidden="true" />
-        <span>No retreat running</span>
-        <em>Plan one</em>
-        <CaretRight size={12} weight="bold" aria-hidden="true" />
-      </button>
-    ) : (
-      <section className="object-panel" aria-label="Active retreats">
-        <header className="panel-heading">
-          <h2>Active retreats</h2>
-          <span className="count-badge">{live.length}</span>
-          {!compact && onNewRetreat && (
-            <button disabled={busy} onClick={onNewRetreat}>
-              New retreat
-            </button>
-          )}
-        </header>
-        {live.map((r) => (
-          <button
-            // Styled as blocking only while the host confirms enforcement.
-            className={`object-row retreat-object${confirmed ? " is-blocking" : " not-enforced"}`}
-            key={r.id}
-            onClick={onRetreats}
-          >
-            <span className="state-bar" aria-hidden="true" />
-            <span className="row-copy">
-              <strong>{r.name}</strong>
-              <small>
-                {r.groupNames.length}{" "}
-                {r.groupNames.length === 1 ? "group" : "groups"} · ends{" "}
-                {new Date(r.endsAt).toLocaleDateString([], {
-                  month: "short",
-                  day: "numeric",
-                })}
-              </small>
-              <small>{r.groupNames.join(" · ")}</small>
-            </span>
-            <span className="chip">{changePolicyText(r.changePolicyLabel)}</span>
-            <ArrowUpRight size={14} weight="bold" aria-hidden="true" />
+    <button className="slim-row" onClick={onNewRetreat ?? onRetreats}>
+      <House size={16} aria-hidden="true" />
+      <span>No retreat running</span>
+      <em>Plan one</em>
+      <CaretRight size={12} weight="bold" aria-hidden="true" />
+    </button>
+  ) : (
+    <section className="object-panel" aria-label="Active retreats">
+      <header className="panel-heading">
+        <h2>Active retreats</h2>
+        <span className="count-badge">{live.length}</span>
+        {!compact && onNewRetreat && (
+          <button disabled={busy} onClick={onNewRetreat}>
+            New retreat
           </button>
-        ))}
-        {!live.length && (
-          <p className="panel-empty">
-            Plan a longer break using your Blocking Groups.
-          </p>
         )}
-      </section>
-    );
+      </header>
+      {live.map((r) => (
+        <button
+          // Styled as blocking only while the host confirms enforcement.
+          className={`object-row retreat-object${confirmed ? " is-blocking" : " not-enforced"}`}
+          key={r.id}
+          onClick={onRetreats}
+        >
+          <span className="state-bar" aria-hidden="true" />
+          <span className="row-copy">
+            <strong>{r.name}</strong>
+            <small>
+              {r.groupNames.length}{" "}
+              {r.groupNames.length === 1 ? "group" : "groups"} · ends{" "}
+              {new Date(r.endsAt).toLocaleDateString([], {
+                month: "short",
+                day: "numeric",
+              })}
+            </small>
+            <small>{r.groupNames.join(" · ")}</small>
+          </span>
+          <span className="chip">{changePolicyText(r.changePolicyLabel)}</span>
+          <ArrowUpRight size={14} weight="bold" aria-hidden="true" />
+        </button>
+      ))}
+      {!live.length && (
+        <p className="panel-empty">
+          Plan a longer break using your Blocking Groups.
+        </p>
+      )}
+    </section>
+  );
 
   return (
     <>

@@ -115,12 +115,17 @@ const Comparison = memo(function Comparison({
 });
 /** True once `expiresAt` has passed; re-renders the dialog once, not every second. */
 function useExpired(expiresAt: string): boolean {
-  const [expired, setExpired] = useState(() => Date.now() >= Date.parse(expiresAt));
+  const [expired, setExpired] = useState(
+    () => Date.now() >= Date.parse(expiresAt),
+  );
   useEffect(() => {
     const left = Date.parse(expiresAt) - Date.now();
     setExpired(left <= 0);
     if (left <= 0) return;
-    const timer = setTimeout(() => setExpired(true), Math.min(left, 2 ** 31 - 1));
+    const timer = setTimeout(
+      () => setExpired(true),
+      Math.min(left, 2 ** 31 - 1),
+    );
     return () => clearTimeout(timer);
   }, [expiresAt]);
   return expired;
@@ -155,7 +160,10 @@ export function ChallengeDialog({
   }, [challenge.id]);
   const expired = useExpired(challenge.expiresAt);
   const strict = challenge.strict === true;
-  const length = useMemo(() => words(challenge.passage).length, [challenge.passage]);
+  const length = useMemo(
+    () => words(challenge.passage).length,
+    [challenge.passage],
+  );
   const over = expired || ended;
   return (
     <Modal

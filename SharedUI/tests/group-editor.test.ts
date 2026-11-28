@@ -13,15 +13,17 @@ test("the access dialog offers exactly what the host accepts", () => {
     resetDays: null,
   };
   // Windows accepts only 10, 30 and 60.
-  assert.deepEqual(offeredDurations({ ...policy, durations: [10, 30, 60] }), [
-    10, 30, 60,
-  ]);
+  assert.deepEqual(
+    offeredDurations({ ...policy, durations: [10, 30, 60] }),
+    [10, 30, 60],
+  );
   // Present but empty: nothing can be requested now, never a fallback list.
   assert.deepEqual(offeredDurations({ ...policy, durations: [] }), []);
   // An older host: the old list within the maximum.
-  assert.deepEqual(offeredDurations({ ...policy, maximumMinutes: 30 }), [
-    1, 5, 10, 30,
-  ]);
+  assert.deepEqual(
+    offeredDurations({ ...policy, maximumMinutes: 30 }),
+    [1, 5, 10, 30],
+  );
 });
 
 test("durations are validated as whole minutes 1–1440", () => {

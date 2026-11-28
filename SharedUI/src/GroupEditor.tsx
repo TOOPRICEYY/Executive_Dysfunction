@@ -650,31 +650,32 @@ export function GroupEditor({
                   {draft.applicationSummary ??
                     `${draft.applications.length} selected applications`}
                 </span>
-                <button
-                  type="button"
-                  disabled={!canPick}
-                  onClick={async () => {
-                    const reply = await onPick();
-                    if (reply?.applications)
-                      patch({
-                        // A picker that opened on the current selection (iPhone)
-                        // returns the whole list; one that shows only what was
-                        // just chosen (Mac, Windows) adds to it.
-                        applications: reply.replaces
-                          ? reply.applications
-                          : [
-                              ...new Set([
-                                ...draft.applications,
-                                ...reply.applications,
-                              ]),
-                            ],
-                        applicationSummary: reply.applicationSummary,
-                        selectionToken: reply.selectionToken,
-                      });
-                  }}
-                >
-                  Choose applications
-                </button>
+                {canPick && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const reply = await onPick();
+                      if (reply?.applications)
+                        patch({
+                          // A picker that opened on the current selection (iPhone)
+                          // returns the whole list; one that shows only what was
+                          // just chosen (Mac, Windows) adds to it.
+                          applications: reply.replaces
+                            ? reply.applications
+                            : [
+                                ...new Set([
+                                  ...draft.applications,
+                                  ...reply.applications,
+                                ]),
+                              ],
+                          applicationSummary: reply.applicationSummary,
+                          selectionToken: reply.selectionToken,
+                        });
+                    }}
+                  >
+                    Choose applications
+                  </button>
+                )}
               </div>
               {draft.applications.map((a) => (
                 <div className="list-row" key={a}>
@@ -816,7 +817,8 @@ export function GroupEditor({
                 <div className="list-row access-pending" data-access-pending>
                   <span>
                     <strong>
-                      Access opens {moment(current.accessOpensAt, undefined, true)}
+                      Access opens{" "}
+                      {moment(current.accessOpensAt, undefined, true)}
                     </strong>
                     {groupEnforced(current) &&
                       isBlockingState(groupNow(current).state) && (
@@ -861,7 +863,10 @@ export function GroupEditor({
                     <button
                       type="button"
                       className="danger"
-                      disabled={busy || !offeredDurations(current.temporaryPolicy).length}
+                      disabled={
+                        busy ||
+                        !offeredDurations(current.temporaryPolicy).length
+                      }
                       onClick={onAccess}
                     >
                       {current.suspendedUntil || current.accessOpensAt
@@ -913,7 +918,7 @@ export function GroupEditor({
                       </label>
                       {value !== null && (
                         <NumberField
-free
+                          free
                           label={label}
                           value={value}
                           min={1}
@@ -940,7 +945,8 @@ free
                 <select
                   value={draft.changePolicy.kind}
                   onChange={(e) => {
-                    const kind = e.target.value as Group["changePolicy"]["kind"];
+                    const kind = e.target
+                      .value as Group["changePolicy"]["kind"];
                     patch({
                       changePolicy: {
                         ...draft.changePolicy,
@@ -968,7 +974,7 @@ free
               </label>
               {["delay", "checkpoints"].includes(draft.changePolicy.kind) && (
                 <NumberField
-free
+                  free
                   label="Unlock wait (days)"
                   value={draft.changePolicy.delayDays}
                   min={1}
@@ -982,7 +988,7 @@ free
               )}
               {draft.changePolicy.kind !== "none" && (
                 <NumberField
-free
+                  free
                   label="Confirmation passage (words)"
                   value={draft.changePolicy.words}
                   min={20}
@@ -995,7 +1001,7 @@ free
               {details &&
                 !["none", "inherited"].includes(draft.changePolicy.kind) && (
                   <NumberField
-free
+                    free
                     label="Edit window after unlocking (hours)"
                     value={draft.changePolicy.editWindowHours ?? 24}
                     min={1}
@@ -1012,7 +1018,7 @@ free
                 )}
               {details && draft.changePolicy.kind === "checkpoints" && (
                 <NumberField
-free
+                  free
                   label="Checkpoint window (hours)"
                   value={draft.changePolicy.confirmationWindowHours ?? 24}
                   min={1}
@@ -1053,7 +1059,7 @@ free
               {draft.temporaryPolicy.allowed && (
                 <>
                   <NumberField
-free
+                    free
                     label="Base access passage (words)"
                     value={draft.temporaryPolicy.words}
                     min={20}
@@ -1065,7 +1071,7 @@ free
                     }
                   />
                   <NumberField
-free
+                    free
                     label="Maximum temporary access (minutes)"
                     value={draft.temporaryPolicy.maximumMinutes}
                     min={temporaryMaximumRange.min}
@@ -1086,7 +1092,7 @@ free
                     }
                   />
                   <NumberField
-free
+                    free
                     label="Wait before access opens (minutes)"
                     value={draft.temporaryPolicy.waitMinutes ?? 0}
                     min={0}
@@ -1125,7 +1131,7 @@ free
                   {draft.temporaryPolicy.resetDays !== null && (
                     <>
                       <NumberField
-free
+                        free
                         label="Reset backoff after (days)"
                         value={draft.temporaryPolicy.resetDays}
                         min={1}
@@ -1182,11 +1188,7 @@ free
           <CancelButton disabled={busy} />
           <button
             className="primary"
-            disabled={
-              !canSave ||
-              busy ||
-              !!problem
-            }
+            disabled={!canSave || busy || !!problem}
             type="submit"
           >
             {busy ? "Saving…" : "Save group"}

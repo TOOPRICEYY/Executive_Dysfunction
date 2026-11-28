@@ -183,7 +183,11 @@ export function Modal({
     >
       <header className="dialog-heading">
         <h2 id={titleID}>{title}</h2>
-        <button disabled={busy} aria-label="Close dialog" onClick={requestClose}>
+        <button
+          disabled={busy}
+          aria-label="Close dialog"
+          onClick={requestClose}
+        >
           Close
         </button>
       </header>
@@ -315,9 +319,11 @@ export function NumberField({
   // Follow changes made elsewhere (a reset, a host update) without fighting
   // what is being typed.
   useEffect(() => {
-    if (Number.isFinite(value) && Number(text) !== value) setText(String(value));
+    if (Number.isFinite(value) && Number(text) !== value)
+      setText(String(value));
   }, [value]);
-  const invalid = free && !(Number.isInteger(value) && value >= min && value <= max);
+  const invalid =
+    free && !(Number.isInteger(value) && value >= min && value <= max);
   return (
     <label className="number-field">
       {label}

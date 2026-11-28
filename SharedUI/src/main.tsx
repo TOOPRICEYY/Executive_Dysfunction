@@ -71,8 +71,9 @@ function accessNotice(action: Command | null, reply: Reply): string | null {
   const g = reply.snapshot.groups.find((v) => v.id === id);
   const ends = reply.snapshot.bypasses
     .filter((b) => b.groupID === id)
-    .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))[0]
-    ?.endsAt;
+    .sort(
+      (a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt),
+    )[0]?.endsAt;
   if (g?.accessOpensAt && !g.suspendedUntil)
     return `Access opens ${moment(g.accessOpensAt, new Date(), true)}${ends ? ` and ends ${moment(ends, new Date(), true)}` : ""}. Blocking continues until it opens; you can cancel before then.`;
   if (g?.suspendedUntil)
@@ -201,8 +202,7 @@ function App({ connection }: { connection: Adapter | null }) {
       if (reply.snapshot) {
         setSnapshot(reply.snapshot);
         setStatusStale(false);
-      }
-      else if (command.type === "snapshot")
+      } else if (command.type === "snapshot")
         throw new Error("The device did not return a status snapshot.");
       if (reply.message) setNotice(reply.message);
       if (reply.challenge) {
@@ -274,7 +274,26 @@ function App({ connection }: { connection: Adapter | null }) {
   const compact = useCompact();
   const [controlsOpen, setControlsOpen] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
+  const plusMenu = useRef<HTMLDivElement>(null);
+  // The compact "+" menu closes on a tap outside it and on Escape.
+  useEffect(() => {
+    if (!plusOpen) return;
+    const outside = (e: PointerEvent) => {
+      if (!plusMenu.current?.contains(e.target as Node)) setPlusOpen(false);
+    };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPlusOpen(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [plusOpen]);
+  // A dialog starts without the last screen's error (it used to carry over).
   const edit = (group: Group) => {
+    setError("");
     editorRevision.current = snapshot?.revision ?? "";
     editorBase.current = definition(
       snapshot?.groups.find((g) => g.id === group.id),
@@ -357,9 +376,20 @@ function App({ connection }: { connection: Adapter | null }) {
             presetID: p.id,
           })
       : undefined;
+  const openAccess = (group: Group) => {
+    setError("");
+    setAccess(group);
+  };
+  const openHistory = (id: string) => {
+    setError("");
+    setHistory(id);
+  };
   const diagnostics = supports("diagnostics")
     ? supports("diagnosticsReport")
-      ? () => setDiagnosticsOpen(true)
+      ? () => {
+          setError("");
+          setDiagnosticsOpen(true);
+        }
       : () => void request({ type: "diagnostics" })
     : undefined;
   const exportReport =
@@ -392,7 +422,11 @@ function App({ connection }: { connection: Adapter | null }) {
     (r.state === "draft" ||
       r.state === "scheduled" ||
       (r.state === "active" && supports("retreatChanges")));
-  const [accessRequestOpen, setAccessRequestOpen] = useState(false);
+  /** The block-screen request the answer dialog is open for. */
+  const [accessRequestOpen, setAccessRequestOpen] = useState<string | null>(
+    null,
+  );
+  const answering = useRef<string | null>(null);
   // "Decide later" hides the setup question for this session only.
   const [deviceSetupLater, setDeviceSetupLater] = useState(false);
   const deviceSetup =
@@ -408,15 +442,28 @@ function App({ connection }: { connection: Adapter | null }) {
     accessRequest && snapshot
       ? accessRequestChoices(snapshot, accessRequest.groupIDs)
       : [];
+  // The request can expire, or be replaced by a newer one, while its dialog is
+  // open: close it and say so, rather than vanish (and reopen by itself for
+  // the next request).
+  useEffect(() => {
+    if (!accessRequestOpen || accessRequest?.id === accessRequestOpen) return;
+    setAccessRequestOpen(null);
+    if (answering.current !== accessRequestOpen)
+      setNotice("That block-screen request expired, so nothing was granted.");
+  }, [accessRequestOpen, accessRequest?.id]);
   const enforcementTitle =
     snapshot?.platform === "ios"
       ? "Screen Time"
       : snapshot?.platform === "macos"
         ? "Web enforcement"
         : "Device enforcement";
+  // A host without retreats has no Retreats page (History keeps the bypasses).
+  const shownPages = pages.filter(
+    (p) => p !== "Retreats" || supports("retreats"),
+  );
   const navigation = (
     <nav aria-label="Main navigation">
-      {(compact ? [...pages, "Settings" as Page] : pages).map((p) => {
+      {(compact ? [...shownPages, "Settings" as Page] : shownPages).map((p) => {
         const Icon = pageIcons[p];
         return (
           <button
@@ -430,6 +477,12 @@ function App({ connection }: { connection: Adapter | null }) {
         );
       })}
     </nav>
+  );
+  const plusItems = !!(
+    lockdown ||
+    newBlockingGroup ||
+    newRetreat ||
+    (preset && snapshot?.presets?.length)
   );
   const retreatList =
     snapshot?.retreats.filter((r) =>
@@ -455,8 +508,8 @@ function App({ connection }: { connection: Adapter | null }) {
           ) : (
             <h1 className="top-title">{page}</h1>
           )}
-          {page === "Status" && snapshot && (
-            <div className="plus-menu">
+          {page === "Status" && snapshot && plusItems && (
+            <div className="plus-menu" ref={plusMenu}>
               <button
                 aria-label="Add"
                 aria-expanded={plusOpen}
@@ -470,27 +523,29 @@ function App({ connection }: { connection: Adapter | null }) {
                   role="menu"
                   onClick={() => setPlusOpen(false)}
                 >
-                  <button
-                    role="menuitem"
-                    disabled={!lockdown || busy}
-                    onClick={lockdown}
-                  >
-                    <ShieldCheck size={16} aria-hidden="true" /> Lockdown
-                  </button>
-                  <button
-                    role="menuitem"
-                    disabled={!newBlockingGroup || busy}
-                    onClick={newBlockingGroup}
-                  >
-                    <Plus size={16} aria-hidden="true" /> New Blocking Group
-                  </button>
-                  <button
-                    role="menuitem"
-                    disabled={!newRetreat || busy}
-                    onClick={newRetreat}
-                  >
-                    <House size={16} aria-hidden="true" /> New Retreat
-                  </button>
+                  {lockdown && (
+                    <button role="menuitem" disabled={busy} onClick={lockdown}>
+                      <ShieldCheck size={16} aria-hidden="true" /> Lockdown
+                    </button>
+                  )}
+                  {newBlockingGroup && (
+                    <button
+                      role="menuitem"
+                      disabled={busy}
+                      onClick={newBlockingGroup}
+                    >
+                      <Plus size={16} aria-hidden="true" /> New Blocking Group
+                    </button>
+                  )}
+                  {newRetreat && (
+                    <button
+                      role="menuitem"
+                      disabled={busy}
+                      onClick={newRetreat}
+                    >
+                      <House size={16} aria-hidden="true" /> New Retreat
+                    </button>
+                  )}
                   {preset &&
                     snapshot.presets?.map((p) => (
                       <button
@@ -613,7 +668,8 @@ function App({ connection }: { connection: Adapter | null }) {
                 disabled={busy || !requestGroups.length}
                 onClick={() => {
                   setError("");
-                  setAccessRequestOpen(true);
+                  answering.current = null;
+                  setAccessRequestOpen(accessRequest.id);
                 }}
               >
                 Answer…
@@ -641,10 +697,12 @@ function App({ connection }: { connection: Adapter | null }) {
                 edit={edit}
                 onNew={newBlockingGroup}
                 onPreset={preset}
-                onRetreats={() => setPage("Retreats")}
+                onRetreats={
+                  supports("retreats") ? () => setPage("Retreats") : undefined
+                }
                 onNewRetreat={newRetreat}
                 onLockdown={lockdown}
-                onHistory={setHistory}
+                onHistory={openHistory}
                 onDiagnostics={diagnostics}
                 onCancelAccess={
                   supports("temporaryAccess")
@@ -677,7 +735,19 @@ function App({ connection }: { connection: Adapter | null }) {
                 }
               />
             )}
-            {(page === "Retreats" || page === "History") && (
+            {page === "History" && !supports("retreats") && (
+              <SectionHeading
+                title="Temporary access"
+                detail="Every temporary-access grant on this device, with what it was for."
+                action={
+                  <button onClick={() => openHistory("all")}>
+                    Bypass history
+                  </button>
+                }
+              />
+            )}
+            {((page === "Retreats" && supports("retreats")) ||
+              (page === "History" && supports("retreats"))) && (
               <>
                 <SectionHeading
                   title={page === "History" ? "Past retreats" : "Live retreats"}
@@ -688,15 +758,17 @@ function App({ connection }: { connection: Adapter | null }) {
                   }
                   action={
                     page === "Retreats" ? (
-                      <button
-                        className="primary"
-                        disabled={!newRetreat || busy}
-                        onClick={newRetreat}
-                      >
-                        New retreat
-                      </button>
+                      newRetreat && (
+                        <button
+                          className="primary"
+                          disabled={busy}
+                          onClick={newRetreat}
+                        >
+                          New retreat
+                        </button>
+                      )
                     ) : (
-                      <button onClick={() => setHistory("all")}>
+                      <button onClick={() => openHistory("all")}>
                         Bypass history
                       </button>
                     )
@@ -747,11 +819,9 @@ function App({ connection }: { connection: Adapter | null }) {
                             Recreate
                           </button>
                         )}
-                      {["active", "scheduled"].includes(r.state) && (
+                      {r.state === "active" && r.canRequestEnd && (
                         <button
-                          disabled={
-                            !supports("retreats") || !r.canRequestEnd || busy
-                          }
+                          disabled={busy}
                           onClick={() =>
                             void request({
                               type: "requestRetreatEnd",
@@ -762,6 +832,20 @@ function App({ connection }: { connection: Adapter | null }) {
                         >
                           Request early end
                         </button>
+                      )}
+                      {r.state === "active" && !r.canRequestEnd && (
+                        <small className="row-note">
+                          This device cannot end this retreat early.
+                        </small>
+                      )}
+                      {r.state === "scheduled" && (
+                        // Nothing to end yet; say what can be done instead.
+                        <small className="row-note">
+                          Starts {when(r.startsAt)}.
+                          {editRetreat && editable(r)
+                            ? " Until then it can be edited."
+                            : ""}
+                        </small>
                       )}
                     </article>
                   ))}
@@ -800,7 +884,7 @@ function App({ connection }: { connection: Adapter | null }) {
             supports("temporaryAccess")
               ? () => {
                   const live = snapshot.groups.find((g) => g.id === editor.id);
-                  if (live) setAccess(live);
+                  if (live) openAccess(live);
                 }
               : undefined
           }
@@ -1036,31 +1120,35 @@ function App({ connection }: { connection: Adapter | null }) {
           }}
         />
       )}
-      {accessRequestOpen && accessRequest && snapshot && requestGroups[0] && (
-        <AccessDialog
-          group={requestGroups[0]}
-          choices={requestGroups}
-          fixedMinutes={accessRequest.minutes}
-          intro="A block screen asked for more time. Choose the group it is for; your device shows and verifies the passage before granting it."
-          busy={busy}
-          error={error}
-          onClose={() => setAccessRequestOpen(false)}
-          onSubmit={async (minutes, reason, reflection, groupID) => {
-            if (
-              await request({
-                type: "answerAccessRequest",
-                revision: snapshot.revision,
-                requestID: accessRequest.id,
-                groupID,
-                minutes,
-                reason,
-                reflection,
-              })
-            )
-              setAccessRequestOpen(false);
-          }}
-        />
-      )}
+      {accessRequestOpen &&
+        accessRequest?.id === accessRequestOpen &&
+        snapshot &&
+        requestGroups[0] && (
+          <AccessDialog
+            group={requestGroups[0]}
+            choices={requestGroups}
+            fixedMinutes={accessRequest.minutes}
+            intro="A block screen asked for more time. Choose the group it is for; your device shows and verifies the passage before granting it."
+            busy={busy}
+            error={error}
+            onClose={() => setAccessRequestOpen(null)}
+            onSubmit={async (minutes, reason, reflection, groupID) => {
+              answering.current = accessRequest.id;
+              if (
+                await request({
+                  type: "answerAccessRequest",
+                  revision: snapshot.revision,
+                  requestID: accessRequest.id,
+                  groupID,
+                  minutes,
+                  reason,
+                  reflection,
+                })
+              )
+                setAccessRequestOpen(null);
+            }}
+          />
+        )}
       {deviceSetup && snapshot && !challenge && (
         <DeviceSetupDialog
           snapshot={snapshot}
@@ -1091,7 +1179,10 @@ function App({ connection }: { connection: Adapter | null }) {
                   const original = challengeAction.current!;
                   const reply = await request(
                     "revision" in original
-                      ? ({ ...original, revision: snapshot.revision } as Command)
+                      ? ({
+                          ...original,
+                          revision: snapshot.revision,
+                        } as Command)
                       : original,
                   );
                   // Answered without a passage (already done, or refused):

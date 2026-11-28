@@ -5,12 +5,7 @@ import type {
   Snapshot,
   UnlockState,
 } from "./contract.ts";
-import {
-  CancelButton,
-  Modal,
-  NumberField,
-  UnlockCard,
-} from "./components.tsx";
+import { CancelButton, Modal, NumberField, UnlockCard } from "./components.tsx";
 import {
   fromLocalInput,
   retreatDraft,

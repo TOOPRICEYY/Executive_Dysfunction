@@ -2056,6 +2056,11 @@
     margin: 0;
     font-weight: 700;
   }
+  .row-note {
+    align-self: center;
+    max-width: 22ch;
+    color: var(--muted);
+  }
   .form-problem {
     margin: 0;
     color: var(--warning);
@@ -2137,8 +2142,8 @@
       right: 8px;
     }
     .plus-menu > button {
-      min-height: 36px;
-      min-width: 36px;
+      min-height: 44px;
+      min-width: 44px;
       padding: 0;
       border: 0;
       background: transparent;

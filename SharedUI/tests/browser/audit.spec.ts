@@ -165,12 +165,14 @@ test("the group editor names a problem instead of silently refusing to save", as
   const state = macHost();
   await fakeHost(page, state);
   await page.goto("/");
-  await page.getByRole("button", { name: `Edit ${state.groups[0].name}` }).click();
+  await page
+    .getByRole("button", { name: `Edit ${state.groups[0].name}` })
+    .click();
   const field = page.getByLabel("Maximum temporary access (minutes)");
   await field.fill("90");
-  await expect(page.locator("label.number-field", { has: field })).toContainText(
-    "1 hour 30 minutes",
-  );
+  await expect(
+    page.locator("label.number-field", { has: field }),
+  ).toContainText("1 hour 30 minutes");
   await field.fill("");
   const problem = page.locator("[data-editor-problem]");
   await expect(problem).toContainText("1 to 480 minutes");
@@ -209,7 +211,9 @@ test("choosing applications on a Mac adds to the list; a pre-seeded picker repla
         : undefined;
   });
   await page.goto("/");
-  await page.getByRole("button", { name: `Edit ${state.groups[0].name}` }).click();
+  await page
+    .getByRole("button", { name: `Edit ${state.groups[0].name}` })
+    .click();
   await page.getByRole("button", { name: "Choose applications" }).click();
   await expect(page.getByText("com.example.second")).toBeVisible();
   await expect(page.getByText("com.example.first")).toHaveCount(1);
@@ -234,19 +238,23 @@ test("the access dialog offers exactly the host's durations, and says when there
   state.groups[1].canEdit = true;
   await fakeHost(page, state);
   await page.goto("/");
-  await page.getByRole("button", { name: `Edit ${state.groups[0].name}` }).click();
+  await page
+    .getByRole("button", { name: `Edit ${state.groups[0].name}` })
+    .click();
   await page.getByRole("button", { name: "Disable temporarily…" }).click();
   const dialog = page.getByRole("dialog", { name: /Temporary access/ });
   const select = dialog.getByLabel("For how long?");
   await expect(select).toHaveValue("10");
   expect(
-    await select.locator("option").evaluateAll((o) =>
-      o.map((v) => (v as HTMLOptionElement).value),
-    ),
+    await select
+      .locator("option")
+      .evaluateAll((o) => o.map((v) => (v as HTMLOptionElement).value)),
   ).toEqual(["10", "30", "60"]);
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await page.getByRole("button", { name: "Cancel" }).click();
-  await page.getByRole("button", { name: `Edit ${state.groups[1].name}` }).click();
+  await page
+    .getByRole("button", { name: `Edit ${state.groups[1].name}` })
+    .click();
   await expect(
     page.getByRole("button", { name: "Disable temporarily…" }),
   ).toBeDisabled();
@@ -259,8 +267,16 @@ test("a block-screen request never keeps a duration the chosen group does not of
   const state = enforcingPhone();
   state.capabilities = ["editGroups", "temporaryAccess", "accessRequests"];
   const [a, b] = state.groups;
-  a.temporaryPolicy = { ...a.temporaryPolicy, allowed: true, durations: [1, 5, 60] };
-  b.temporaryPolicy = { ...b.temporaryPolicy, allowed: true, durations: [10, 30] };
+  a.temporaryPolicy = {
+    ...a.temporaryPolicy,
+    allowed: true,
+    durations: [1, 5, 60],
+  };
+  b.temporaryPolicy = {
+    ...b.temporaryPolicy,
+    allowed: true,
+    durations: [10, 30],
+  };
   state.accessRequest = { id: "req-1", groupIDs: [a.id, b.id] };
   await fakeHost(page, state);
   await page.goto("/");
@@ -302,16 +318,24 @@ test("temporary access granted from the editor does not make its Save fail", asy
         };
       if (c.type === "submitChallenge") {
         s.revision = "r2";
-        s.groups[0].suspendedUntil = new Date(Date.now() + 600_000).toISOString();
+        s.groups[0].suspendedUntil = new Date(
+          Date.now() + 600_000,
+        ).toISOString();
         return undefined;
       }
       if (c.type === "saveGroup" && c.revision !== s.revision)
-        return { ok: false, error: "Settings changed. Close this dialog and reopen it before saving." };
+        return {
+          ok: false,
+          error:
+            "Settings changed. Close this dialog and reopen it before saving.",
+        };
       return undefined;
     };
   });
   await page.goto("/");
-  await page.getByRole("button", { name: `Edit ${state.groups[0].name}` }).click();
+  await page
+    .getByRole("button", { name: `Edit ${state.groups[0].name}` })
+    .click();
   await page.getByLabel("Name", { exact: true }).fill("Kept draft");
   await page.getByRole("button", { name: "Disable temporarily…" }).click();
   const access = page.getByRole("dialog", { name: /Temporary access/ });
@@ -320,9 +344,13 @@ test("temporary access granted from the editor does not make its Save fail", asy
     .fill("check one thing then stop");
   await access.getByRole("button", { name: "Continue to passage" }).click();
   const challenge = page.getByRole("dialog", { name: "Temporary access" });
-  await challenge.getByLabel("Type the confirmation passage").fill("stay with the plan");
+  await challenge
+    .getByLabel("Type the confirmation passage")
+    .fill("stay with the plan");
   await challenge.getByRole("button", { name: "Confirm passage" }).click();
-  await expect(page.getByLabel("Name", { exact: true })).toHaveValue("Kept draft");
+  await expect(page.getByLabel("Name", { exact: true })).toHaveValue(
+    "Kept draft",
+  );
   await page.getByRole("button", { name: "Save group" }).click();
   await expect.poll(async () => (await saved(page)).length).toBe(1);
   expect((await saved(page))[0].revision).toBe("r2");
@@ -330,7 +358,11 @@ test("temporary access granted from the editor does not make its Save fail", asy
 });
 
 /** A host whose unlock request issues passages; a test decides how submissions go. */
-async function challengeHost(page: Page, strict = false, expiresInMs = 600_000) {
+async function challengeHost(
+  page: Page,
+  strict = false,
+  expiresInMs = 600_000,
+) {
   const state = macHost();
   state.revision = "r1";
   state.groups[0].canEdit = false;
@@ -349,7 +381,10 @@ async function challengeHost(page: Page, strict = false, expiresInMs = 600_000) 
               challenge: {
                 id: `c${host.issued}`,
                 title: "Unlock group changes",
-                passage: host.issued === 1 ? "Keep The Promise." : "Second passage here",
+                passage:
+                  host.issued === 1
+                    ? "Keep The Promise."
+                    : "Second passage here",
                 detail: "Type it.",
                 expiresAt: new Date(Date.now() + expiresInMs).toISOString(),
                 ...(strict ? { strict: true } : {}),
@@ -367,7 +402,9 @@ async function challengeHost(page: Page, strict = false, expiresInMs = 600_000) 
     { strict, expiresInMs },
   );
   await page.goto("/");
-  await page.getByRole("button", { name: `Edit ${state.groups[0].name}` }).click();
+  await page
+    .getByRole("button", { name: `Edit ${state.groups[0].name}` })
+    .click();
   await page.getByRole("button", { name: "Start unlock…" }).click();
   return page.getByRole("dialog", { name: "Unlock group changes" });
 }
@@ -392,7 +429,9 @@ test("a passage whose action failed for a fixable reason can be submitted again"
   await expect(dialog.getByRole("alert")).toContainText("not ready yet");
   // Nothing was lost: same passage, same text, no "request a new passage".
   await expect(box).toHaveValue("keep the promise.");
-  await expect(dialog.getByRole("button", { name: "Request a new passage" })).toHaveCount(0);
+  await expect(
+    dialog.getByRole("button", { name: "Request a new passage" }),
+  ).toHaveCount(0);
   await dialog.getByRole("button", { name: "Confirm passage" }).click();
   await expect(dialog).toHaveCount(0);
   const ids = await page.evaluate(() =>
@@ -408,25 +447,34 @@ test("a passage the host has ended offers a new one instead of a dead end", asyn
   await page.evaluate(() => {
     (window as any).submitReply = () => ({
       ok: false,
-      error: "This passage expired, or settings changed since it was shown. Request a new passage.",
+      error:
+        "This passage expired, or settings changed since it was shown. Request a new passage.",
       challengeEnded: true,
     });
   });
-  await dialog.getByLabel("Type the confirmation passage").fill("keep the promise.");
+  await dialog
+    .getByLabel("Type the confirmation passage")
+    .fill("keep the promise.");
   await dialog.getByRole("button", { name: "Confirm passage" }).click();
   await expect(dialog.locator("[data-challenge-over]")).toContainText(
     "settings changed",
   );
-  await expect(dialog.getByRole("button", { name: "Confirm passage" })).toBeDisabled();
+  await expect(
+    dialog.getByRole("button", { name: "Confirm passage" }),
+  ).toBeDisabled();
   await dialog.getByRole("button", { name: "Request a new passage" }).click();
   await expect(dialog.locator("[data-challenge-over]")).toHaveCount(0);
-  await expect(dialog.getByLabel("Type the confirmation passage")).toHaveValue("");
+  await expect(dialog.getByLabel("Type the confirmation passage")).toHaveValue(
+    "",
+  );
   await expect(dialog.getByRole("img")).toHaveAttribute(
     "aria-label",
     /Second passage here/,
   );
   const requests = await page.evaluate(() =>
-    (window as any).commands.filter((c: any) => c.type === "requestGroupUnlock"),
+    (window as any).commands.filter(
+      (c: any) => c.type === "requestGroupUnlock",
+    ),
   );
   expect(requests).toHaveLength(2);
 });
@@ -451,13 +499,16 @@ test("an exact passage says capitals count, and its check shows case errors", as
   await expect(dialog.locator("[data-passage-rule]")).toContainText(
     "capitals, punctuation and single spaces all count",
   );
-  await dialog.getByLabel("Type the confirmation passage").fill("keep the promise.");
+  await dialog
+    .getByLabel("Type the confirmation passage")
+    .fill("keep the promise.");
   await dialog.getByRole("button", { name: "Check passage" }).click();
-  await expect(dialog.getByRole("status", { name: /incorrect words/ })).toHaveAttribute(
-    "aria-label",
-    /^0 correct words, 3 incorrect/,
-  );
-  await dialog.getByLabel("Type the confirmation passage").fill("Keep  The Promise.");
+  await expect(
+    dialog.getByRole("status", { name: /incorrect words/ }),
+  ).toHaveAttribute("aria-label", /^0 correct words, 3 incorrect/);
+  await dialog
+    .getByLabel("Type the confirmation passage")
+    .fill("Keep  The Promise.");
   await dialog.getByRole("button", { name: "Check again" }).click();
   await expect(dialog.getByText("Check the spacing")).toBeVisible();
 });
@@ -493,7 +544,9 @@ test("closing asks before throwing away typed work, and only then", async ({
   const state = macHost();
   await fakeHost(page, state);
   await page.goto("/");
-  const open = page.getByRole("button", { name: `Edit ${state.groups[0].name}` });
+  const open = page.getByRole("button", {
+    name: `Edit ${state.groups[0].name}`,
+  });
   // Untouched: Escape closes at once.
   await open.click();
   await page.keyboard.press("Escape");
@@ -504,9 +557,166 @@ test("closing asks before throwing away typed work, and only then", async ({
   const ask = page.locator("[data-discard]");
   await expect(ask).toContainText("Discard your changes to this group?");
   await ask.getByRole("button", { name: "Keep editing" }).click();
-  await expect(page.getByLabel("Name", { exact: true })).toHaveValue("A new name");
+  await expect(page.getByLabel("Name", { exact: true })).toHaveValue(
+    "A new name",
+  );
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
   await ask.getByRole("button", { name: "Discard" }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   expect(await saved(page)).toHaveLength(0);
+});
+
+test("an error from one dialog does not carry over into the next", async ({
+  page,
+}) => {
+  const state = macHost();
+  await fakeHost(page, state);
+  await page.addInitScript(() => {
+    (window as any).onHostCommand = (c: any) =>
+      c.type === "saveGroup"
+        ? { ok: false, error: "This group could not be saved here." }
+        : undefined;
+  });
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: `Edit ${state.groups[0].name}` })
+    .click();
+  await page.getByRole("button", { name: "Save group" }).click();
+  await expect(page.getByRole("dialog").getByRole("alert")).toContainText(
+    "could not be saved",
+  );
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page
+    .getByRole("button", { name: `Edit ${state.groups[1].name}` })
+    .click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect(page.getByRole("dialog")).not.toContainText(
+    "could not be saved",
+  );
+});
+
+test("a block-screen request that expires while answering says so and never reopens by itself", async ({
+  page,
+}) => {
+  const state = enforcingPhone();
+  state.capabilities = ["editGroups", "temporaryAccess", "accessRequests"];
+  state.groups[0].temporaryPolicy = {
+    ...state.groups[0].temporaryPolicy,
+    allowed: true,
+  };
+  state.accessRequest = { id: "req-1", groupIDs: [state.groups[0].id] };
+  await fakeHost(page, state);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Answer…" }).click();
+  const dialog = page.getByRole("dialog", { name: /Temporary access/ });
+  await expect(dialog).toBeVisible();
+  await page.evaluate(() => {
+    delete (window as any).state.accessRequest;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    page.getByRole("status").filter({ hasText: "expired" }),
+  ).toContainText("That block-screen request expired, so nothing was granted.");
+  await page.evaluate(() => {
+    const host = window as any;
+    host.state.accessRequest = {
+      id: "req-2",
+      groupIDs: [host.state.groups[0].id],
+    };
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(page.getByRole("button", { name: "Answer…" })).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+});
+
+test("a host without retreats or lockdown shows no dead controls for them", async ({
+  page,
+}) => {
+  const state = macHost();
+  state.platform = "windows";
+  state.capabilities = [
+    "editGroups",
+    "temporaryAccess",
+    "pickApplications",
+    "enforcementControl",
+  ];
+  state.retreats = [];
+  await fakeHost(page, state);
+  await page.goto("/");
+  await expect(
+    page.getByRole("button", { name: `Edit ${state.groups[0].name}` }),
+  ).toBeVisible();
+  for (const name of [
+    "Lockdown",
+    "New retreat",
+    "Retreats",
+    "Manage lockdowns",
+  ])
+    await expect(page.getByRole("button", { name, exact: true })).toHaveCount(
+      0,
+    );
+  await expect(page.getByRole("button", { name: /^All retreats/ })).toHaveCount(
+    0,
+  );
+  await page.getByRole("button", { name: "History", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Temporary access" }),
+  ).toBeVisible();
+  await expect(page.getByText("Past retreats")).toHaveCount(0);
+});
+
+test("a scheduled retreat says when it starts instead of a disabled end button", async ({
+  page,
+}) => {
+  const state = macHost();
+  state.capabilities = ["editGroups", "retreats", "retreatForm"];
+  state.retreats = [
+    {
+      id: "r1",
+      name: "Quiet week",
+      startsAt: later(600),
+      endsAt: later(6000),
+      state: "scheduled",
+      version: 1,
+      groupNames: [state.groups[0].name],
+      changePolicyLabel: "repeatedConfirmations",
+      canRequestEnd: false,
+      canEdit: true,
+    },
+  ];
+  await fakeHost(page, state);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Retreats", exact: true }).click();
+  const row = page.locator("article", { hasText: "Quiet week" });
+  await expect(row).toContainText("Starts ");
+  await expect(row).toContainText("Until then it can be edited.");
+  await expect(row).toContainText("Changes: Repeated confirmations");
+  await expect(row).toContainText("Scheduled · v1");
+  await expect(
+    row.getByRole("button", { name: "Request early end" }),
+  ).toHaveCount(0);
+});
+
+test("the compact add menu closes on Escape and on a tap outside it", async ({
+  page,
+}) => {
+  test.skip(
+    page.viewportSize()!.width > 700,
+    "The add menu is the phone layout's",
+  );
+  const state = macHost();
+  state.capabilities = ["editGroups", "lockdown", "lockdownForm"];
+  await fakeHost(page, state);
+  await page.goto("/");
+  const add = page.getByRole("button", { name: "Add" });
+  const box = await add.boundingBox();
+  expect(box!.height).toBeGreaterThanOrEqual(44);
+  await add.click();
+  await expect(page.getByRole("menu")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await add.click();
+  await page.mouse.click(20, 400);
+  await expect(page.getByRole("menu")).toHaveCount(0);
 });

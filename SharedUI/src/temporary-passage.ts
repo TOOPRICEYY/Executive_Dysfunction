@@ -53,6 +53,7 @@ export function temporaryPassageDescription(
   const current = group.temporaryPassageWords;
   if (current === undefined)
     return `${prefix}Base passage: ${base} words. Your device calculates the current requirement, including increases from previous temporary access.`;
-  if (current === base) return `${prefix}Current requirement: ${current} words.`;
+  if (current === base)
+    return `${prefix}Current requirement: ${current} words.`;
   return `${prefix}Current requirement: ${current} words (${base}-word base, increased after previous temporary access).`;
 }

@@ -18,7 +18,11 @@ export function enforcementConfirmed(snapshot: Snapshot): boolean {
  * The host's summary (evaluated by its own schedule engine) is used only while
  * enforcement is confirmed; otherwise the heading says what needs attention. */
 export function nowHeadline(snapshot: Snapshot): string {
-  if (snapshot.summary && enforcementConfirmed(snapshot) && summaryTrusted(snapshot))
+  if (
+    snapshot.summary &&
+    enforcementConfirmed(snapshot) &&
+    summaryTrusted(snapshot)
+  )
     return snapshot.summary.headline;
   if (snapshot.platform === "preview") return "Your day at a glance";
   if (
@@ -88,7 +92,10 @@ export function summaryTrusted(snapshot: Snapshot): boolean {
   );
 }
 /** "Next: Social starts at 18:00" from the confirmed groups only. */
-function confirmedNextLine(snapshot: Snapshot, now = new Date()): string | null {
+function confirmedNextLine(
+  snapshot: Snapshot,
+  now = new Date(),
+): string | null {
   let next: { at: number; text: string } | null = null;
   for (const e of confirmedEntries(snapshot)) {
     if (!e.now.changesAt || e.now.state === "off" || e.now.state === "idle")
@@ -197,7 +204,9 @@ export function nextLine(snapshot: Snapshot): string {
   if (snapshot.summary && summaryTrusted(snapshot))
     return snapshot.summary.next ?? "No changes scheduled in the next week.";
   if (snapshot.summary)
-    return confirmedNextLine(snapshot) ?? "No changes scheduled in the next week.";
+    return (
+      confirmedNextLine(snapshot) ?? "No changes scheduled in the next week."
+    );
   return snapshot.platform === "preview"
     ? "Sample state only — your real settings are unchanged."
     : snapshot.enforcement.detail;
@@ -276,9 +285,10 @@ export function shownNow(
   return {
     ...now,
     // A waiting group's change is access opening, not the block ending.
-    headline: now.changesAt && now.state !== "waiting"
-      ? `${what} until ${moment(now.changesAt, clockNow)} · ${note}`
-      : `${what} now · ${note}`,
+    headline:
+      now.changesAt && now.state !== "waiting"
+        ? `${what} until ${moment(now.changesAt, clockNow)} · ${note}`
+        : `${what} now · ${note}`,
   };
 }
 /**
