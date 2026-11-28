@@ -9,13 +9,23 @@ do not need an unlock; weaker or mixed changes still do. A non-blocking warning
 appears when permanent changes are equally easy or easier than temporary access,
 including when backoff could eventually overtake the edit passage.
 
-- When enabled, accepted allowance requests add cross-session friction of base × 1, × 2, × 3, × 4, and so on. Existing contiguous-session doubling is a minimum: enabling backoff never shortens a passage. Opening or failing/cancelling a passage does not count.
+## Session rules without backoff
+
+A grant lasts 1, 5, 10, 30 or 60 minutes. Grants in one contiguous session add up to at most the group's session maximum, 1 to 480 minutes. The first grant in a session uses the group's access passage (20–300 words); each further grant in the same session doubles it, capped at 128× the base (`TimeAllowancePolicy.passageWordCount` in `Sources/Shared/Lockdown.swift`). The session and its counter end when the allowance expires.
+
+## Backoff
+
+- When enabled, accepted allowance requests add cross-session friction of base × 1, × 2, × 3, × 4, and so on. The session doubling is a minimum: enabling backoff never shortens a passage. Opening or failing/cancelling a passage does not count.
 - Reset interval: 1–365 days, initially 7. The fixed interval begins with the first successful grant, not the most recent grant. A day means 24 elapsed hours. The first grant after expiry begins a new interval.
-- Counts persist locally across app restarts, allowance expiry, and early cancellation. Each group/device has its own counter; allowance permission is not shared between devices.
-- Disabling the option retains the existing session-only exponential behavior. Existing saved policies decode with this new option off. Removing backoff and shortening its reset interval need the saved change policy; enabling it or increasing the interval is stricter.
+- Counts persist locally across app restarts, allowance expiry, and early cancellation. Each device records its own grants per group, and grants the person's other devices report for that group are added, so a grant taken elsewhere still lengthens the next passage here.
+- Disabling the option retains the session-only doubling. Existing saved policies decode with this option off. Removing backoff and shortening its reset interval need the saved change policy; enabling it or increasing the interval is stricter.
 - Passage generation is bounded at 38,400 words, the existing worst-case session-policy bound, to prevent overflow or unbounded allocation.
 - A stale passage sheet cannot grant a backoff allowance after the required length has changed. Current policy and duration limits are checked again on confirmation.
 - Explicit allowance/backoff settings now survive compilation for groups whose edit-lock policy is None or App default. A locked inherited policy that denies temporary access still vetoes it.
+
+## Wait before access opens
+
+A group's temporary access policy can also set a wait of 0–1,440 minutes (`waitMinutes`; 0 means none). After the passage is accepted the grant is pending: the group keeps blocking, its status is "waiting", and the snapshot carries `accessOpensAt`. Access opens when the wait ends and then lasts the chosen duration. A pending grant can be cancelled without a passage. Adding to a live grant keeps its opening time and extends its end, but is refused if this request's own wait would not have elapsed by that end. The wait is part of the lock: lengthening it is stricter, lowering it is a weakening that needs the group's unlock. Wait-enabled groups, like backoff groups, take temporary access only in the native app.
 
 ## Browser access and compatibility
 
@@ -24,13 +34,13 @@ edit passage through the native app, so an older browser helper cannot grant
 them using the wrong length. Both native apps preserve the old shared length
 when opening an existing group, then save access and edit lengths independently.
 
-Backoff-enabled groups must request allowances in the native app. The browser helper does not share the app's device-local counter and cannot issue a cheaper, independent passage. Newly published Mac policies turn off the legacy browser opt-in bit as well as marking native-only access, so even older helpers/providers cannot use that path after accepting the updated policy. Native temporary allowances remain available.
+Backoff-enabled and wait-enabled groups must request allowances in the native app. The browser helper does not share the app's device-local counter and cannot issue a cheaper, independent passage. Newly published Mac policies turn off the legacy browser opt-in bit as well as marking native-only access, so even older helpers/providers cannot use that path after accepting the updated policy. Native temporary allowances remain available.
 
 The updated helper explains this on the block page. Existing helper installations need `Scripts/update-block-page-helper.sh` to pick up the new wording; an updated provider is needed for browser-origin allowance status reporting. The app bundle contains both updates, but replacing the application alone does not restart these running components. Live provider/helper activation is a separate manual verification step.
 
 ## Suspension status
 
-The top of the group editor and its dashboard row show **Temporarily allowed until [time]**. The label disappears at expiry. The schedule preview remains the saved schedule, not a claim that it is currently enforcing. iOS dashboard counts exclude temporarily allowed rules and also surface retreat-only allowances. Mac status merges local allowances with fresh provider-reported browser allowances; a stale provider heartbeat is not used as current UI evidence.
+The top of the group editor and its dashboard row show **Temporarily allowed until [time]**. The label disappears at expiry. While a grant is still inside its wait, the dashboard row stays a blocking row with an "Access requested · opens at [time]" line and a **Cancel request** button. The schedule preview remains the saved schedule, not a claim that it is currently enforcing. iOS dashboard counts exclude temporarily allowed rules and also surface retreat-only allowances. Mac status merges local allowances with fresh provider-reported browser allowances; a stale provider heartbeat is not used as current UI evidence.
 
 ## Verification and boundaries
 
