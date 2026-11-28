@@ -26,6 +26,9 @@ final class AppModel: ObservableObject {
     @Published var isRequestingAuthorization = false
     @Published private(set) var timedLockdowns = SharedConfiguration.loadTimedLockdowns()
     @Published private(set) var lockdownMonitoringFailures: Set<UUID> = []
+    /// Groups with a time block Screen Time gave no monitor (over the budget
+    /// or refused). Never shielded, so never shown as blocking.
+    @Published private(set) var monitorBudgetUnmonitored: Set<UUID> = []
     @Published private(set) var lockdownSyncStatus = "Lockdowns use all devices"
     private let lockdownCloudStore = ICloudLockdownStore()
     /// Spend replicates between devices even though a pause itself does not, so
@@ -888,7 +891,9 @@ final class AppModel: ObservableObject {
 
     func synchronize() {
         guard isAuthorized else { return }
-        let failures = scheduler.rebuildMonitoring(for: deviceEnforcedRules)
+        let report = scheduler.rebuildMonitoringReport(for: deviceEnforcedRules, appDefault: lockdownConfiguration)
+        let failures = report.errors
+        monitorBudgetUnmonitored = report.unmonitoredRuleIDs
         clearShieldsOfGroupsOffThisDevice()
         timedLockdowns = SharedConfiguration.loadTimedLockdowns()
         lockdownMonitoringFailures = scheduler.unmonitoredLockdowns(at: Date())
@@ -900,6 +905,29 @@ final class AppModel: ObservableObject {
         if !failures.isEmpty {
             errorMessage = failures.joined(separator: "\n")
         }
+    }
+
+    // MARK: - Screen Time monitor budget
+
+    private func monitorJobs(_ rules: [BlockingRule]) -> [MonitorBudget.Job] {
+        rules.filter(\.isEnabled).flatMap { rule in
+            rule.windows.map { MonitorBudget.Job(ruleID: rule.id, windowID: $0.id,
+                priority: MonitorPriority(rule.lockdownPolicy.configuration(appDefault: lockdownConfiguration))) }
+        }
+    }
+
+    /// The slots left for time blocks after lockdown sessions, open
+    /// allowances and the shared usage monitor, as `rebuildMonitoring` plans.
+    private func estimatedWindowMonitorCapacity(for rules: [BlockingRule], at now: Date) -> Int {
+        let enabled = rules.filter(\.isEnabled)
+        let ids = Set(enabled.map(\.id))
+        let lockdowns = SharedConfiguration.loadTimedLockdowns().filter { $0.isActive(at: now) }.count
+        let allowances = SharedConfiguration.loadRuleTimeAllowances().values.filter { $0.isActive(at: now) && ids.contains($0.ruleID) }.count
+        let plan = ActivityMonitorCapacityPlan(maximumActivities: RuleScheduler.maximumConcurrentActivities,
+            occupiedActivities: lockdowns, allowanceCount: allowances,
+            needsUsageActivity: enabled.contains(where: \.usageLimitEnabled),
+            windowCount: enabled.reduce(0) { $0 + $1.windows.count })
+        return plan.availableActivities - plan.scheduledAllowanceCount - (plan.schedulesUsage ? 1 : 0)
     }
 
     // MARK: - Groups on this iPhone
@@ -1282,6 +1310,18 @@ final class AppModel: ObservableObject {
             acceptedRules = rules.filter { $0.id != additionID } + [addedRule]
         } else {
             errorMessage = architectureChangeRejectionMessage(proposedRules, proposedDocument: document, at: comparisonDate)
+            return false
+        }
+        // A save may not take a monitor away from a locked group that has one.
+        let pushedOut = MonitorBudget.lockedGroupsPushedOut(
+            before: monitorJobs(deviceRules.enforced(rules, id: \.id)),
+            after: monitorJobs(deviceRules.enforced(acceptedRules, id: \.id)),
+            capacity: estimatedWindowMonitorCapacity(for: deviceRules.enforced(acceptedRules, id: \.id), at: comparisonDate)
+        )
+        guard pushedOut.isEmpty else {
+            errorMessage = MonitorBudget.refusal(
+                names: acceptedRules.filter { pushedOut.contains($0.id) }.map(\.name),
+                maximum: RuleScheduler.maximumConcurrentActivities)
             return false
         }
         do {

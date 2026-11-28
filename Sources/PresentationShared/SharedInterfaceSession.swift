@@ -434,7 +434,13 @@ final class SharedInterfaceSession: ObservableObject {
             case .blocking, .waiting: status = blockingConfirmed && hasDeviceTargets ? "blocking" : "unsupported"
             default: status = "allowed"
             }
-            value["status"] = status
+            #if os(iOS)
+            // A time block Screen Time gave no monitor is never shielded.
+            let overBudget = onDevice && model.monitorBudgetUnmonitored.contains(group.id)
+            #else
+            let overBudget = false
+            #endif
+            value["status"] = overBudget && status != "disabled" ? "unsupported" : status
             let holder = coverage[group.id]
             let sentence = GroupNowStatus.headline(state, now: now, coveredBy: holder)
             if status != "unsupported" { value["detail"] = sentence }
@@ -449,6 +455,11 @@ final class SharedInterfaceSession: ObservableObject {
                 value["detail"] = "Screen Time access is off, so nothing is being blocked."
                 #endif
             }
+            #if os(iOS)
+            if overBudget && status != "disabled" {
+                value["detail"] = MonitorBudget.notEnforcedDetail(maximum: RuleScheduler.maximumConcurrentActivities)
+            }
+            #endif
             value["canEdit"] = isUnlocked(group.id)
             value["now"] = nowObject(state, now: now, coveredBy: holder)
             value["onDevice"] = onDevice

@@ -73,6 +73,17 @@ struct RuleScheduler {
     }
 
     func rebuildMonitoring(for rules: [BlockingRule]) -> [String] {
+        rebuildMonitoringReport(for: rules).errors
+    }
+
+    /// `unmonitoredRuleIDs`: enabled groups with at least one time block that
+    /// has no Screen Time monitor (over budget, or refused by the system).
+    /// Such a block is never shielded, so the group must not be shown as
+    /// blocking.
+    func rebuildMonitoringReport(
+        for rules: [BlockingRule],
+        appDefault: LockdownConfiguration = SharedConfiguration.loadLockdownConfiguration()
+    ) -> (errors: [String], unmonitoredRuleIDs: Set<UUID>) {
         var errors: [String] = []
         let now = Date()
         let sessions = SharedConfiguration.loadTimedLockdowns()
@@ -160,8 +171,19 @@ struct RuleScheduler {
             )
         }
 
+        // Locked and Retreat groups first, by strictness; unlocked last. A
+        // cheap unlocked group can no longer crowd a locked one out.
+        let budgetJobs = windowJobs.map { job in
+            MonitorBudget.Job(ruleID: job.rule.id, windowID: job.window.id,
+                              priority: MonitorPriority(job.rule.lockdownPolicy.configuration(appDefault: appDefault)))
+        }
+        let allocation = MonitorBudget.allocate(budgetJobs, capacity: capacity.scheduledWindowCount)
+        var unmonitoredRuleIDs = allocation.unmonitoredRuleIDs
+        let scheduledJobs = allocation.scheduled.compactMap { slot in
+            windowJobs.first { $0.rule.id == slot.ruleID && $0.window.id == slot.windowID }
+        }
         var monitoredWindowIDs: Set<UUID> = []
-        for job in windowJobs.prefix(capacity.scheduledWindowCount) {
+        for job in scheduledJobs {
             let descriptor = MonitorDescriptor.window(
                 ruleID: job.rule.id,
                 windowID: job.window.id
@@ -173,6 +195,7 @@ struct RuleScheduler {
                 )
                 monitoredWindowIDs.insert(job.window.id)
             } catch {
+                unmonitoredRuleIDs.insert(job.rule.id)
                 errors.append(monitoringError(for: job.rule.name, error: error))
             }
         }
@@ -241,7 +264,7 @@ struct RuleScheduler {
         }
 
         reconcileScheduledWindows(rules: rules, monitoredWindowIDs: monitoredWindowIDs)
-        return errors
+        return (errors, unmonitoredRuleIDs)
     }
 
     /// Registration, not the capacity estimate, authorizes suspension. The

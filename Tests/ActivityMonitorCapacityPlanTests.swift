@@ -49,4 +49,38 @@ final class ActivityMonitorCapacityPlanTests: XCTestCase {
         XCTAssertFalse(plan.schedulesUsage)
         XCTAssertEqual(plan.scheduledWindowCount, 0)
     }
+
+    // MARK: - Audit round 2, finding 7: locked groups get monitors first
+
+    private func jobs(_ rule: UUID, count: Int, priority: MonitorPriority) -> [MonitorBudget.Job] {
+        (0..<count).map { _ in MonitorBudget.Job(ruleID: rule, windowID: UUID(), priority: priority) }
+    }
+
+    func testCheapUnlockedGroupCannotCrowdOutALockedOne() {
+        // "Aardvark" sorts first by name and is unlocked; 21 windows, 20 slots.
+        let unlocked = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        let locked = UUID(uuidString: "FFFFFFFF-0000-0000-0000-000000000001")!
+        var configuration = LockdownConfiguration()
+        configuration.isEnabled = true
+        configuration.unlockDelayDays = 2
+        let all = jobs(unlocked, count: 11, priority: .unlocked) + jobs(locked, count: 10, priority: MonitorPriority(configuration))
+        let allocation = MonitorBudget.allocate(all, capacity: 20)
+        XCTAssertEqual(allocation.scheduled.filter { $0.ruleID == locked }.count, 10)
+        XCTAssertEqual(allocation.unmonitoredRuleIDs, [unlocked])
+    }
+
+    func testStricterLockWinsAndPushingALockedGroupOutIsDetected() {
+        var light = LockdownConfiguration(); light.isEnabled = true; light.unlockDelayDays = 1
+        var strict = light; strict.repeatConfirmations = true
+        let a = UUID(), b = UUID()
+        let before = jobs(a, count: 15, priority: MonitorPriority(light))
+        let after = before + jobs(b, count: 10, priority: MonitorPriority(strict))
+        XCTAssertTrue(MonitorPriority(strict) > MonitorPriority(light))
+        XCTAssertTrue(MonitorPriority(light) > .unlocked)
+        XCTAssertEqual(MonitorBudget.lockedGroupsPushedOut(before: before, after: after, capacity: 20), [a])
+        // An unlocked addition can never push a locked group out.
+        let unlockedAddition = before + jobs(b, count: 10, priority: .unlocked)
+        XCTAssertEqual(MonitorBudget.lockedGroupsPushedOut(before: before, after: unlockedAddition, capacity: 20), [])
+        XCTAssertTrue(MonitorBudget.notEnforcedDetail(maximum: 20).contains("20"))
+    }
 }
