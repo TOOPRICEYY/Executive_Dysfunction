@@ -31,4 +31,10 @@ private:
 };
 std::string ISOTime(int64_t seconds);
 std::string NewIdentifier();
+// Deepest container nesting accepted from a pipe request or the saved file.
+// Copying or dumping a json value recurses, so unbounded nesting could
+// overflow the service thread's stack; real documents nest about 7 deep.
+inline constexpr int MaxJsonDepth = 16;
+// Parses [begin, end) and throws if the input is invalid or nests deeper than MaxJsonDepth.
+Json ParseBounded(const char* begin, const char* end);
 }

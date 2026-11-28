@@ -87,10 +87,53 @@ void DefaultWait(Json& g) {
 }
 int WaitMinutes(const Json& policy) { return policy.value("waitMinutes", 0); }
 std::string Minutes(int64_t n) { return std::to_string(n) + (n == 1 ? " minute" : " minutes"); }
+Json Scalar(const Json& value) { Require(value.is_primitive(), "Expected a single value."); return value; }
+Json Strings(const Json& value, size_t max) {
+    Require(value.is_array(), "Expected a list.");
+    Json result = Json::array();
+    for (const auto& item : value) result.push_back(Text(item, max));
+    return result;
+}
+// Rebuilt field by field: nothing the client sent beyond these values is stored.
 Json CleanGroup(const Json& g) {
-    Json result;
-    for (const auto* field : {"id", "name", "enabled", "domains", "applications", "schedule", "changePolicy", "temporaryPolicy"}) result[field] = g.at(field);
+    const auto& schedule = g.at("schedule"); const auto& change = g.at("changePolicy"); const auto& temporary = g.at("temporaryPolicy");
+    Require(schedule.at("slots").is_array(), "Invalid time window.");
+    Json slots = Json::array();
+    for (const auto& s : schedule.at("slots")) {
+        Require(s.at("weekdays").is_array(), "Invalid weekday.");
+        Json weekdays = Json::array();
+        for (const auto& d : s.at("weekdays")) weekdays.push_back(Scalar(d));
+        slots.push_back({{"id", Scalar(s.at("id"))}, {"weekdays", weekdays}, {"startMinutes", Scalar(s.at("startMinutes"))}, {"endMinutes", Scalar(s.at("endMinutes"))}});
+    }
+    Json temporaryPolicy{{"allowed", Scalar(temporary.at("allowed"))}, {"words", Scalar(temporary.at("words"))},
+        {"maximumMinutes", Scalar(temporary.at("maximumMinutes"))}, {"resetDays", Scalar(temporary.at("resetDays"))}};
+    if (temporary.contains("waitMinutes")) temporaryPolicy["waitMinutes"] = Scalar(temporary.at("waitMinutes"));
+    Json result{{"id", Scalar(g.at("id"))}, {"name", Scalar(g.at("name"))}, {"enabled", Scalar(g.at("enabled"))},
+        {"domains", Strings(g.at("domains"), 256)}, {"applications", Strings(g.at("applications"), ED_GUARD_MAX_PATH_CHARS * 4)},
+        {"schedule", {{"mode", Scalar(schedule.at("mode"))}, {"slots", slots}}},
+        {"changePolicy", {{"kind", Scalar(change.at("kind"))}, {"words", Scalar(change.at("words"))}, {"delayDays", Scalar(change.at("delayDays"))}}},
+        {"temporaryPolicy", temporaryPolicy}};
     DefaultWait(result);
+    return result;
+}
+// History is bounded by its serialized size as well as its count, so the
+// saved file stays well under the service's 4 MiB limit. Oldest goes first.
+constexpr size_t kHistoryBytes = 1024 * 1024;
+void TrimHistory(Json& history) {
+    size_t bytes = 0;
+    for (const auto& entry : history) bytes += entry.dump().size() + 1;
+    while (!history.empty() && (history.size() > 10000 || bytes > kHistoryBytes)) {
+        bytes -= history.front().dump().size() + 1;
+        history.erase(history.begin());
+    }
+}
+// The temporary-access durations this host accepts (shared contract: minutes).
+constexpr int kDurations[]{10, 30, 60};
+// Synthetic group for the global disable, as on Apple ("all blocks").
+constexpr const char* kAllApplicationsGroupID = "00000000-0000-0000-0000-00000000E0E0";
+Json Phase(const char* phase, int64_t at = 0) {
+    Json result = Json::object(); result["phase"] = phase;
+    if (at != 0) result["at"] = ISOTime(at);
     return result;
 }
 int64_t PauseUntil(const Json& doc, const std::string& id) {
@@ -103,6 +146,38 @@ int64_t PauseOpensAt(const Json& doc, const std::string& id) {
 bool PauseLive(const Json& doc, const std::string& id, int64_t now) { return PauseUntil(doc, id) > now; }
 bool PauseOpen(const Json& doc, const std::string& id, int64_t now) { return PauseLive(doc, id, now) && PauseOpensAt(doc, id) <= now; }
 std::string AlreadyScheduled(int64_t until) { return "Access is already scheduled. Request more after it ends at " + ISOTime(until) + "."; }
+// Durations a request for this group would be granted right now: allowed, within the
+// session maximum less what a live grant already used, and not leaving a gap after it.
+Json Durations(const Json& doc, const Json& group, int64_t now) {
+    Json result = Json::array();
+    const auto& policy = group.at("temporaryPolicy");
+    if (!policy.at("allowed").get<bool>()) return result;
+    const auto id = group.at("id").get<std::string>();
+    const bool live = PauseLive(doc, id, now);
+    if (live && now + static_cast<int64_t>(WaitMinutes(policy)) * 60 > PauseUntil(doc, id)) return result;
+    const int used = live ? doc.at("pauses").at(id).value("total", 0) : 0, maximum = policy.at("maximumMinutes").get<int>();
+    for (const int minutes : kDurations) if (used + minutes <= maximum) result.push_back(minutes);
+    return result;
+}
+// Edit-unlock progress, using the same arithmetic as Workspace::Unlocked and the unlock passage.
+Json UnlockState(const Json& doc, const Json& group, int64_t now) {
+    const auto& policy = group.at("changePolicy");
+    if (policy.at("kind") == "none") return Phase("unlocked");
+    const auto id = group.at("id").get<std::string>();
+    if (!doc.at("unlocks").contains(id) || doc.at("unlocks").at(id).at("policy") != policy) return Phase("idle");
+    const auto& unlock = doc.at("unlocks").at(id);
+    const int days = Delay(policy);
+    const int64_t start = unlock.at("started").get<int64_t>(), end = start + static_cast<int64_t>(days) * 86400;
+    if (policy.at("kind") == "checkpoints") {
+        const int count = unlock.at("confirmations").get<int>();
+        if (count < days) {
+            const int64_t due = start + static_cast<int64_t>(count + 1) * 86400;
+            if (now < due) return Phase("waiting", due);
+            return now <= due + 86400 ? Phase("confirmationDue", due + 86400) : Phase("cancelled");
+        }
+    } else if (now < end) return Phase("waiting", end);
+    return now >= end && now < end + 86400 ? Phase("unlocked", end + 86400) : Phase("idle");
+}
 }
 std::string NewIdentifier() {
     std::random_device random; std::ostringstream output;
@@ -118,6 +193,19 @@ std::string ISOTime(int64_t seconds) {
     gmtime_r(&value, &time);
 #endif
     std::ostringstream out; out << std::put_time(&time, "%Y-%m-%dT%H:%M:%SZ"); return out.str();
+}
+Json ParseBounded(const char* begin, const char* end) {
+    // Parsing itself is iterative; containers past the limit are discarded
+    // before any value is built, and the whole input is then refused.
+    bool tooDeep = false;
+    const Json::parser_callback_t limit = [&tooDeep](int depth, Json::parse_event_t, Json&) {
+        if (depth <= MaxJsonDepth) return true;
+        tooDeep = true;
+        return false;
+    };
+    auto result = Json::parse(begin, end, limit);
+    Require(!tooDeep && !result.is_discarded(), "The request nests too deeply.");
+    return result;
 }
 Json Workspace::Empty() {
     return {{"schema", 1}, {"revision", uint64_t{1}}, {"enabled", false}, {"groups", Json::array()},
@@ -138,6 +226,7 @@ void Workspace::Commit(Json next) {
     for (const auto& group : next.at("groups")) for (const auto& path : group.at("applications")) applications.insert(Fold(path.get<std::string>()));
     Require(applications.size() <= ED_GUARD_MAX_RULES, "A workspace supports at most 256 distinct application paths.");
     next["revision"] = document_.at("revision").get<uint64_t>() + 1;
+    TrimHistory(next["history"]);
     save_(next); // Atomic durable commit before acknowledging success or changing in-memory intent.
     document_ = std::move(next); challenges_.clear();
 }
@@ -212,7 +301,10 @@ Json Workspace::ApplyChallenge(const Json& command, int64_t now) {
     auto next = document_;
     std::string message;
     if (type == "setEnforcement") {
-        next["enabled"] = false; message = "Application blocking disabled.";
+        next["enabled"] = false; message = "Application blocking disabled. This was recorded in bypass history.";
+        // The always-available fallback is never silent: each use is counted. No planned end, so a nominal minute.
+        next["history"].push_back({{"id", NewIdentifier()}, {"groupID", kAllApplicationsGroupID},
+            {"groupName", "All application blocks (enforcement disabled)"}, {"startedAt", ISOTime(now)}, {"endsAt", ISOTime(now + 60)}, {"reason", "unspecified"}});
     } else if (type == "requestGroupUnlock") {
         const auto groupID = action.at("groupID").get<std::string>(); const auto& group = Group(groupID); const auto& policy = group.at("changePolicy");
         auto unlock = next["unlocks"].value(groupID, Json::object());
@@ -220,8 +312,9 @@ Json Workspace::ApplyChallenge(const Json& command, int64_t now) {
         bool restart = unlock.empty() || unlock.value("policy", Json()) != policy;
         if (!restart && policy.at("kind") == "checkpoints") {
             const int count = unlock.at("confirmations");
-            const int64_t due = unlock.at("started").get<int64_t>() + static_cast<int64_t>(count + 1) * 86400;
-            restart = now > due + 86400;
+            const int64_t started = unlock.at("started").get<int64_t>(), due = started + static_cast<int64_t>(count + 1) * 86400;
+            // A missed checkpoint, or an edit window that closed after the last one, starts over.
+            restart = now > due + 86400 || (count >= days && now >= started + static_cast<int64_t>(days + 1) * 86400);
             if (!restart) Require(count < days && now >= due, "The next confirmation is not due yet.");
         } else if (!restart) restart = now >= unlock.at("started").get<int64_t>() + static_cast<int64_t>(days + 1) * 86400;
         if (restart) unlock = {{"started", now}, {"confirmations", 0}, {"policy", policy}};
@@ -251,7 +344,6 @@ Json Workspace::ApplyChallenge(const Json& command, int64_t now) {
         }
         next["history"].push_back({{"id", NewIdentifier()}, {"groupID", groupID}, {"groupName", group.at("name")},
             {"startedAt", ISOTime(std::max(now, opensAt))}, {"endsAt", ISOTime(until)}, {"reason", action.at("reason")}, {"reflection", action.at("reflection")}});
-        if (next["history"].size() > 10000) next["history"].erase(next["history"].begin());
         message = wait > 0 ? "Temporary access opens at " + ISOTime(opensAt) + " and lasts until " + ISOTime(until) + "."
             : "Temporary access granted until " + ISOTime(until) + ".";
     } else throw std::runtime_error("Unknown passage action.");
@@ -281,25 +373,37 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
             next["pauses"].erase(id); next["unlocks"].erase(id); Commit(std::move(next)); reply["message"] = "Blocking group deleted.";
         } else if (type == "setEnforcement") {
             Require(command.at("enabled").is_boolean(), "Invalid enforcement value.");
-            if (command.at("enabled") == false && document_.at("enabled") == true) return Challenge(command, 80, now, "Disable application blocking");
+            if (command.at("enabled") == false && document_.at("enabled") == true) {
+                // At least the default 80 words, and never less than the strictest enabled group's passage.
+                int words = 80;
+                for (const auto& g : document_.at("groups"))
+                    if (g.at("enabled").get<bool>()) words = std::max(words, g.at("changePolicy").at("words").get<int>());
+                return Challenge({{"type", "setEnforcement"}, {"enabled", false}}, words, now, "Disable application blocking",
+                    "Turning blocking off is recorded in bypass history.");
+            }
             auto next = document_; next["enabled"] = command.at("enabled"); Commit(std::move(next)); reply["message"] = "Application enforcement setting saved. Check the filter status for acknowledgement.";
         } else if (type == "requestTemporaryAccess") {
             const auto& group = Group(Text(command.at("groupID"))); const auto& policy = group.at("temporaryPolicy");
             Require(policy.at("allowed").get<bool>(), "This group's saved policy does not allow temporary access.");
             const int minutes = command.at("minutes").get<int>();
-            Require((minutes == 10 || minutes == 30 || minutes == 60) && minutes <= policy.at("maximumMinutes").get<int>(), "Choose an allowed duration.");
+            Require(std::find(std::begin(kDurations), std::end(kDurations), minutes) != std::end(kDurations)
+                && minutes <= policy.at("maximumMinutes").get<int>(), "Choose an allowed duration.");
             Require(command.at("reason") == "conscious" || command.at("reason") == "edulgence", "Choose the reason for this exception.");
-            std::istringstream reflection(Text(command.at("reflection"), 1120));
+            const auto reflectionText = Text(command.at("reflection"), 1120);
+            std::istringstream reflection(reflectionText);
             std::string word; int count = 0; while (reflection >> word) ++count;
             Require(count >= 4, "Describe what this time is for in at least four words.");
             const auto id = group.at("id").get<std::string>(); const int wait = WaitMinutes(policy);
+            // Only validated fields are kept with the passage.
+            const Json action{{"type", "requestTemporaryAccess"}, {"groupID", id}, {"minutes", minutes},
+                {"reason", command.at("reason").get<std::string>()}, {"reflection", reflectionText}};
             const int64_t scheduled = PauseUntil(document_, id), opening = now + static_cast<int64_t>(wait) * 60;
             const bool live = PauseLive(document_, id, now);
             if (live && opening > scheduled) throw std::runtime_error(AlreadyScheduled(scheduled));
             std::string detail;
             if (wait > 0) detail = live ? "These " + Minutes(minutes) + " extend access already scheduled to end at " + ISOTime(scheduled) + "."
                 : "Access opens " + Minutes(wait) + " after you finish the passage, then lasts " + Minutes(minutes) + ".";
-            return Challenge(command, PassageWords(group, now), now, "Temporary access: " + group.at("name").get<std::string>(), detail);
+            return Challenge(action, PassageWords(group, now), now, "Temporary access: " + group.at("name").get<std::string>(), detail);
         } else if (type == "requestGroupUnlock") {
             const auto& group = Group(Text(command.at("groupID")));
             if (Unlocked(group, now)) reply["message"] = "This group is already unlocked. Reopen it to edit.";
@@ -312,7 +416,7 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
                         if (now < due) return {{"message", "Blocking continues. The next unlock step is available at " + ISOTime(due) + "."}};
                     }
                 }
-                return Challenge(command, group.at("changePolicy").at("words"), now, "Unlock group changes");
+                return Challenge({{"type", "requestGroupUnlock"}, {"groupID", id}}, group.at("changePolicy").at("words").get<int>(), now, "Unlock group changes");
             }
         } else if (type == "cancelTemporaryAccess") {
             const auto id = Text(command.at("groupID")); Group(id);
@@ -340,6 +444,8 @@ Json Workspace::Snapshot(int64_t now, int weekday, int minute) const {
         const bool open = PauseOpen(document_, id, now), pending = PauseLive(document_, id, now) && !open;
         const bool active = document_.at("enabled").get<bool>() && g.at("enabled").get<bool>(), scheduled = Scheduled(g, weekday, minute);
         g["temporaryPolicy"]["waitMinutes"] = WaitMinutes(g.at("temporaryPolicy"));
+        g["temporaryPolicy"]["durations"] = Durations(document_, g, now);
+        g["unlock"] = UnlockState(document_, g, now);
         // A pending grant never changes status: blocking continues through the wait.
         g["status"] = !active ? "disabled" : open ? "suspended" : scheduled ? "blocking" : "allowed";
         g["detail"] = !active ? "Application blocking disabled" : open ? "Temporarily suspended" : scheduled
