@@ -206,66 +206,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    @discardableResult
-    func save(_ rule: BlockingRule) -> Bool {
-        var rule = rule
-        rule.preferenceModifiedAt = Date()
-        if let index = rules.firstIndex(where: { $0.id == rule.id }) {
-            if isRuleEditingLocked(rule.id) {
-                let change = RuleRestrictionEvaluator.compare(
-                    existing: rules[index],
-                    proposed: rule,
-                    appDefaultLockdown: lockdownConfiguration
-                )
-                guard change != .requiresUnlock else {
-                    return false
-                }
-            }
-            rules[index] = rule
-            if !rule.lockdownPolicy.allowsTimeExtensions {
-                removeTimeAllowance(rule.id)
-            }
-        } else {
-            rules.append(rule)
-        }
-        return persistAndSchedule()
-    }
-
-    func deleteRules(at offsets: IndexSet) {
-        let selectedRules = offsets.compactMap { rules.indices.contains($0) ? rules[$0] : nil }
-        guard !selectedRules.contains(where: { isRuleEditingLocked($0.id) }) else {
-            errorMessage = "One or more selected rules are locked. Complete each rule's unlock process before removing it."
-            return
-        }
-        for rule in selectedRules { ruleUnlockProcesses[rule.id] = nil }
-        var storedAllowances = SharedConfiguration.loadRuleTimeAllowances()
-        for rule in selectedRules { storedAllowances[rule.id] = nil }
-        ruleTimeAllowances = storedAllowances
-        SharedConfiguration.saveRuleTimeAllowances(storedAllowances)
-        var tombstones = CloudTombstonePersistence.load()
-        let deletedAt = Date()
-        for rule in selectedRules {
-            tombstones.removeAll { $0.id == rule.id }
-            tombstones.append(CloudRuleTombstone(id: rule.id, modifiedAt: deletedAt))
-        }
-        CloudTombstonePersistence.save(tombstones)
-        saveRuleUnlockProcesses()
-        rules.remove(atOffsets: offsets)
-        persistAndSchedule()
-    }
-
-    func setRuleEnabled(_ id: UUID, enabled: Bool) {
-        guard let index = rules.firstIndex(where: { $0.id == id }) else { return }
-        guard enabled || !isRuleEditingLocked(id) else {
-            errorMessage = "This rule must be unlocked before it can be disabled."
-            return
-        }
-        rules[index].isEnabled = enabled
-        if !enabled { removeTimeAllowance(id) }
-        rules[index].preferenceModifiedAt = Date()
-        persistAndSchedule()
-    }
-
     func setAntiUninstall(_ enabled: Bool) {
         guard isAuthorized || !enabled else {
             errorMessage = "Grant Screen Time access before enabling anti-uninstall protection."
@@ -730,15 +670,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func nextTimeAllowanceIncrement(for ruleID: UUID, now: Date = Date()) -> Int {
-        (liveTimeAllowance(for: ruleID, now: now)?.grantCount ?? 0) + 1
-    }
-
-    @discardableResult
-    func grantTimeAllowance(for ruleID: UUID, now: Date = Date()) -> Bool {
-        grantTimeAllowance(for: ruleID, duration: .sixtyMinutes, now: now)
-    }
-
     @discardableResult
     func grantTimeAllowance(
         for ruleID: UUID,
@@ -1059,35 +990,6 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    func saveActivityGroup(
-        _ value: CloudActivityGroup,
-        selection: FamilyActivitySelection
-    ) -> Bool {
-        let previousSelection = ActivityGroupSelectionPersistence.selection(for: value.id)
-        var document = cloudDocument
-        var group = value
-        group.name = normalizedName(group.name, fallback: "Activity group")
-        group.modifiedAt = Date()
-        group.deviceLocalSelectionCount = selection.applicationTokens.count
-            + selection.categoryTokens.count
-            + selection.webDomainTokens.count
-        if let index = document.activityGroups.firstIndex(where: { $0.id == group.id }) {
-            document.activityGroups[index] = group
-        } else {
-            document.activityGroups.append(group)
-        }
-        ActivityGroupSelectionPersistence.save(selection, for: group.id)
-        guard commitArchitectureDocument(document, status: "Activity Group saved") else {
-            // The opaque FamilyControls tokens are part of the secured Activity
-            // Group edit on this device. Keep them transactionally aligned with
-            // the portable object graph when a lock rejects the change.
-            ActivityGroupSelectionPersistence.save(previousSelection, for: group.id)
-            return false
-        }
-        return true
-    }
-
-    @discardableResult
     func deleteActivityGroup(_ value: CloudActivityGroup) -> Bool {
         var document = cloudDocument
         document.deleteActivityGroup(id: value.id)
@@ -1161,13 +1063,6 @@ final class AppModel: ObservableObject {
             return false
         }
         return true
-    }
-
-    func setBlockingGroupEnabled(_ id: UUID, enabled: Bool) {
-        guard let index = baseline.blockingGroups.firstIndex(where: { $0.id == id }) else { return }
-        var group = baseline.blockingGroups[index]
-        group.isEnabled = enabled
-        _ = saveBlockingGroup(group)
     }
 
     @discardableResult
@@ -1714,16 +1609,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func publishICloudPreferences() {
-        do {
-            try cloudStore.save(cloudDocument)
-            cloudSyncStatus = "Synced"
-        } catch {
-            cloudSyncStatus = "Sync failed"
-            errorMessage = "Rules were saved on this iPhone, but iCloud sync failed: \(error.localizedDescription)"
-        }
-    }
-
     private func reconcileSharedLockdowns() {
         do {
             var local = SharedConfiguration.loadTimedLockdowns()
@@ -1773,20 +1658,5 @@ final class AppModel: ObservableObject {
             // existing lockdowns from reconciling with Screen Time.
             synchronize()
         }
-    }
-
-    @discardableResult
-    private func persistAndSchedule() -> Bool {
-        do {
-            try SharedConfiguration.saveRules(rules)
-        } catch {
-            errorMessage = "Could not save rules: \(error.localizedDescription)"
-            return false
-        }
-        refreshRuleLockdowns()
-        updateSystemHardening()
-        synchronize()
-        publishICloudPreferences()
-        return true
     }
 }

@@ -1,20 +1,5 @@
 import Foundation
 
-enum AllowanceScheduleLayoutMode: Equatable, Sendable {
-    case compact
-    case threeColumn
-}
-
-enum AllowanceScheduleResponsiveLayout {
-    /// The three-column editor needs enough room for both inspectors and a
-    /// useful, independently scrollable portion of the schedule grid.
-    static let threeColumnMinimumWidth = 1_040.0
-
-    static func mode(for availableWidth: Double) -> AllowanceScheduleLayoutMode {
-        availableWidth >= threeColumnMinimumWidth ? .threeColumn : .compact
-    }
-}
-
 enum AllowanceScheduleGridGeometry {
     static let columnWidth = 84.0
     static let rowHeight = 24.0
