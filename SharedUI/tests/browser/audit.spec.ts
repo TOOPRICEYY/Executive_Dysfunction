@@ -856,3 +856,127 @@ test("the focus ring is ink, not yellow, in the light theme", async ({
   });
   expect(ring.color).toBe(ring.ink);
 });
+
+test("one unreadable group does not blank the app; a banner names it", async ({
+  page,
+}) => {
+  const state = macHost();
+  (state.groups[1].changePolicy as any).words = 500;
+  await fakeHost(page, state);
+  await page.goto("/");
+  await expect(
+    page.getByRole("button", { name: `Edit ${state.groups[0].name}` }),
+  ).toBeVisible();
+  await expect(page.locator("[data-dropped-groups]")).toContainText(
+    `“${state.groups[1].name}” cannot be shown`,
+  );
+  await expect(
+    page.getByRole("button", { name: `Edit ${state.groups[1].name}` }),
+  ).toHaveCount(0);
+});
+
+/**
+ * The real Windows service shape (Platform/Windows/service/WorkspaceService.cpp):
+ * enforcement "unknown" until filters are acknowledged, only groups that were
+ * "blocking" rewritten to "unsupported", `now` sent only for a waiting group
+ * (with ISO time in its headline), no summary, and `durations` per group.
+ */
+function windowsService(): Snapshot {
+  const s = previewSnapshot();
+  const opens = later(10);
+  s.platform = "windows";
+  s.capabilities = [
+    "editGroups",
+    "temporaryAccess",
+    "pickApplications",
+    "enforcementControl",
+  ];
+  s.enforcementEnabled = true;
+  s.enforcement = {
+    state: "unknown",
+    title: "Applying changes",
+    detail: "Selected application networking only. Active WFP filters: 0.",
+  };
+  delete s.summary;
+  delete s.schedule;
+  delete s.retreatGroups;
+  delete s.presets;
+  s.retreats = [];
+  s.lockdown = null;
+  s.groups = s.groups.slice(0, 3).map((g, i) => {
+    const base = { ...g, canEdit: true };
+    delete base.now;
+    delete base.suspendedUntil;
+    delete base.accessOpensAt;
+    delete base.lockdownUntil;
+    delete base.unlock;
+    base.temporaryPolicy = {
+      allowed: true,
+      words: 40,
+      maximumMinutes: 60,
+      resetDays: null,
+      waitMinutes: 10,
+      durations: [10, 30, 60],
+    };
+    if (i === 0)
+      return {
+        ...base,
+        status: "unsupported",
+        detail:
+          "Waiting for a successful filter acknowledgement; blocking is not confirmed.",
+      };
+    if (i === 1)
+      return {
+        ...base,
+        status: "unsupported",
+        detail:
+          "Waiting for a successful filter acknowledgement; blocking is not confirmed.",
+        accessOpensAt: opens,
+        now: {
+          state: "waiting",
+          changesAt: opens,
+          headline: `Access opens at ${opens} · blocking until then`,
+        },
+      };
+    return {
+      ...base,
+      status: "allowed",
+      detail: "Outside this group's blocking windows",
+    };
+  });
+  return s;
+}
+
+test("windows service shape: nothing reads as blocking or shows a raw timestamp", async ({
+  page,
+}) => {
+  const state = windowsService();
+  await fakeHost(page, state);
+  await page.goto("/");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText(
+    "Check device enforcement",
+  );
+  await expect(page.locator(".object-row.is-blocking")).toHaveCount(0);
+  await expect(page.getByText(/^Blocking now/)).toHaveCount(0);
+  await expect(page.getByText(/\d{4}-\d{2}-\d{2}T\d{2}:/)).toHaveCount(0);
+  const pending = page.locator(`[data-group-pending="${state.groups[1].id}"]`);
+  await expect(pending).toContainText("Access requested · opens");
+  await expect(pending).not.toContainText("Blocking until then");
+  for (const name of ["Lockdown", "New retreat", "Retreats"])
+    await expect(page.getByRole("button", { name, exact: true })).toHaveCount(
+      0,
+    );
+  await page
+    .getByRole("button", { name: `Edit ${state.groups[2].name}` })
+    .click();
+  await page.getByRole("button", { name: "Disable temporarily…" }).click();
+  const select = page
+    .getByRole("dialog", { name: /Temporary access/ })
+    .getByLabel("For how long?");
+  await expect(select).toHaveValue("10");
+  expect(
+    await select
+      .locator("option")
+      .evaluateAll((o) => o.map((v) => (v as HTMLOptionElement).value)),
+  ).toEqual(["10", "30", "60"]);
+});

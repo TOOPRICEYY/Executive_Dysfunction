@@ -374,7 +374,7 @@ final class SharedInterfaceSession: ObservableObject {
             #else
             let passageWords = model.timeAllowancePassageWordCount(for: group.id)
             #endif
-            if passageWords >= 20 { value["temporaryPassageWords"] = passageWords }
+            if passageWords >= 20 { value["temporaryPassageWords"] = min(38_400, passageWords) }
             let onDevice = model.deviceRules.enforces(group.id)
             // A group left off this device is not enforced here at all, whatever
             // its schedule says.
@@ -529,9 +529,13 @@ final class SharedInterfaceSession: ObservableObject {
         let lock = model.lockdownConfiguration
         result["protection"] = [
             "antiUninstall": ["on": model.antiUninstallEnabled],
-            "appLock": ["enabled": lock.isEnabled, "unlockDelayDays": lock.unlockDelayDays, "repeatConfirmations": lock.repeatConfirmations,
-                        "passageWordCount": lock.passageWordCount, "confirmationWindowHours": lock.confirmationWindowHours,
-                        "editWindowHours": lock.editWindowHours,
+            // Clamped like a group's policy, so one stored value outside the
+            // contract cannot blank the screens; saveAppLock keeps it on an echo.
+            "appLock": ["enabled": lock.isEnabled, "unlockDelayDays": SharedInterfaceGroup.clamp(lock.unlockDelayDays, LockdownConfiguration.delayRange),
+                        "repeatConfirmations": lock.repeatConfirmations,
+                        "passageWordCount": SharedInterfaceGroup.clamp(lock.passageWordCount, LockdownConfiguration.passageWordRange),
+                        "confirmationWindowHours": SharedInterfaceGroup.clamp(lock.confirmationWindowHours, LockdownConfiguration.confirmationWindowRange),
+                        "editWindowHours": SharedInterfaceGroup.clamp(lock.editWindowHours, LockdownConfiguration.editWindowRange),
                         "unlock": lock.isEnabled ? unlockObject(model.currentUnlockPhase(now: now)) : ["phase": "unlocked"] as [String: Any]] as [String: Any],
             "pendingSync": !model.pendingCloudRuleIDs.isEmpty]
         if let request = pendingAccessRequest(now: now) {
@@ -1160,6 +1164,12 @@ final class SharedInterfaceSession: ObservableObject {
                   LockdownConfiguration.confirmationWindowRange.contains(checkpoint), LockdownConfiguration.editWindowRange.contains(window) else {
                 throw SharedInterfaceError("A value is outside the range change protection allows.")
             }
+            // A value shown clamped and sent back unchanged keeps what is stored.
+            let stored = model.lockdownConfiguration
+            configuration.unlockDelayDays = SharedInterfaceGroup.keepingStored(delay, stored: stored.unlockDelayDays, range: LockdownConfiguration.delayRange)
+            configuration.passageWordCount = SharedInterfaceGroup.keepingStored(words, stored: stored.passageWordCount, range: LockdownConfiguration.passageWordRange)
+            configuration.confirmationWindowHours = SharedInterfaceGroup.keepingStored(checkpoint, stored: stored.confirmationWindowHours, range: LockdownConfiguration.confirmationWindowRange)
+            configuration.editWindowHours = SharedInterfaceGroup.keepingStored(window, stored: stored.editWindowHours, range: LockdownConfiguration.editWindowRange)
             // Loosening while locked is refused by the model, as natively.
             model.updateLockdownConfiguration(configuration); try ensure(model.errorMessage == nil)
         case "requestAppUnlock":

@@ -445,6 +445,11 @@ export interface Reply {
   challenge?: Challenge;
   diagnostics?: DiagnosticsReport;
   classified?: DomainCategory[];
+  /**
+   * Set by the bridge, never by a host: names of groups left out of
+   * `snapshot` because they did not validate (see `readSnapshot`).
+   */
+  droppedGroups?: string[];
 }
 export interface Challenge {
   id: string;
@@ -704,6 +709,30 @@ export function isSnapshot(value: unknown): value is Snapshot {
                 strings(v.groupNames),
             )))))
   );
+}
+/**
+ * A snapshot whose only problems are in individual groups: those groups are
+ * left out and named, so one bad value never blanks every screen. Anything
+ * wrong at the top level still rejects the whole snapshot.
+ */
+export function readSnapshot(
+  value: unknown,
+): { snapshot: Snapshot; dropped: string[] } | null {
+  if (isSnapshot(value)) return { snapshot: value, dropped: [] };
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Snapshot;
+  if (!Array.isArray(raw.groups)) return null;
+  const groups = raw.groups.filter(isGroup);
+  const candidate = { ...raw, groups };
+  if (!isSnapshot(candidate)) return null;
+  const dropped = (raw.groups as unknown[])
+    .filter((g) => !isGroup(g))
+    .map((g) =>
+      g && typeof g === "object" && typeof (g as Group).name === "string"
+        ? (g as Group).name
+        : "A group without a readable name",
+    );
+  return { snapshot: candidate, dropped };
 }
 const integer = (n: unknown, min: number, max: number) =>
   typeof n === "number" && Number.isInteger(n) && n >= min && n <= max;

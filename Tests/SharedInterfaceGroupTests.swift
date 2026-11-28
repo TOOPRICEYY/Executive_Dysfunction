@@ -134,6 +134,30 @@ final class SharedInterfaceGroupTests: XCTestCase {
         dto.temporaryPolicy.maximumMinutes = 481
         XCTAssertThrowsError(try dto.merging(into: original))
     }
+    /// One stored value outside the contract's range made the shared screens
+    /// reject the whole snapshot. It is now shown clamped, and sending the
+    /// shown value back unchanged keeps the stored one: displaying a lock can
+    /// never change it.
+    func testOutOfRangeStoredValuesAreShownClampedAndKeptOnAnEcho() throws {
+        var original = group()
+        original.modificationPolicy.passageWordCount = 500
+        original.modificationPolicy.unlockDelayDays = 400
+        original.modificationPolicy.temporaryAllowanceResetDays = 0
+        let dto = SharedInterfaceGroup(original)
+        XCTAssertEqual(dto.changePolicy.words, 300)
+        XCTAssertEqual(dto.changePolicy.delayDays, 365)
+        XCTAssertEqual(dto.temporaryPolicy.resetDays, 1)
+        let echoed = try dto.merging(into: original).modificationPolicy
+        XCTAssertEqual(echoed.passageWordCount, 500)
+        XCTAssertEqual(echoed.unlockDelayDays, 400)
+        XCTAssertEqual(echoed.temporaryAllowanceResetDays, 0)
+        var edited = dto
+        edited.changePolicy.words = 250
+        XCTAssertEqual(try edited.merging(into: original).modificationPolicy.passageWordCount, 250)
+        XCTAssertEqual(SharedInterfaceGroup.keepingStored(40, stored: 40, range: 20...300), 40)
+        XCTAssertEqual(SharedInterfaceGroup.keepingStored(300, stored: nil, range: 20...300), 300)
+    }
+
     /// The shared access dialog offers exactly these minutes, so they must be
     /// what the handler accepts: the model's list, less what the timing rule
     /// refuses, and a reason when nothing is left.

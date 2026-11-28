@@ -1,5 +1,5 @@
 import {
-  isSnapshot,
+  readSnapshot,
   isChallenge,
   protocolVersion,
   type Adapter,
@@ -75,10 +75,14 @@ export function createBridge(transport: Transport, timeout = 15_000): Adapter {
       return;
     }
     const result = reply.result;
+    const read =
+      result && typeof result === "object" && result.snapshot !== undefined
+        ? readSnapshot(result.snapshot)
+        : undefined;
     if (
       !result ||
       typeof result !== "object" ||
-      (result.snapshot !== undefined && !isSnapshot(result.snapshot)) ||
+      read === null ||
       (result.challenge !== undefined && !isChallenge(result.challenge)) ||
       (result.applications !== undefined &&
         (!Array.isArray(result.applications) ||
@@ -97,7 +101,15 @@ export function createBridge(transport: Transport, timeout = 15_000): Adapter {
       );
       return;
     }
-    call.resolve(result);
+    call.resolve(
+      read
+        ? {
+            ...result,
+            snapshot: read.snapshot,
+            ...(read.dropped.length ? { droppedGroups: read.dropped } : {}),
+          }
+        : result,
+    );
   });
   return {
     send(command: Command) {

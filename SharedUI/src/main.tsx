@@ -189,6 +189,8 @@ function App({ connection }: { connection: Adapter | null }) {
   // Live status could not be read: what is on screen is the last snapshot, so
   // nothing in it may read as confirmed blocking until a read succeeds.
   const [statusStale, setStatusStale] = useState(false);
+  /** Groups the last snapshot carried that this screen could not read. */
+  const [dropped, setDropped] = useState<string[]>([]);
   const request = async (command: Command): Promise<Reply | null> => {
     if (!connection || busyRef.current) return null;
     busyRef.current = true;
@@ -201,6 +203,7 @@ function App({ connection }: { connection: Adapter | null }) {
       if (!mounted.current) return null;
       if (reply.snapshot) {
         setSnapshot(reply.snapshot);
+        setDropped(reply.droppedGroups ?? []);
         setStatusStale(false);
       } else if (command.type === "snapshot")
         throw new Error("The device did not return a status snapshot.");
@@ -247,6 +250,7 @@ function App({ connection }: { connection: Adapter | null }) {
       )
         return;
       setSnapshot(reply.snapshot);
+      setDropped(reply.droppedGroups ?? []);
       setStatusStale(false);
     } catch {
       if (!mounted.current || sequence !== requestSequence.current) return;
@@ -645,6 +649,16 @@ function App({ connection }: { connection: Adapter | null }) {
                 Refresh status
               </button>
             )}
+          </div>
+        )}
+        {dropped.length > 0 && (
+          <div role="alert" className="banner warning" data-dropped-groups>
+            {dropped.length === 1
+              ? `“${dropped[0]}” cannot be shown`
+              : `${dropped.length} groups cannot be shown (${dropped.map((n) => `“${n}”`).join(", ")})`}
+            : this device sent {dropped.length === 1 ? "it" : "them"} in a form
+            this screen cannot read. What the device enforces is unchanged; only
+            this screen is missing {dropped.length === 1 ? "it" : "them"}.
           </div>
         )}
         {notice && (

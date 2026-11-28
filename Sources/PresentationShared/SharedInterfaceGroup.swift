@@ -50,7 +50,12 @@ struct SharedInterfaceGroup: Codable {
         schedule = .init(mode: group.timeWindow.paintMode.rawValue, slots: group.timeWindow.slots)
         let p = group.modificationPolicy
         let kind = ["none": "none", "passageOnly": "passage", "delayed": "delay", "repeatedConfirmations": "checkpoints"][p.severity] ?? "inherited"
-        changePolicy = .init(kind: kind, words: p.passageWordCount, delayDays: p.unlockDelayDays,
+        // Shown within the contract's ranges, as the retreat path does: one
+        // stored value outside them (older data, another device) must not make
+        // the shared screens reject the whole snapshot. `merging` keeps the
+        // stored value when the screen sends the shown one back unchanged.
+        changePolicy = .init(kind: kind, words: Self.clamp(p.passageWordCount, Self.wordRange),
+                             delayDays: Self.clamp(p.unlockDelayDays, Self.delayRange),
                              editWindowHours: min(72, max(1, p.editWindowHours)),
                              confirmationWindowHours: min(48, max(1, p.confirmationWindowHours)))
         mode = group.enforcementMode == "fortressAllowList" ? "allowOnly" : "block"
@@ -61,8 +66,22 @@ struct SharedInterfaceGroup: Codable {
                              windowsPublishers: (group.targets?.windowsPublisherRules ?? []).sorted())
         #endif
         temporaryPolicy = .init(allowed: p.allowsTimeExtensions, words: p.effectiveTemporaryAccessPassageWordCount,
-                                maximumMinutes: p.effectiveMaximumTemporaryAccessMinutes, resetDays: p.temporaryAllowanceResetDays,
+                                maximumMinutes: p.effectiveMaximumTemporaryAccessMinutes,
+                                resetDays: p.temporaryAllowanceResetDays.map { Self.clamp($0, Self.resetRange) },
                                 waitMinutes: p.effectiveTemporaryAccessWaitMinutes)
+    }
+
+    static let wordRange = 20...300, delayRange = 0...365, resetRange = 1...365
+    static func clamp(_ value: Int, _ range: ClosedRange<Int>) -> Int {
+        min(range.upperBound, max(range.lowerBound, value))
+    }
+    /// The value to store for a field the screens show clamped. When the
+    /// stored value is outside `range` and the screen sent back exactly what it
+    /// was shown, the stored value stays: showing a value never changes it,
+    /// stronger or weaker. Anything else is the person's edit.
+    static func keepingStored(_ sent: Int, stored: Int?, range: ClosedRange<Int>) -> Int {
+        guard let stored, !range.contains(stored), sent == clamp(stored, range) else { return sent }
+        return stored
     }
 
     func merging(into existing: CloudBlockingGroup?) throws -> CloudBlockingGroup {
@@ -141,13 +160,16 @@ struct SharedInterfaceGroup: Codable {
             guard let severity = severities[changePolicy.kind] else { throw SharedInterfaceError("Invalid change policy.") }
             group.modificationPolicy.severity = severity
         }
-        group.modificationPolicy.passageWordCount = changePolicy.words
-        group.modificationPolicy.unlockDelayDays = changePolicy.delayDays
+        let stored = existing?.modificationPolicy
+        group.modificationPolicy.passageWordCount = Self.keepingStored(changePolicy.words, stored: stored?.passageWordCount, range: Self.wordRange)
+        group.modificationPolicy.unlockDelayDays = Self.keepingStored(changePolicy.delayDays, stored: stored?.unlockDelayDays, range: Self.delayRange)
         if let hours = changePolicy.editWindowHours { group.modificationPolicy.editWindowHours = hours }
         if let hours = changePolicy.confirmationWindowHours { group.modificationPolicy.confirmationWindowHours = hours }
         group.modificationPolicy.allowsTimeExtensions = temporaryPolicy.allowed
         group.modificationPolicy.setMaximumTemporaryAccess(minutes: temporaryPolicy.maximumMinutes)
-        group.modificationPolicy.temporaryAllowanceResetDays = temporaryPolicy.resetDays
+        group.modificationPolicy.temporaryAllowanceResetDays = temporaryPolicy.resetDays.map {
+            Self.keepingStored($0, stored: stored?.temporaryAllowanceResetDays, range: Self.resetRange)
+        }
         if let wait = temporaryPolicy.waitMinutes { group.modificationPolicy.setTemporaryAccessWait(minutes: wait) }
         // Preserve inheritance when it has not actually changed. Re-encoding a
         // legacy policy is not a user request to pin a formerly inherited value.
