@@ -1001,4 +1001,17 @@ extension CloudPreferencesTests {
         XCTAssertEqual(document.retreats[0].state, .active)
         XCTAssertEqual(document.compiledRules().count, 1)
     }
+
+    /// Audit round 2, finding 11: the Mac's last-known app-wide policy lives in
+    /// a protected ledger; the resolver reads and writes only that ledger.
+    func testAppDefaultRetentionUsesTheLedgerItIsGiven() throws {
+        let ledger = InMemoryKeyValueLedger()
+        let strict = CloudAppDefaultPolicy(policy: CloudRuleLockdownPreference(severity: "delayed"), publisherID: UUID(), modifiedAt: Date())
+        let resolve = CloudAppDefaultRetention.resolver(defaults: ledger)
+        XCTAssertEqual(resolve(strict), strict)
+        XCTAssertEqual(CloudAppDefaultRetention.lastKnown(in: ledger), strict)
+        // A document without the field keeps the value kept in the ledger.
+        XCTAssertEqual(resolve(nil), strict)
+        XCTAssertEqual(CloudAppDefaultRetention.installationID(in: ledger), CloudAppDefaultRetention.installationID(in: ledger))
+    }
 }

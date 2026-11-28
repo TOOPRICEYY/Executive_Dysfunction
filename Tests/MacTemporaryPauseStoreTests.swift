@@ -1,4 +1,5 @@
 import XCTest
+import Security
 #if !DESKTOP_HOSTLESS_TESTS
 @testable import Holdfast
 #endif
@@ -347,5 +348,14 @@ extension MacTemporaryPauseStoreTests {
         carried.pendingPauseUntil = pause.expiresAt
         XCTAssertEqual(MacTemporaryPauseStore.openedPausesNeedingPublication(
             stored: [:], published: [carried], at: opens), [carried.id])
+    }
+
+    /// Audit round 2, finding 13: a temporarily locked keychain never moves
+    /// lock state into the editable preferences plist.
+    func testLockedKeychainIsTransientNotAFallback() {
+        XCTAssertEqual(KeychainProtectedLedger.classify(errSecInteractionNotAllowed), .transient)
+        XCTAssertEqual(KeychainProtectedLedger.classify(errSecMissingEntitlement), .fallback)
+        XCTAssertEqual(KeychainProtectedLedger.classify(errSecNotAvailable), .fallback)
+        XCTAssertEqual(KeychainProtectedLedger.classify(errSecItemNotFound), .other)
     }
 }

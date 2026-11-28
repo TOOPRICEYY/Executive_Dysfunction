@@ -1533,22 +1533,28 @@ enum CloudAppDefaultRetention {
     static let lastKnownKey = "holdfast.app-default-policy.last-known.v1"
     static let installationIDKey = "holdfast.app-default-policy.installation-id.v1"
 
-    static func lastKnown(in defaults: UserDefaults) -> CloudAppDefaultPolicy? {
+    static func lastKnown(in defaults: any KeyValueLedger) -> CloudAppDefaultPolicy? {
         defaults.data(forKey: lastKnownKey).flatMap { try? JSONDecoder().decode(CloudAppDefaultPolicy.self, from: $0) }
     }
 
     /// A stable ID for this installation, created on first use.
-    static func installationID(in defaults: UserDefaults) -> UUID {
-        if let text = defaults.string(forKey: installationIDKey), let id = UUID(uuidString: text) { return id }
+    static func installationID(in defaults: any KeyValueLedger) -> UUID {
+        if let plain = defaults as? UserDefaults,
+           let text = plain.string(forKey: installationIDKey), let id = UUID(uuidString: text) { return id }
+        if let data = defaults.data(forKey: installationIDKey),
+           let id = UUID(uuidString: String(decoding: data, as: UTF8.self)) { return id }
         let id = UUID()
-        defaults.set(id.uuidString, forKey: installationIDKey)
+        if let plain = defaults as? UserDefaults { plain.set(id.uuidString, forKey: installationIDKey) }
+        else { defaults.set(Data(id.uuidString.utf8), forKey: installationIDKey) }
         return id
     }
 
     /// The store hook. `local` returns this device's own app-wide setting, or
-    /// is nil on a device without one.
+    /// is nil on a device without one. The Mac (which has no setting of its
+    /// own and relies on the last value it saw) passes its protected ledger,
+    /// so editing the preferences plist cannot loosen "App default" groups.
     static func resolver(
-        defaults: UserDefaults,
+        defaults: any KeyValueLedger,
         local: (() -> CloudRuleLockdownPreference)? = nil
     ) -> (CloudAppDefaultPolicy?) -> CloudAppDefaultPolicy? {
         { incoming in

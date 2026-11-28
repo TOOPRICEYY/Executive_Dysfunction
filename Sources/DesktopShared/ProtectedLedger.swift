@@ -58,6 +58,7 @@ final class KeychainProtectedLedger: KeyValueLedger, @unchecked Sendable {
             if switchToFallbackIfUnavailable(status) {
                 return fallback.data(forKey: defaultName)
             }
+            noteTransientFailure(status)
             logger.error("ledger_read_failed key=\(defaultName, privacy: .public) status=\(status, privacy: .public)")
             // Unreadable state is treated as absent: no pause, no unlock progress.
             return nil
@@ -90,6 +91,7 @@ final class KeychainProtectedLedger: KeyValueLedger, @unchecked Sendable {
         } else if switchToFallbackIfUnavailable(status) {
             fallback.set(data, forKey: defaultName)
         } else {
+            noteTransientFailure(status)
             cache[defaultName] = nil
             logger.error("ledger_write_failed key=\(defaultName, privacy: .public) status=\(status, privacy: .public)")
         }
@@ -131,16 +133,48 @@ final class KeychainProtectedLedger: KeyValueLedger, @unchecked Sendable {
         return usesFallback
     }
 
+    private var journaledUnavailable = false
+
+    /// Missing entitlement (an unsigned development build) or no keychain at
+    /// all: fall back to the supplied defaults, journal it once, and let the
+    /// app refuse unlock progress while it lasts (`isUsingFallback`).
+    /// "Interaction not allowed" is different: the keychain is only locked
+    /// for now. It never switches to the editable plist; the read is treated
+    /// as absent (no pause, no unlock progress) and the write fails.
+    enum UnavailableKind: Equatable { case fallback, transient, other }
+
+    /// Which statuses move the ledger to the fallback (never a locked keychain).
+    static func classify(_ status: OSStatus) -> UnavailableKind {
+        switch status {
+        case errSecMissingEntitlement, errSecNotAvailable: .fallback
+        case errSecInteractionNotAllowed: .transient
+        default: .other
+        }
+    }
+
     private func switchToFallbackIfUnavailable(_ status: OSStatus) -> Bool {
-        // -34018: errSecMissingEntitlement. Also treat "not available" and
-        // "interaction not allowed" as a missing data-protection Keychain.
-        guard status == errSecMissingEntitlement
-                || status == errSecNotAvailable
-                || status == errSecInteractionNotAllowed else { return false }
+        // -34018: errSecMissingEntitlement.
+        guard Self.classify(status) == .fallback else { return false }
         usesFallback = true
         cache.removeAll()
         logger.fault("ledger_fallback_to_defaults status=\(status, privacy: .public) reason=data-protection-keychain-unavailable")
+        journalUnavailableOnce("fallback-to-preferences status=\(status)")
         return true
+    }
+
+    private func noteTransientFailure(_ status: OSStatus) {
+        guard Self.classify(status) == .transient else { return }
+        journalUnavailableOnce("keychain-locked status=\(status); state treated as absent, nothing written to preferences")
+    }
+
+    /// Called with `lock` held; the journal write happens off this lock so a
+    /// journal stored in this very ledger cannot deadlock.
+    private func journalUnavailableOnce(_ detail: String) {
+        guard !journaledUnavailable else { return }
+        journaledUnavailable = true
+        DispatchQueue.main.async {
+            TamperJournal.shared.record(.protectedLedgerUnavailable, detail: detail)
+        }
     }
 
     private func baseQuery(_ key: String) -> [String: Any] {
@@ -169,7 +203,7 @@ enum MacLockLedger {
         standard: UserDefaults = .standard,
         appGroup: UserDefaults? = UserDefaults(suiteName: DesktopEnforcementConstants.appGroupIdentifier)
     ) {
-        shared.migrate(keys: [pausesKey, backoffKey, sessionExitsKey], from: standard)
+        shared.migrate(keys: [pausesKey, backoffKey, sessionExitsKey, CloudAppDefaultRetention.lastKnownKey], from: standard)
         if let appGroup {
             shared.migrate(keys: [retreatUnlocksKey, ruleEditUnlocksKey], from: appGroup)
         }

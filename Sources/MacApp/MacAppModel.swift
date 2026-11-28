@@ -133,8 +133,9 @@ final class MacAppModel: ObservableObject {
         // The Mac has no app-wide setting of its own: it resolves "App
         // default" groups with the iPhone's published one, and keeps the last
         // value it saw when a document arrives without it.
-        store.appDefaultResolver = CloudAppDefaultRetention.resolver(defaults: .standard)
         MacLockLedger.migrateLegacyState()
+        // In the protected ledger (moved once from the old plist location).
+        store.appDefaultResolver = CloudAppDefaultRetention.resolver(defaults: MacLockLedger.shared)
         // A Mac that has already published a policy was enforcing every group
         // before per-device selection existed; it keeps them and skips setup.
         deviceRules = DeviceRuleSelectionStore.loadOrCreate(
@@ -593,7 +594,7 @@ final class MacAppModel: ObservableObject {
     }
 
     func submitRuleEditPassage(_ id: UUID, typed: String, expectedPolicy: DesktopLockdownPolicy, now: Date = ClockTamperGuard.shared.conservativeNow()) -> Bool {
-        guard !uiPreviewMode, ruleEditPolicy(id) == expectedPolicy,
+        guard !uiPreviewMode, ledgerAllowsUnlockProgress(), ruleEditPolicy(id) == expectedPolicy,
               let required = ruleEditPassage(id, now: now),
               DesktopRemovalGate.passageMatches(typed, requiredPassage: required) else { return false }
         switch ruleEditPhase(id, now: now) {
@@ -606,6 +607,15 @@ final class MacAppModel: ObservableObject {
         }
         persistRuleEditUnlocks()
         return true
+    }
+
+    /// Unlock progress is only recorded in the protected ledger. While it has
+    /// fallen back to the editable preferences plist (an unsigned build, no
+    /// data-protection keychain), no unlock can start or advance.
+    private func ledgerAllowsUnlockProgress() -> Bool {
+        guard MacLockLedger.shared.isUsingFallback else { return true }
+        errorMessage = "Holdfast cannot reach its protected lock storage on this Mac, so unlocks cannot start or advance right now. Locks stay in force."
+        return false
     }
 
     func cancelRuleEditUnlock(_ id: UUID) {
@@ -858,7 +868,7 @@ final class MacAppModel: ObservableObject {
     }
 
     func startRetreatUnlock(_ id: UUID, now: Date = ClockTamperGuard.shared.conservativeNow()) {
-        guard let policy = retreatChangePolicy(for: id),
+        guard ledgerAllowsUnlockProgress(), let policy = retreatChangePolicy(for: id),
               policy.requiresAuthorization,
               retreatUnlockPhase(for: id, now: now).isIdleOrCancelled
         else { return }
@@ -868,7 +878,7 @@ final class MacAppModel: ObservableObject {
     }
 
     func confirmRetreatUnlock(_ id: UUID, now: Date = ClockTamperGuard.shared.conservativeNow()) {
-        guard let policy = retreatChangePolicy(for: id),
+        guard ledgerAllowsUnlockProgress(), let policy = retreatChangePolicy(for: id),
               var process = retreatUnlockProcesses[id],
               case .confirmationDue = Lockdown.phase(
                 of: process,
@@ -1789,6 +1799,7 @@ final class MacAppModel: ObservableObject {
         guard let index = lockdownSessions.firstIndex(where: { $0.id == id }) else { return false }
         let session = lockdownSessions[index]
         guard DesktopLockdownSessionGate.passageMatches(passage, session: session) else { return false }
+        guard ledgerAllowsUnlockProgress() else { return false }
         let exitKey = MacLockLedger.sessionExitsKey
         let defaults: any KeyValueLedger = MacLockLedger.shared
         var exits = defaults.data(forKey: exitKey).flatMap {
