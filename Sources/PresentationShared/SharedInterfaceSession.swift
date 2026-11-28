@@ -1005,7 +1005,8 @@ final class SharedInterfaceSession: ObservableObject {
                 #if os(macOS)
                 guard let policy = model.ruleEditPolicy(id) else { throw SharedInterfaceError("No saved change policy.") }
                 if case .waiting = model.ruleEditPhase(id) { throw SharedInterfaceError("The unlock waiting period has not ended.") }
-                return try issue(title: "Unlock group changes", passage: DesktopRemovalGate.passage(wordCount: DesktopRuleEditUnlock.configuration(policy).passageWordCount, seed: id)) { [weak self] typed in
+                guard let passage = model.ruleEditPassage(id) else { throw SharedInterfaceError("No saved change policy.") }
+                return try issue(title: "Unlock group changes", passage: passage) { [weak self] typed in
                     guard let self else { throw SharedInterfaceError("The window was closed.") }
                     try ensure(model.submitRuleEditPassage(id, typed: typed, expectedPolicy: policy))
                 }

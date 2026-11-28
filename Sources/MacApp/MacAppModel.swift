@@ -36,6 +36,8 @@ final class MacAppModel: ObservableObject {
     @Published private var lockdownSessions: [DesktopLockdownSession] = []
     private var retreatUnlockProcesses: [UUID: UnlockProcess] = [:]
     private var ruleEditUnlocks: [UUID: DesktopRuleEditUnlock] = [:]
+    /// Seeds for unlock requests shown but not yet started; see `ruleEditPassage`.
+    private var pendingRuleEditSeeds: [UUID: UUID] = [:]
     /// Guards against republishing identical content, which restarts the
     /// provider for no benefit. See `publishDesktopPolicy`.
     private var lastPublishedPolicy: DesktopEnforcementPolicy?
@@ -464,13 +466,23 @@ final class MacAppModel: ObservableObject {
         return ruleEditUnlocks[id]?.phase(for: policy, at: now) ?? .idle
     }
 
+    /// The passage this group's current unlock request asks for: new for each
+    /// request, the same for every checkpoint within one.
+    func ruleEditPassage(_ id: UUID, now: Date = ClockTamperGuard.shared.conservativeNow()) -> String? {
+        guard let policy = ruleEditPolicy(id) else { return nil }
+        let seed = DesktopRuleEditUnlock.passageSeed(ruleID: id, unlock: ruleEditUnlocks[id],
+            phase: ruleEditPhase(id, now: now), pending: &pendingRuleEditSeeds)
+        return DesktopRemovalGate.passage(wordCount: DesktopRuleEditUnlock.configuration(policy).passageWordCount, seed: seed)
+    }
+
     func submitRuleEditPassage(_ id: UUID, typed: String, expectedPolicy: DesktopLockdownPolicy, now: Date = ClockTamperGuard.shared.conservativeNow()) -> Bool {
-        guard !uiPreviewMode, ruleEditPolicy(id) == expectedPolicy else { return false }
-        let config = DesktopRuleEditUnlock.configuration(expectedPolicy)
-        guard DesktopRemovalGate.passageMatches(typed, requiredPassage: DesktopRemovalGate.passage(wordCount: config.passageWordCount, seed: id)) else { return false }
+        guard !uiPreviewMode, ruleEditPolicy(id) == expectedPolicy,
+              let required = ruleEditPassage(id, now: now),
+              DesktopRemovalGate.passageMatches(typed, requiredPassage: required) else { return false }
         switch ruleEditPhase(id, now: now) {
         case .idle, .cancelled:
-            ruleEditUnlocks[id] = DesktopRuleEditUnlock(policy: expectedPolicy, process: UnlockProcess(startedAt: now))
+            ruleEditUnlocks[id] = DesktopRuleEditUnlock(policy: expectedPolicy, process: UnlockProcess(startedAt: now),
+                passageSeed: pendingRuleEditSeeds.removeValue(forKey: id))
         case .confirmationDue:
             ruleEditUnlocks[id]?.process.confirmedAt.append(now)
         default: return false
@@ -481,6 +493,7 @@ final class MacAppModel: ObservableObject {
 
     func cancelRuleEditUnlock(_ id: UUID) {
         ruleEditUnlocks[id] = nil
+        pendingRuleEditSeeds[id] = nil
         persistRuleEditUnlocks()
     }
 

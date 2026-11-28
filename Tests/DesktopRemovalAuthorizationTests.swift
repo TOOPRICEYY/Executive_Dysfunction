@@ -310,4 +310,32 @@ final class DesktopRemovalAuthorizationTests: XCTestCase {
         store.clear()
         XCTAssertNil(store.load())
     }
+
+    // Audit round 1, finding 8: each group-unlock request gets its own
+    // passage, stable for the life of that request.
+    func testGroupUnlockPassageIsFreshPerRequestAndStableWithinOne() throws {
+        let ruleID = UUID()
+        let policy = DesktopLockdownPolicy(severity: "repeatedConfirmations", unlockDelayDays: 2, passageWordCount: 40,
+            confirmationWindowHours: 24, editWindowHours: 24, allowsTimeExtensions: false, maximumTimeExtensionHours: 1)
+        var pending: [UUID: UUID] = [:]
+        let first = DesktopRuleEditUnlock.passageSeed(ruleID: ruleID, unlock: nil, phase: .idle, pending: &pending)
+        XCTAssertNotEqual(first, ruleID, "The passage is no longer the group's fixed one")
+        // Asking again before starting shows the same passage.
+        XCTAssertEqual(DesktopRuleEditUnlock.passageSeed(ruleID: ruleID, unlock: nil, phase: .idle, pending: &pending), first)
+        // The request starts and keeps that seed through its checkpoints.
+        let started = DesktopRuleEditUnlock(policy: policy, process: UnlockProcess(startedAt: Date()),
+            passageSeed: try XCTUnwrap(pending.removeValue(forKey: ruleID)))
+        XCTAssertEqual(DesktopRuleEditUnlock.passageSeed(ruleID: ruleID, unlock: started,
+            phase: .confirmationDue(unlocksAt: Date(), deadline: Date(), checkpoint: 1, total: 2), pending: &pending), first)
+        // Once it ends, the next request has a different passage.
+        let next = DesktopRuleEditUnlock.passageSeed(ruleID: ruleID, unlock: started, phase: .idle, pending: &pending)
+        XCTAssertNotEqual(next, first)
+        XCTAssertNotEqual(DesktopRemovalGate.passage(wordCount: 40, seed: next), DesktopRemovalGate.passage(wordCount: 40, seed: first))
+        // A record from before seeds existed keeps its old passage until it ends.
+        let legacy = DesktopRuleEditUnlock(policy: policy, process: UnlockProcess(startedAt: Date()))
+        XCTAssertEqual(DesktopRuleEditUnlock.passageSeed(ruleID: ruleID, unlock: legacy,
+            phase: .waiting(unlocksAt: Date(), nextConfirmationAt: nil), pending: &pending), ruleID)
+        let decoded = try JSONDecoder().decode(DesktopRuleEditUnlock.self, from: JSONEncoder().encode(legacy))
+        XCTAssertNil(decoded.passageSeed)
+    }
 }
