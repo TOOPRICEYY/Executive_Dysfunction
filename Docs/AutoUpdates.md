@@ -1,0 +1,442 @@
+# Auto-updates (Mac: Sparkle 2, Windows: WinSparkle)
+
+Holdfast exists to make its own user's locks hard to escape, so the updater is
+treated as part of the attack surface, not as plumbing. This document covers
+setup, the release flow on each platform, and the lock-safety analysis. The
+analysis ends with the risks that remain, stated plainly.
+
+## What is where
+
+| Piece | Location |
+|---|---|
+| Sparkle package (exact `2.10.1`, SwiftPM) | `project.yml` → `packages`, `HoldfastMac` dependency |
+| Sparkle Info.plist keys | `Config/Mac-Info.plist` (merged into the generated Info.plist) |
+| Mac feed URL | `HOLDFAST_SPARKLE_FEED_URL` in `project.yml` (`HoldfastMac` settings) |
+| Public EdDSA key (both platforms) | `Config/SparklePublicEDKey.txt` |
+| Sandbox mach-lookup exceptions | `Config/Mac.entitlements`, `Config/MacDevelopment.entitlements` |
+| Updater controller and menu item | `Sources/MacApp/MacSoftwareUpdater.swift`, `HoldfastMacApp.swift` |
+| Mac build, sign, notarize | `Scripts/release-mac-developer-id.zsh` |
+| Mac appcast and upload | `Scripts/publish-mac-update.zsh` |
+| WinSparkle (exact `0.9.4`, SHA-256 pinned) | `Platform/Windows/ui/CMakeLists.txt` |
+| Windows feed URL | `HOLDFAST_UPDATE_FEED_URL` in `Platform/Windows/ui/CMakeLists.txt` |
+| WinSparkle wiring | `Platform/Windows/ui/HoldfastUI.cpp` |
+| Elevated update applier | `Platform/Windows/scripts/Install-Update.ps1` |
+| Windows update zip | `Platform/Windows/scripts/New-UpdatePackage.ps1` |
+| Windows appcast and upload (runs on the Mac) | `Scripts/publish-windows-update.zsh` |
+
+`Holdfast.xcodeproj` is committed and generated from `project.yml`. The
+Sparkle changes were made in both places by hand, mirroring XcodeGen's output,
+so `xcodegen generate` should reproduce them. If XcodeGen's output differs
+(ordering or IDs), commit the regenerated project. After Xcode first resolves
+the package, commit
+`Holdfast.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`
+too. Its pinned revision for `2.10.1` should be
+`git ls-remote https://github.com/sparkle-project/Sparkle refs/tags/2.10.1`.
+
+## Hosting and feed URLs
+
+Updates are hosted on GitHub Releases in this repository:
+
+- **Feeds** live on one fixed release tagged `update-feed`:
+  - Mac: `https://github.com/TOOPRICEYY/Executive_Dysfunction/releases/download/update-feed/appcast-mac.xml`
+  - Windows: `https://github.com/TOOPRICEYY/Executive_Dysfunction/releases/download/update-feed/appcast-windows.xml`
+- **Packages** live on one release per build: `mac-<version>-<build>` and
+  `windows-<version>-<build>`.
+
+A fixed tag is used instead of `releases/latest/download/...` because "latest"
+would jump between the Mac and Windows releases. The repository (or at least
+its releases) must be **publicly readable**: Sparkle and WinSparkle send no
+credentials. If the repository is private, host the two feeds and the zips on
+any HTTPS static host instead. Then change the URL values below and set
+`HOLDFAST_UPDATE_REPO`/`--download-url-prefix` accordingly.
+
+Each platform has **one** feed value. Change it there and nowhere else:
+
+- Mac: `HOLDFAST_SPARKLE_FEED_URL` in `project.yml` (and in the generated
+  project). `publish-mac-update.zsh` reads it back from the built app.
+- Windows: `HOLDFAST_UPDATE_FEED_URL` in `Platform/Windows/ui/CMakeLists.txt`
+  (a CMake cache value). `publish-windows-update.zsh` assumes the same default;
+  override it with `HOLDFAST_WINDOWS_FEED_URL` if you change it.
+
+Both builds refuse a non-HTTPS feed.
+
+Changing a feed URL only affects builds made after the change. Installed
+copies keep polling the old URL, so keep the old one serving until everyone
+has updated.
+
+## One-time key setup (Gabriel, on the release Mac)
+
+Both apps verify updates with **one ed25519 key pair**. WinSparkle accepts
+Sparkle's signature format.
+
+1. Build the Mac app once (any configuration) so SwiftPM downloads Sparkle. Its
+   tools are then in
+   `build/mac-release/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin/`
+   (or under Xcode's DerivedData: `SourcePackages/artifacts/sparkle/Sparkle/bin/`).
+2. Run `generate_keys` from that folder. It stores the **private key in your
+   login Keychain** (item "Private key for signing Sparkle updates", account
+   `ed25519`) and prints the public key.
+3. Paste the public key, a 44-character base64 string, into
+   `Config/SparklePublicEDKey.txt` in place of
+   `HOLDFAST_SPARKLE_PUBLIC_KEY_NOT_SET`. Commit that file. The public key is
+   not secret.
+4. **Back up the private key** right away:
+   `generate_keys -x ~/Desktop/holdfast-sparkle-private-key`. Move that file
+   into an encrypted store, such as a password manager or an encrypted disk
+   image, and then delete it from the Desktop. Use `generate_keys -f <file>` to
+   import it on another Mac.
+5. **Never commit the private key** or put it anywhere inside this repository.
+   `.gitignore` blocks the obvious names, but don't rely on that. To sign from a
+   file instead of the Keychain, set `HOLDFAST_SPARKLE_ED_KEY_FILE` to a path
+   *outside* the repository with mode `600`. Both publish scripts refuse other
+   locations and permissions.
+
+If the private key is lost, installed Macs can only move to a new key through
+an update that is a **Developer ID-signed, notarized DMG** signed with the new
+key. That is Sparkle's key rotation, and `SUVerifyUpdateBeforeExtraction`
+limits it to DMGs. Because the feed must also be signed (`SURequireSignedFeed`),
+Sparkle ignores new items until `SUSignedFeedFailureExpirationInterval` (20
+days by default) has passed. Windows has no rotation path: a lost key means
+reinstalling by hand with `Install.ps1`.
+
+Until the key is set:
+
+- The release script **fails** before building.
+- `cmake -DHOLDFAST_REQUIRE_UPDATE_KEY=ON` (`Build.ps1 -ReleaseUpdates`)
+  **fails**.
+- Debug and development builds run with the updater **switched off**. The menu
+  item is disabled, and no unsigned check is ever made.
+
+## Cutting a Mac release
+
+1. Bump `CURRENT_PROJECT_VERSION` (and `MARKETING_VERSION` if needed) in
+   `project.yml`, then regenerate or edit the project. The build number must be
+   higher than every build already in the feed. The app and the web filter share
+   it, which is what makes macOS replace the system extension.
+2. Run `Scripts/release-mac-developer-id.zsh`. On top of what it already did,
+   it now:
+   - refuses the placeholder key and passes the real key to `xcodebuild`
+     (`HOLDFAST_SPARKLE_PUBLIC_ED_KEY=...`);
+   - checks the built Info.plist for the key, an HTTPS `SUFeedURL`,
+     `SUEnableInstallerLauncherService`, `SUVerifyUpdateBeforeExtraction` and
+     `SURequireSignedFeed`, and that the app and filter builds match;
+   - removes Sparkle's unused `Downloader.xpc`, then re-signs
+     `Installer.xpc`, `Autoupdate`, `Updater.app` and `Sparkle.framework`
+     inside out with the Developer ID identity, `--options runtime
+     --timestamp`, without `--deep`. That follows Sparkle's sandboxing and
+     code-signing guide. All of this happens before the filter and the app are
+     signed;
+   - checks that the signed app carries the `-spks`/`-spki` mach-lookup
+     entitlements.
+
+   Output: `build/mac-release/Holdfast-<version>-<build>.zip` (notarized and
+   stapled).
+3. Run `Scripts/publish-mac-update.zsh build/mac-release/Holdfast-<v>-<b>.zip
+   [--notes notes.html] [--upload]`. It:
+   - checks the app's signature, Gatekeeper acceptance, stapled ticket and key;
+   - fetches the published `appcast-mac.xml`, and refuses to continue on any
+     error other than "no feed yet";
+   - refuses a build that is not strictly newer than the feed;
+   - runs Sparkle's `generate_appcast`. That EdDSA-signs the zip and signs the
+     feed itself, because the app sets `SURequireSignedFeed`. Delta updates are
+     off;
+   - verifies the feed signature;
+   - with `--upload` (gh CLI), creates release `mac-<v>-<b>` with the zip
+     **first**, then replaces `appcast-mac.xml` on `update-feed`.
+4. If the release changed `BlockPageServer`, also tell yourself in the release
+   notes to run `sudo /bin/bash Scripts/update-block-page-helper.sh`. Sparkle
+   replaces the app bundle only. The root-owned LaunchDaemon copy of the helper
+   is not touched, so it keeps running the old build until you update it.
+
+## Cutting a Windows release
+
+1. In the Windows build environment (UTM guest), run
+   `scripts\Build.ps1 -Architecture ARM64 -SharedUI -BuildNumber <n> -ReleaseUpdates`
+   (and `x64` if you ship it). `<n>` must be higher than the feed's latest
+   Windows build. Windows numbers its builds independently of the Mac.
+   `Build-SharedUI-UTM.zsh` now also copies `Config/SparklePublicEDKey.txt`
+   into the guest, but it calls `Build.ps1` without these two options. Run them
+   by hand in the guest for a release.
+   - CMake downloads `WinSparkle-0.9.4.zip` and checks it against
+     `SHA256=6037df37fc263bd1650a1c4949681a9d40ffe991d01f35892a406cb5d103c976`.
+     That hash was taken from the GitHub release download on 2026-11-28.
+     Cross-check it yourself once before the first release.
+   - The package gains `WinSparkle.dll`, `version.json`,
+     `scripts\Install-Update.ps1` and `licenses\WinSparkle-COPYING.txt`.
+2. Run `scripts\New-UpdatePackage.ps1 -Architecture ARM64`. It produces
+   `updates\Holdfast-Windows-ARM64-<version>-<build>.zip`.
+3. Copy the zip(s) to the Mac and run
+   `Scripts/publish-windows-update.zsh Holdfast-Windows-ARM64-...zip [...x64...zip] [--notes notes.html] [--upload]`.
+   It:
+   - checks the package's contents and that `version.json` matches the file
+     name;
+   - checks that `HoldfastUI.exe` embeds the same public key;
+   - refuses non-increasing builds;
+   - signs each zip with Sparkle's `sign_update` (Keychain or
+     `HOLDFAST_SPARKLE_ED_KEY_FILE`) and verifies the signature;
+   - writes `appcast-windows.xml` with one enclosure per architecture
+     (`sparkle:os="windows-arm64"`/`"windows-x64"`) and checks it with
+     `xmllint`;
+   - with `--upload`, puts the zips on `windows-<v>-<b>` first, then the feed on
+     `update-feed`.
+
+   WinSparkle also ships `winsparkle-tool.exe`, which can sign on Windows. It
+   is not used here, so the private key never has to leave the Mac.
+4. The **first** WinSparkle-capable build has to be installed by hand with
+   `Install.ps1`. Older installs have no updater and no installed
+   `Install-Update.ps1`.
+
+## How an update is applied
+
+**Mac.**
+1. Sparkle checks once a day (`SUEnableAutomaticChecks`, 86400 s), or when
+   you choose **Holdfast Preferences → Check for Updates…**.
+2. The feed must be signed, and the archive's EdDSA signature is checked
+   *before* extraction.
+3. Sparkle 2's installer also requires the new app's Developer ID team to
+   match.
+4. Installation runs through the Installer XPC service, because the app is
+   sandboxed.
+5. Sparkle quits the app, replaces `/Applications/Holdfast.app` and relaunches
+   it.
+6. The relaunched app runs its normal `reassert()`, which submits an
+   `OSSystemExtensionRequest` activation. The delegate already answers
+   `.replace`, so macOS swaps in the new web filter build. The existing
+   exact-build verification then runs before the filter preference is enabled
+   again.
+
+**Windows.**
+1. WinSparkle checks daily, or when you choose **Check for updates…** in the
+   window's system menu (Alt+Space, or right-click the title bar).
+2. It downloads the zip and verifies its EdDSA signature.
+3. It calls Holdfast's installer callback. The callback accepts only `.zip`
+   files and starts the **installed**
+   `%ProgramFiles%\Holdfast\scripts\Install-Update.ps1` through UAC
+   (`runas`). The UI then closes.
+4. `Install-Update.ps1` copies the archive into a SYSTEM/Administrators-only
+   `%ProgramData%\Holdfast\update-staging`, expands it and refuses reparse
+   points.
+5. It refuses a package whose own `version.json` build is not higher than the
+   installed one.
+6. It runs the package's `Install.ps1`, the same upgrade path as a manual
+   install, which preserves `policy.bin` and saved intent.
+7. It always restarts `HoldfastEnforcement` if it is not running at the end,
+   then reopens the UI unelevated.
+
+## Lock-safety analysis
+
+### Mac
+
+**Quitting for an update is no worse than Quit.** Today the app installs no
+termination handler. Quitting during a lock simply exits. The content filter
+is a system extension that keeps enforcing without the app. Sparkle's quit is
+the same quit. "Install on quit" (when the user enables automatic installs in
+Sparkle's prompt) is the same again. No new setting was added. The only
+user-facing choices are Sparkle's standard "Skip / Remind me later /
+Automatically install", and none of them touch enforcement.
+
+**The one quit that *is* worse is now postponed.** In the existing design,
+quitting during an in-flight filter activation leaves an "interrupted
+activation" record. The next launch then keeps blocking disabled until a
+restart or a proven reset (`hasPersistedActivationAttempt`,
+`MacFilterActivationSafety`). So `MacSoftwareUpdater` implements
+`updater(_:shouldPostponeRelaunchForUpdate:untilInvokingBlock:)`. While
+`isProviderStartupTransitionInProgress`, `isResettingEnforcement` or
+`isRemoving` is true, "Install and Relaunch" waits and re-checks every second.
+It continues only once enforcement has settled. This is strictly an
+improvement on a manual Cmd-Q at the same moment, which this change does not
+alter.
+
+**State and settings survive.** Sparkle replaces only the app bundle. Lock
+state, rules, ledgers and keychain items live elsewhere, and none of it is
+touched:
+
+- the sandbox container's `UserDefaults`;
+- the app group `group.com.GabrielPrice.ExecutiveDysfunction`;
+- the keychain access groups;
+- iCloud key-value storage;
+- the root-owned block page helper.
+
+The bundle ID, team and entitlements stay the same, so the new build opens the
+same containers.
+
+**System extension replacement.** No enforcement logic was changed. The
+relaunch reuses the existing launch path. Every launch already:
+
+1. saves the filter preference **disabled**;
+2. submits activation (`.replace`);
+3. proves the exact new build is `enabled` through a properties request;
+4. prepares DNS guards;
+5. re-enables the preference;
+6. waits for a matching ready heartbeat.
+
+What that means for an update:
+
+- *While the old app is quitting and the new one launches*, the old system
+  extension and its enabled preference keep enforcing. Replacing the app on
+  disk does not touch the copy under `/Library/SystemExtensions`.
+- *During the relaunch* there is the same brief window of disabled web
+  filtering that every app launch already has. It lasts from step 1 to step 5,
+  usually seconds. An update causes one such window, exactly like quitting and
+  reopening the app. Only the web filter is affected.
+- **If the replacement fails, the old extension does *not* keep enforcing.**
+  The existing failure path (`request(_:didFailWithError:)`,
+  `action == "activation"`) calls `disableBlockingForSafety`. That removes the
+  filter preference and latches blocking off until a restart. Blocking then
+  stays disabled until it is explicitly re-enabled, because the
+  `blockingDisabledKey` is persisted. If macOS never confirms the new build,
+  the 60 s evidence deadline leaves the preference disabled with a recovery
+  warning. A later launch retries.
+
+  This is deliberate, availability-first behaviour. It guards against a
+  provider-less filter taking the whole network down, and the exact-build
+  authorization (`MacFilterActivationAuthorization`) cannot accept the old
+  build once the app is new. Keeping the old extension enforcing would mean
+  changing that design, which was out of scope. **This requirement is not
+  met.**
+
+  What the release tooling does about it: it makes replacement failure
+  unlikely for a *well-formed* release. It checks that the app and filter
+  builds match, the signature, the entitlements, notarization and stapling,
+  and that the build increases. It cannot stop the key holder from shipping a
+  broken build on purpose. See the shared risks below.
+
+**No downgrades or tampering.**
+- The feed is HTTPS-only. Both scripts refuse anything else, and Sparkle
+  rejects plain-HTTP feeds under ATS.
+- The appcast must be EdDSA-signed (`SURequireSignedFeed`).
+- Archives are verified before extraction (`SUVerifyUpdateBeforeExtraction`).
+- The new bundle must be Developer ID-signed by the same team.
+- Sparkle only offers a higher `CFBundleVersion`. No downgrade or alternate
+  feed option is enabled, and no setting can enable one. `SUFeedURL` is
+  compiled into the signed Info.plist. Sparkle would let a
+  `defaults write … SUFeedURL` override it, so `MacSoftwareUpdater` clears that
+  default and returns the Info.plist value from `feedURLString(for:)`. A
+  redirected feed would fail the signature checks anyway. Sparkle reads the
+  security keys (`SUPublicEDKey`, `SUVerifyUpdateBeforeExtraction`,
+  `SURequireSignedFeed`) from the Info.plist only, never from user defaults.
+  Channels are not used. `SUEnableJavaScript` and system profiling are off.
+
+### Windows
+
+- **The service is the enforcement, not the UI.** Closing `HoldfastUI` for an
+  update changes nothing. The UI's can-shutdown callback always returns yes,
+  just as closing the window already does.
+- **Non-enforcement window.** `Install.ps1` stops `HoldfastEnforcement`. Its WFP
+  filters are in a dynamic session, so they disappear with it. It then copies
+  binaries, runs `--recover` and starts the service again. It waits up to 10 s
+  for the service to acknowledge its policy, so the gap is normally a few
+  seconds. That is unchanged from a manual upgrade, because restructuring the
+  shared installer was out of scope. `Install-Update.ps1` does everything it
+  can *before* that point: staging, signature and version checks, and waiting
+  for the UI. Afterwards it always restarts the service if an install failed
+  part way. The service is also `Automatic`, so a reboot restarts it.
+- **Elevation.** The update runs only through UAC. A standard user cannot apply
+  an update, or do anything else with `Install-Update.ps1`, without an
+  administrator's credentials. The script never uninstalls and never calls
+  `Uninstall.ps1`. `Install.ps1` already preserves `policy.bin` on upgrades.
+  Installing now also copies the package's `scripts` folder into
+  `%ProgramFiles%\Holdfast\scripts`. That folder is admin-owned and readable by
+  users, and it includes `Uninstall.ps1`, which still requires administrator
+  rights exactly as before.
+- **Downgrades.** WinSparkle verifies the EdDSA signature and offers only a
+  higher feed version. It does **not** verify signed feeds, so someone who can
+  edit the feed could relabel an older, genuinely signed zip as a newer one.
+  `Install-Update.ps1` closes that gap by comparing the build inside the signed
+  package's `version.json` with the installed `version.json`. It refuses
+  anything not strictly newer.
+- **Verify-then-use gap.** WinSparkle verifies the download in the user's
+  writable temp folder. `Install-Update.ps1` copies it into admin-only staging
+  immediately, but a local user could in principle swap the file in between.
+  Using the swapped file still needs the UAC consent of an administrator, who
+  could run any installer anyway. Signing the binaries with Authenticode and
+  checking that in `Install-Update.ps1` would close the gap. It is not done
+  because the Windows build is not Authenticode-signed today.
+- **What the user can change.** WinSparkle keeps its settings (automatic checks,
+  skipped versions) in `HKCU\Software\Holdfast\Holdfast\WinSparkle`. The app
+  forces automatic checks back on at every launch. None of these settings
+  affect enforcement. The feed URL and public key are compiled in.
+
+### Shared risks that remain
+
+1. **Mac replacement failure fails open.** Covered above. This is the main gap
+   against the brief. Fixing it means teaching the activation path to
+   recognise "replacement of an enabled older build failed" and to keep, or
+   restore, the old provider's enabled preference. That touches the exact-build
+   authorization and needs its own tests and live validation.
+2. **The key holder is the adversary.** The person bound by Holdfast holds the
+   EdDSA key, the Developer ID identity and the source. The update channel makes
+   shipping a weakened build to their own machines more convenient, but no
+   cheaper in principle than path 7 in `MacAdministratorHardening.md` (rebuild
+   from source). An update still has to pass notarization, and it shows up in
+   the public release history. To raise the cost, keep the exported private key
+   with someone else and remove it from the release Mac's Keychain between
+   releases.
+3. **Every update relaunch costs one short web-filter gap** on the Mac, and one
+   service-stop gap on Windows. The gaps are bounded and not under the user's
+   control, but they are real.
+4. **The block page helper is not updated by Sparkle.** It keeps running the old
+   build until `update-block-page-helper.sh` is run. That never weakens
+   enforcement, but versions can drift apart.
+5. **Hosting.** If the repository is private or the `update-feed` release is
+   deleted, updates silently stop. Locks are unaffected.
+
+### Decisions worth revisiting
+
+- **Automatic checks are on without asking** (`SUEnableAutomaticChecks`, daily).
+  Automatic *installation* is left at Sparkle's default: off, with the user able
+  to opt in from the update prompt.
+- **`Downloader.xpc` is removed** at signing time, because the app already has
+  `com.apple.security.network.client`.
+- **Delta updates are off** (`--maximum-deltas 0`), to keep the release folder
+  and its failure modes simple.
+- **`SUSignedFeedFailureExpirationInterval` is left at its default** (20 days),
+  so that key rotation remains possible. Setting it to `0` would make signed
+  feeds absolute, at the cost of no recovery if the key is lost.
+- **Windows "Check for updates…" lives in the system menu**, because the UI
+  window is otherwise entirely `SharedUI`. Adding a SharedUI entry would mean a
+  new host command.
+- **Windows update packages are zips** applied by `Install-Update.ps1`, not an
+  MSI or EXE installer, so they reuse the existing, reviewed `Install.ps1`.
+
+## Verifying the Mac build
+
+From the repository root on the Mac:
+
+```zsh
+# Optional: confirm the hand-edited project matches XcodeGen's output.
+xcodegen generate && git diff --stat Holdfast.xcodeproj
+
+xcodebuild -resolvePackageDependencies -project Holdfast.xcodeproj -scheme HoldfastMac
+(cd SharedUI && npm run build)
+
+# Debug build (updater present but switched off: placeholder key).
+xcodebuild -project Holdfast.xcodeproj -scheme HoldfastMac -configuration Debug \
+  -destination 'generic/platform=macOS' build
+
+# Release build exactly as the release script does it, with a throwaway key.
+xcodebuild -project Holdfast.xcodeproj -scheme HoldfastMac -configuration Release \
+  -destination 'generic/platform=macOS' -derivedDataPath build/mac-release/DerivedData \
+  CODE_SIGNING_ALLOWED=NO HOLDFAST_SPARKLE_PUBLIC_ED_KEY=pfIShU4dEXqPd5ObYNfDBiQWcXozk7estwzTnF9BamQ= build
+APP=build/mac-release/DerivedData/Build/Products/Release/Holdfast.app
+/usr/libexec/PlistBuddy -c Print "$APP/Contents/Info.plist" | grep -E 'SU[A-Za-z]+'
+ls "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices"
+
+# Desktop unit tests (they do not build the app).
+xcodebuild test -project Holdfast.xcodeproj -scheme DesktopEnforcementTests -destination 'platform=macOS'
+
+# The release script must refuse while Config/SparklePublicEDKey.txt is the placeholder.
+Scripts/release-mac-developer-id.zsh --skip-notarize
+```
+
+The throwaway key above is Sparkle's documentation example. Never ship a build
+made with it. To test an update end to end:
+
+1. Install build N.
+2. Publish build N+1 to a test feed by overriding `HOLDFAST_SPARKLE_FEED_URL`
+   for both builds.
+3. While a lock is active, choose **Check for Updates…** and install.
+4. Confirm in the diagnostics that the filter reports provider build N+1 and
+   that blocking resumes without re-enabling anything.
+5. Also try installing while the status is "activating", to see the relaunch
+   postponement.

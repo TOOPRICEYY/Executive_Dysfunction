@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct HoldfastMacApp: App {
     @StateObject private var model: MacAppModel
+    @StateObject private var updater: MacSoftwareUpdater
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(MacInterfaceTheme.storageKey) private var storedTheme = MacInterfaceTheme.light.rawValue
     @AppStorage(MacHighlightColor.storageKey) private var storedHighlight = MacHighlightColor.defaultValue.rawValue
@@ -14,8 +15,12 @@ struct HoldfastMacApp: App {
         if CommandLine.arguments.contains(MacEnforcementSafetyStateReporter.argument) {
             MacEnforcementSafetyStateReporter.reportAndExit()
         }
-        _model = StateObject(wrappedValue: MacAppModel(
+        let model = MacAppModel(
             uiPreviewMode: CommandLine.arguments.contains("--ui-preview")
+        )
+        _model = StateObject(wrappedValue: model)
+        _updater = StateObject(wrappedValue: MacSoftwareUpdater(
+            enforcement: model.isUIPreviewMode ? nil : model.enforcement
         ))
     }
 
@@ -32,6 +37,9 @@ struct HoldfastMacApp: App {
                 }
         }
         .defaultSize(width: 1320, height: 840)
+        .commands {
+            CommandGroup(after: .appInfo) { MacCheckForUpdatesCommand(updater: updater) }
+        }
         WindowGroup("Bypass history", id: "bypass-history", for: String.self) { $selection in
             BypassHistoryDetailView(groups: model.rules.map { .init(id: $0.id, name: $0.name) },
                 defaults: .standard, initialGroupID: selection.flatMap(UUID.init(uuidString:)),

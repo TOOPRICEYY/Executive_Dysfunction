@@ -16,6 +16,13 @@ settings:
     CURRENT_PROJECT_VERSION: 114
     MARKETING_VERSION: 0.1.0
 
+# Sparkle 2 for the Mac app's auto-updates (Docs/AutoUpdates.md). Pinned to an
+# exact version; bump deliberately and re-read Sparkle's changelog.
+packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.10.1
+
 schemes:
   Holdfast:
     build:
@@ -132,6 +139,14 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: Holdfast Preferences
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
         TARGETED_DEVICE_FAMILY: ""
+        # Sparkle keys only; merged with the generated Info.plist.
+        INFOPLIST_FILE: Config/Mac-Info.plist
+        # The one Mac appcast URL (HTTPS only). Docs/AutoUpdates.md.
+        HOLDFAST_SPARKLE_FEED_URL: https://github.com/TOOPRICEYY/Executive_Dysfunction/releases/download/update-feed/appcast-mac.xml
+        # Placeholder on purpose: the release script substitutes the key from
+        # Config/SparklePublicEDKey.txt and refuses to build while it is unset.
+        # With the placeholder the app runs with the updater switched off.
+        HOLDFAST_SPARKLE_PUBLIC_ED_KEY: HOLDFAST_SPARKLE_PUBLIC_KEY_NOT_SET
       configs:
         Debug:
           CODE_SIGN_ENTITLEMENTS: Config/MacDevelopment.entitlements
@@ -142,6 +157,7 @@ targets:
         embed: true
       - target: BlockPageServer
         embed: false
+      - package: Sparkle
       - sdk: NetworkExtension.framework
       - sdk: SystemExtensions.framework
     postBuildScripts:

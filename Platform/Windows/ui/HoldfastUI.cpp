@@ -11,6 +11,10 @@
 #include <string>
 #include <thread>
 #include "WorkspaceClient.h"
+#ifdef HOLDFAST_AUTO_UPDATE
+#include <winsparkle.h>
+#include "HoldfastUpdateConfig.h"
+#endif
 
 using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
@@ -179,7 +183,65 @@ void Attach(ICoreWebView2Controller* created) {
     }).Get(), &token);
     webview->Navigate(origin);
 }
+#ifdef HOLDFAST_AUTO_UPDATE
+// WinSparkle (Docs/AutoUpdates.md). This process holds no enforcement state:
+// the service enforces whether or not the UI runs, so the UI may always close
+// for an update. The update itself is applied by the installed, admin-owned
+// scripts\Install-Update.ps1, elevated through UAC; a standard user cannot
+// run it without an administrator's credentials.
+constexpr UINT checkForUpdatesCommand = 0x1F10; // system-menu IDs: below 0xF000, low 4 bits clear
+bool updaterStarted = false;
+int __cdecl UpdaterCanShutdown() { return 1; }
+void __cdecl UpdaterShutdownRequest() { if (mainWindow) PostMessageW(mainWindow, WM_CLOSE, 0, 0); }
+// Called by WinSparkle only after the download's EdDSA signature verified.
+int __cdecl UpdaterRunInstaller(const wchar_t* downloaded) {
+    try {
+        const fs::path archive(downloaded ? downloaded : L"");
+        if (_wcsicmp(archive.extension().c_str(), L".zip") != 0) return WINSPARKLE_RETURN_ERROR;
+        const auto script = executableDirectory / L"scripts" / L"Install-Update.ps1";
+        if (!fs::is_regular_file(script)) return WINSPARKLE_RETURN_ERROR;
+        wchar_t system[MAX_PATH]{};
+        if (!GetSystemDirectoryW(system, MAX_PATH)) return WINSPARKLE_RETURN_ERROR;
+        const auto powershell = fs::path(system) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+        const std::wstring parameters = L"-NoProfile -ExecutionPolicy Bypass -File \"" + script.wstring()
+            + L"\" -Archive \"" + archive.wstring() + L"\"";
+        SHELLEXECUTEINFOW launch{};
+        launch.cbSize = sizeof(launch);
+        launch.fMask = SEE_MASK_NOASYNC;
+        launch.lpVerb = L"runas";
+        launch.lpFile = powershell.c_str();
+        launch.lpParameters = parameters.c_str();
+        launch.nShow = SW_SHOWNORMAL;
+        return ShellExecuteExW(&launch) ? 1 : WINSPARKLE_RETURN_ERROR;
+    } catch (...) { return WINSPARKLE_RETURN_ERROR; }
+}
+void StartUpdater() {
+    // Without a configured public key the build never checks: unsigned updates are never accepted.
+    if (smokeTest || HOLDFAST_UPDATE_PUBLIC_KEY[0] == '\0') return;
+    win_sparkle_set_appcast_url(HOLDFAST_UPDATE_FEED_URL);
+    if (!win_sparkle_set_eddsa_public_key(HOLDFAST_UPDATE_PUBLIC_KEY)) return;
+    win_sparkle_set_app_details(L"Holdfast", L"Holdfast", HOLDFAST_VERSION_W);
+    win_sparkle_set_app_build_version(HOLDFAST_BUILD_W);
+    win_sparkle_set_automatic_check_for_updates(1);
+    win_sparkle_set_update_check_interval(86400);
+    win_sparkle_set_can_shutdown_callback(UpdaterCanShutdown);
+    win_sparkle_set_shutdown_request_callback(UpdaterShutdownRequest);
+    win_sparkle_set_user_run_installer_callback(UpdaterRunInstaller);
+    win_sparkle_init();
+    updaterStarted = true;
+    if (HMENU menu = GetSystemMenu(mainWindow, FALSE)) {
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, checkForUpdatesCommand, L"Check for updates\u2026");
+    }
+}
+#endif
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+#ifdef HOLDFAST_AUTO_UPDATE
+    if (message == WM_SYSCOMMAND && (wparam & 0xFFF0) == checkForUpdatesCommand) {
+        if (updaterStarted) win_sparkle_check_update_with_ui();
+        return 0;
+    }
+#endif
     if (message == replyMessage) {
         std::unique_ptr<Json> reply(reinterpret_cast<Json*>(lparam));
         if (webview) {
@@ -236,6 +298,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         if (FAILED(result)) { Fail(L"WebView2 is unavailable. Install Microsoft's Evergreen WebView2 Runtime."); return 1; }
     } catch (...) { Fail(L"Holdfast's local interface profile could not be opened."); return 1; }
     if (smokeTest) SetTimer(mainWindow, 1, 1000, nullptr);
+#ifdef HOLDFAST_AUTO_UPDATE
+    StartUpdater();
+#endif
     MSG message{}; while (GetMessageW(&message, nullptr, 0, 0) > 0) { TranslateMessage(&message); DispatchMessageW(&message); }
+#ifdef HOLDFAST_AUTO_UPDATE
+    if (updaterStarted) win_sparkle_cleanup();
+#endif
     webview.Reset(); controller.Reset(); CoUninitialize(); return static_cast<int>(message.wParam);
 }

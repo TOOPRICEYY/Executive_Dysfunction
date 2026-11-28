@@ -11,6 +11,8 @@ $binaries = @('HoldfastService.exe', 'HoldfastCtl.exe')
 $hasUI = Test-Path (Join-Path $source 'HoldfastUI.exe') -PathType Leaf
 if ($hasUI) {
     $binaries += 'HoldfastUI.exe'
+    # WinSparkle auto-updates (Docs/AutoUpdates.md); absent from older packages.
+    if (Test-Path (Join-Path $source 'WinSparkle.dll') -PathType Leaf) { $binaries += 'WinSparkle.dll' }
     foreach ($asset in @('index.html', 'app.js', 'app.css')) {
         if (!(Test-Path (Join-Path $source "SharedUI\$asset") -PathType Leaf)) { throw "Missing shared interface asset: $asset" }
     }
@@ -56,7 +58,7 @@ foreach ($binary in $binaries) {
 if ($hasUI) {
     # Only package-owned assets are copied. Refuse redirected descendants too,
     # not just the top-level Program Files directory.
-    foreach ($folder in @('SharedUI', 'licenses')) {
+    foreach ($folder in @('SharedUI', 'licenses', 'scripts')) {
         $from = Join-Path $source $folder
         $to = Join-Path $destination $folder
         if (!(Test-Path $from)) { continue }
@@ -65,6 +67,13 @@ if ($hasUI) {
             if ($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) { throw "Refusing redirected asset directory: $to" }
         }
         Copy-Item $from $destination -Recurse -Force
+    }
+    # Build identity used by scripts\Install-Update.ps1 to refuse downgrades.
+    $versionFile = Join-Path $source 'version.json'
+    if (Test-Path $versionFile -PathType Leaf) {
+        $versionTarget = Join-Path $destination 'version.json'
+        if ((Test-Path $versionTarget) -and ((Get-Item $versionTarget).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Refusing reparse-point version file' }
+        Copy-Item $versionFile $versionTarget -Force
     }
     $shortcutPath = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Holdfast.lnk'
     if ((Test-Path $shortcutPath) -and ((Get-Item $shortcutPath).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Refusing redirected Start menu shortcut' }
