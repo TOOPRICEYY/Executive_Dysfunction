@@ -10,6 +10,9 @@ struct BlockPageRuleDescriptor: Codable, Equatable, Identifiable, Sendable {
     var passageWordCount: Int
     var policyFingerprint: String
     var requiresAppForTemporaryAccess: Bool? = nil
+    /// The group's session maximum. Optional so an older filter's status
+    /// still decodes; absent means the daemon only checks single grants.
+    var maximumTemporaryAccessMinutes: Int? = nil
 }
 
 enum BlockPageRuleMatcher {
@@ -75,6 +78,11 @@ struct BlockPageTemporaryPause: Codable, Equatable, Sendable {
     var expiresAt: Date
     var durationSeconds: Int
     var requestID: UUID
+    /// When an unbroken run of block-page pauses for this group began. A grant
+    /// made while the previous one is still open continues that session, and
+    /// the filter caps the whole session at the group's maximum. Optional so
+    /// records written by an older helper still decode.
+    var sessionStartedAt: Date? = nil
 
     func isActive(at date: Date) -> Bool {
         grantedAt <= date && date < expiresAt
@@ -90,6 +98,15 @@ struct BlockPageTemporaryPause: Codable, Equatable, Sendable {
 
 enum BlockPagePauseDuration {
     static let allowedSeconds = [60, 300, 600, 1_800, 3_600]
+    static var longestMinutes: Int { (allowedSeconds.max() ?? 3_600) / 60 }
+
+    /// Durations a group may still be granted now: within its maximum, and
+    /// within what is left of an unbroken session.
+    static func offeredSeconds(maximumMinutes: Int?, sessionStartedAt: Date?, at now: Date) -> [Int] {
+        guard let maximumMinutes else { return allowedSeconds }
+        let ceiling = (sessionStartedAt ?? now).addingTimeInterval(TimeInterval(maximumMinutes) * 60)
+        return allowedSeconds.filter { now.addingTimeInterval(TimeInterval($0)) <= ceiling }
+    }
 
     static func label(for seconds: Int) -> String? {
         switch seconds {
@@ -155,6 +172,13 @@ final class BlockPageTemporaryPauseStore: @unchecked Sendable {
         defer { lock.unlock() }
         var document = try loadDocumentUnlocked()
         var pauses = document.pauses.filter { $0.isStructurallyValid() && $0.isActive(at: now) }
+        var pause = pause
+        if let open = pauses.first(where: { $0.ruleID == pause.ruleID }) {
+            // Granted while the previous pause is still open: one session. A
+            // replay of the same grant keeps the record as it was.
+            pause.sessionStartedAt = open.requestID == pause.requestID
+                ? open.sessionStartedAt : (open.sessionStartedAt ?? open.grantedAt)
+        }
         pauses.removeAll { $0.ruleID == pause.ruleID }
         pauses.append(pause)
         pauses.sort { $0.ruleID.uuidString < $1.ruleID.uuidString }
@@ -167,6 +191,15 @@ final class BlockPageTemporaryPauseStore: @unchecked Sendable {
         }
         document.bypassHistory = Array(history.suffix(1_000))
         try writeUnlocked(document)
+    }
+
+    /// The start of the unbroken session an open pause belongs to, if any.
+    func openSessionStart(for ruleID: UUID, at now: Date = Date()) -> Date? {
+        lock.lock(); defer { lock.unlock() }
+        guard let document = try? loadDocumentUnlocked(),
+              let open = document.pauses.first(where: { $0.ruleID == ruleID && $0.isStructurallyValid() && $0.isActive(at: now) })
+        else { return nil }
+        return open.sessionStartedAt ?? open.grantedAt
     }
 
     /// Read on the provider's settings queue, never on a flow callback. The app

@@ -9,6 +9,8 @@ struct BlockPageRenderStatus: Equatable {
 struct BlockPageTemporaryPauseOption: Equatable, Sendable {
     var rule: BlockPageRuleDescriptor
     var challenge: BlockPagePauseChallenge
+    /// Only durations within the group's maximum and its open session.
+    var offeredSeconds: [Int] = BlockPagePauseDuration.allowedSeconds
 }
 
 enum BlockPageRenderer {
@@ -139,7 +141,7 @@ enum BlockPageRenderer {
         let passage = escape(option.challenge.passage)
         let token = escape(option.challenge.token)
         let ruleID = escape(option.rule.id.uuidString.lowercased())
-        let buttons = BlockPagePauseDuration.allowedSeconds.compactMap { seconds -> String? in
+        let buttons = option.offeredSeconds.compactMap { seconds -> String? in
             guard let label = BlockPagePauseDuration.label(for: seconds) else { return nil }
             return "<button type=\"submit\" name=\"durationSeconds\" value=\"\(seconds)\" disabled>\(escape(label))</button>"
         }.joined()
