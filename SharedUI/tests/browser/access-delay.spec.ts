@@ -78,12 +78,12 @@ test("a waiting group reads as blocking, says when access opens and can be cance
   await page.goto("/");
   const row = page.getByRole("button", { name: "Edit News & opinion" });
   await expect(row).toBeVisible();
-  // Still a blocking row: blocking styling, the host's headline, never "allowed".
+  // Still a blocking row: blocking styling, never "allowed". The sentence is
+  // rebuilt from `changesAt` (not the host's fixed "3:10 PM").
   await expect(row).toHaveClass(/is-blocking/);
   await expect(row).toHaveClass(/now-waiting/);
-  await expect(row).toContainText(
-    "Access opens at 3:10 PM · blocking until then",
-  );
+  await expect(row).toContainText(/Access opens at .+ · blocking until then/);
+  await expect(row).not.toContainText("3:10 PM");
   await expect(row).not.toContainText("Temporarily allowed");
   const pending = page.locator('[data-group-pending="news"]');
   await expect(pending.getByRole("status")).toContainText(

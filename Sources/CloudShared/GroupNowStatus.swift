@@ -237,8 +237,17 @@ enum GroupNowStatus {
            calendar.isDate(date, inSameDayAs: tomorrow) {
             return "tomorrow \(time)"
         }
-        let weekday = date.formatted(.dateTime.weekday(.abbreviated))
-        return "\(weekday) \(time)"
+        // A weekday alone names only the coming six days; further out (a long
+        // lockdown) or already past, the date is said so it is not misread.
+        if date > now, let week = calendar.date(byAdding: .day, value: 7, to: calendar.startOfDay(for: now)), date < week {
+            let weekday = date.formatted(.dateTime.weekday(.abbreviated))
+            return "\(weekday) \(time)"
+        }
+        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        let day = sameYear
+            ? date.formatted(.dateTime.month(.abbreviated).day())
+            : date.formatted(.dateTime.month(.abbreviated).day().year())
+        return "\(day), \(time)"
     }
 }
 
@@ -247,6 +256,10 @@ struct DashboardNowSummary: Equatable, Sendable {
     struct Group: Equatable, Sendable {
         var name: String
         var state: GroupNowState
+        /// False when this device cannot confirm the group is enforced here
+        /// (no targets for this device, or enforcement unconfirmed). Such a
+        /// group never counts toward "blocking now" or the next change.
+        var isEnforced: Bool = true
     }
 
     var blockingCount: Int
@@ -254,7 +267,8 @@ struct DashboardNowSummary: Equatable, Sendable {
     var nextChange: Date?
     var nextChangeDescription: String?
 
-    init(groups: [Group]) {
+    init(groups all: [Group]) {
+        let groups = all.filter(\.isEnforced)
         blockingCount = groups.filter { $0.state.isBlocking }.count
         pausedCount = groups.filter { if case .paused = $0.state { return true } else { return false } }.count
         let next = groups.compactMap { group -> (Date, String)? in

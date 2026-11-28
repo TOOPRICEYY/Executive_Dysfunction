@@ -18,7 +18,7 @@ export function enforcementConfirmed(snapshot: Snapshot): boolean {
  * The host's summary (evaluated by its own schedule engine) is used only while
  * enforcement is confirmed; otherwise the heading says what needs attention. */
 export function nowHeadline(snapshot: Snapshot): string {
-  if (snapshot.summary && enforcementConfirmed(snapshot))
+  if (snapshot.summary && enforcementConfirmed(snapshot) && summaryTrusted(snapshot))
     return snapshot.summary.headline;
   if (snapshot.platform === "preview") return "Your day at a glance";
   if (
@@ -35,12 +35,80 @@ export function nowHeadline(snapshot: Snapshot): string {
       ? "Enforcement is paused"
       : "Nothing is blocked right now";
   }
-  const blocked = snapshot.groups.filter(
-    (g) => g.status === "blocking" || g.status === "lockdown",
-  ).length;
-  return blocked
-    ? `${blocked} ${blocked === 1 ? "group is" : "groups are"} blocking now`
-    : "Nothing is blocked right now";
+  // No summary, or one that counted a group the host does not enforce here:
+  // count only what the host confirms.
+  const retreats = (snapshot.retreatGroups ?? []).filter((r) =>
+    retreatGroupEnforced(r, snapshot),
+  );
+  const blocked =
+    snapshot.groups.filter(
+      (g) => g.status === "blocking" || g.status === "lockdown",
+    ).length + retreats.filter((r) => isBlockingState(r.now.state)).length;
+  const paused =
+    snapshot.groups.filter((g) => g.status === "suspended").length +
+    retreats.filter((r) => r.now.state === "paused").length;
+  if (blocked)
+    return `${blocked} ${blocked === 1 ? "group is" : "groups are"} blocking now`;
+  if (paused) return `${paused} ${paused === 1 ? "group" : "groups"} paused`;
+  return "Nothing is blocked right now";
+}
+/** Groups and retreat copies the host confirms are enforced on this device. */
+function confirmedEntries(
+  snapshot: Snapshot,
+): { name: string; now: GroupNow }[] {
+  return [
+    ...snapshot.groups
+      .filter(
+        (g) =>
+          groupEnforced(g) &&
+          // A blocking-state row is in force only with the host's blocking status.
+          (!isBlockingState(groupNow(g).state) ||
+            g.status === "blocking" ||
+            g.status === "lockdown"),
+      )
+      .map((g) => ({ name: g.name, now: groupNow(g) })),
+    ...(snapshot.retreatGroups ?? [])
+      .filter((r) => retreatGroupEnforced(r, snapshot))
+      .map((r) => ({ name: r.name, now: r.now })),
+  ];
+}
+/**
+ * The host's summary counts what its schedule engine says is blocking. It is
+ * shown only when every group it could have counted is one the host also
+ * confirms is enforced here; otherwise the UI counts the confirmed ones itself.
+ */
+export function summaryTrusted(snapshot: Snapshot): boolean {
+  return (
+    !snapshot.groups.some(
+      (g) => !groupEnforced(g) && isBlockingState(groupNow(g).state),
+    ) &&
+    !(snapshot.retreatGroups ?? []).some(
+      (r) => !retreatGroupEnforced(r, snapshot) && isBlockingState(r.now.state),
+    )
+  );
+}
+/** "Next: Social starts at 18:00" from the confirmed groups only. */
+function confirmedNextLine(snapshot: Snapshot, now = new Date()): string | null {
+  let next: { at: number; text: string } | null = null;
+  for (const e of confirmedEntries(snapshot)) {
+    if (!e.now.changesAt || e.now.state === "off" || e.now.state === "idle")
+      continue;
+    const at = Date.parse(e.now.changesAt);
+    if (!Number.isFinite(at) || (next && next.at <= at)) continue;
+    const verb =
+      e.now.state === "upcoming"
+        ? "starts"
+        : e.now.state === "paused"
+          ? "resumes"
+          : e.now.state === "waiting"
+            ? "access opens"
+            : "ends";
+    next = {
+      at,
+      text: `Next: ${e.name} ${verb} ${moment(e.now.changesAt, now, true)}`,
+    };
+  }
+  return next?.text ?? null;
 }
 export const days = [
   { id: 2, name: "Mon" },
@@ -126,8 +194,10 @@ export function nextLine(snapshot: Snapshot): string {
       ? "Turn enforcement on to start blocking. Your groups and schedules are saved."
       : snapshot.enforcement.detail;
   }
-  if (snapshot.summary)
+  if (snapshot.summary && summaryTrusted(snapshot))
     return snapshot.summary.next ?? "No changes scheduled in the next week.";
+  if (snapshot.summary)
+    return confirmedNextLine(snapshot) ?? "No changes scheduled in the next week.";
   return snapshot.platform === "preview"
     ? "Sample state only — your real settings are unchanged."
     : snapshot.enforcement.detail;
@@ -135,6 +205,13 @@ export function nextLine(snapshot: Snapshot): string {
 
 /** Fallback when a host does not send `now`: derived from its authoritative status only. */
 export function groupNow(g: Group): GroupNow {
+  // The waiting sentence is rebuilt from its instant, so it is worded the same
+  // on every host and never shows a raw timestamp (the Windows host embeds one).
+  if (g.now?.state === "waiting" && g.now.changesAt)
+    return {
+      ...g.now,
+      headline: `Access opens ${moment(g.now.changesAt, new Date(), true)} · blocking until then`,
+    };
   if (g.now) return g.now;
   const state: NowState =
     g.status === "lockdown"
@@ -204,6 +281,37 @@ export function shownNow(
       : `${what} now · ${note}`,
   };
 }
+/**
+ * What the screens show while live status cannot be read: the last snapshot,
+ * with nothing in it reading as confirmed blocking. Rows, lanes, counts and the
+ * headline all fall back to "not confirmed". Editing still uses the real
+ * snapshot; this is display only.
+ */
+export function unconfirmedView(snapshot: Snapshot): Snapshot {
+  const detail =
+    "Live status could not be read, so blocking is not confirmed. Refresh status to check again.";
+  return {
+    ...snapshot,
+    enforcement: {
+      ...snapshot.enforcement,
+      state: "unknown",
+      headline: "Status not confirmed",
+      detail,
+    },
+    summary: undefined,
+    groups: snapshot.groups.map((g) =>
+      g.status === "blocking" ||
+      g.status === "lockdown" ||
+      isBlockingState(groupNow(g).state)
+        ? { ...g, status: "unsupported", detail }
+        : g,
+    ),
+    retreatGroups: snapshot.retreatGroups?.map((r) => ({
+      ...r,
+      enforced: false,
+    })),
+  };
+}
 /** Group status is the host's per-group verdict; "unsupported" means scheduled but not enforced here. */
 export const groupEnforced = (g: Group) => g.status !== "unsupported";
 export const retreatGroupEnforced = (r: RetreatGroup, snapshot: Snapshot) =>
@@ -235,6 +343,46 @@ export function policyName(kind: ChangePolicy["kind"]): string {
     checkpoints: "Repeated confirmations",
     inherited: "App default",
   }[kind];
+}
+/**
+ * A retreat's change policy as the editor names it. Hosts have sent their
+ * internal ids here ("repeatedConfirmations"); a real label passes through.
+ */
+export function changePolicyText(label: string): string {
+  const kinds: Record<string, ChangePolicy["kind"]> = {
+    none: "none",
+    passageOnly: "passage",
+    passage: "passage",
+    delayed: "delay",
+    delay: "delay",
+    repeatedConfirmations: "checkpoints",
+    checkpoints: "checkpoints",
+    appDefault: "inherited",
+    inherited: "inherited",
+  };
+  return kinds[label] ? policyName(kinds[label]) : label;
+}
+/** A retreat's state in words; "cancelled" is how hosts say it ended early. */
+export const retreatStateText: Record<
+  "draft" | "scheduled" | "active" | "completed" | "cancelled",
+  string
+> = {
+  draft: "Draft",
+  scheduled: "Scheduled",
+  active: "Running",
+  completed: "Completed",
+  cancelled: "Ended early",
+};
+/**
+ * Granted access still inside its wait. "Blocking until then" only while the
+ * group really is blocking: access can be requested outside a block window.
+ */
+export function pendingAccessText(
+  opensAt: string,
+  blocking: boolean,
+  now = new Date(),
+): string {
+  return `Access requested · opens ${moment(opensAt, now, true)}.${blocking ? " Blocking until then." : ""}`;
 }
 export function presetLock(kind: ChangePolicy["kind"]): string {
   return {
@@ -335,7 +483,12 @@ export function lanesFor(snapshot: Snapshot): LaneSource[] {
     }
   return out;
 }
-/** "14:00", "tomorrow 09:00", "Fri 09:00" — matches GroupNowStatus.moment. */
+/**
+ * "14:00", "tomorrow 09:00", "Fri 09:00", or "Dec 3, 09:00" — matches
+ * GroupNowStatus.moment. A weekday alone is used only within the coming six
+ * days; anything further out, or already past, names its date so a lockdown
+ * ending next week never reads as ending this week.
+ */
 export function moment(
   iso: string,
   now = new Date(),
@@ -344,9 +497,21 @@ export function moment(
   const d = new Date(iso);
   const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   if (sameDay(d, now)) return preposition ? `at ${time}` : time;
-  const t = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-  if (sameDay(d, t)) return `tomorrow ${time}`;
-  return `${d.toLocaleDateString([], { weekday: "short" })} ${time}`;
+  const day = (offset: number) =>
+    new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
+  if (sameDay(d, day(1))) return `tomorrow ${time}`;
+  if (d > now && d < day(7))
+    return `${d.toLocaleDateString([], { weekday: "short" })} ${time}`;
+  const date = d.toLocaleDateString([], {
+    month: "short",
+    day: "numeric",
+    ...(d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+  });
+  return `${date}, ${time}`;
+}
+/** An end time read against its start: the clock alone when both share a day. */
+export function endMoment(endIso: string, startIso: string): string {
+  return moment(endIso, new Date(startIso));
 }
 /** What answering temporary access needs from a group or a retreat's copy. */
 export type AccessChoice = Pick<

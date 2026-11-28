@@ -16,7 +16,6 @@ import type { Group, Preset, RetreatGroup, Snapshot } from "./contract.ts";
 import {
   byNow,
   bypassCounts,
-  clock,
   daySegments,
   enforcementConfirmed,
   groupEnforced,
@@ -25,9 +24,12 @@ import {
   laneLabel,
   lanesFor,
   lockChip,
+  moment,
   nextLine,
   nowHeadline,
+  pendingAccessText,
   presetLock,
+  changePolicyText,
   retreatGroupEnforced,
   sameDay,
   shownNow,
@@ -35,7 +37,7 @@ import {
   type UnenforcedNote,
   targetSummary,
 } from "./presentation.ts";
-import { duration, when } from "./view-format.ts";
+import { when } from "./view-format.ts";
 
 /** Phone layout switch. Structure differs (as the native iOS and Mac apps did), not just spacing. */
 export function useCompact(query = "(max-width: 700px)"): boolean {
@@ -129,14 +131,12 @@ export function GroupRow({
   const pending = !!g.accessOpensAt && !g.suspendedUntil;
   const row = <GroupRowButton group={g} note={note} onEdit={onEdit} />;
   if (!pending) return row;
+  const blocking = groupEnforced(g) && isBlockingState(groupNow(g).state);
   return (
     <div className="row-with-pending" data-group-pending={g.id}>
       {row}
       <div className="row-pending" role="status">
-        <span>
-          Access requested · opens at {duration(g.accessOpensAt!)}. Blocking
-          until then.
-        </span>
+        <span>{pendingAccessText(g.accessOpensAt!, blocking)}</span>
         {onCancelAccess && (
           <button type="button" disabled={busy} onClick={onCancelAccess}>
             Cancel request
@@ -166,9 +166,7 @@ function GroupRowButton({
     >
       <span className="state-bar" aria-hidden="true" />
       <span className="row-copy">
-        <strong role="heading" aria-level={3}>
-          {g.name}
-        </strong>
+        <strong>{g.name}</strong>
         <span className="row-headline">{now.headline}</span>
         {g.status === "unsupported" && (
           <span className="row-warning">{g.detail}</span>
@@ -176,13 +174,13 @@ function GroupRowButton({
         {g.lockdownUntil && now.state === "lockdown" ? (
           <span className="row-badge">
             <ShieldCheck size={13} aria-hidden="true" /> Lockdown · until{" "}
-            {duration(g.lockdownUntil)} · overrides schedule and temporary
+            {moment(g.lockdownUntil)} · overrides schedule and temporary
             access
           </span>
         ) : (
           g.suspendedUntil && (
             <span className="row-badge allowance">
-              Temporarily allowed until {duration(g.suspendedUntil)}
+              Temporarily allowed until {moment(g.suspendedUntil)}
             </span>
           )
         )}
@@ -223,9 +221,7 @@ function RetreatGroupRow({
       <span className="state-bar" aria-hidden="true" />
       <span className="row-copy">
         <span className="row-title">
-          <strong role="heading" aria-level={3}>
-            {g.name}
-          </strong>
+          <strong>{g.name}</strong>
           <span className="chip">Retreat</span>
         </span>
         <span className="row-headline">{now.headline}</span>
@@ -483,7 +479,7 @@ export function ScheduleLanes({
                         left: `${s * 100}%`,
                         width: `max(2px, ${(e - s) * 100}%)`,
                       }}
-                      title={`${clock(Math.round(s * 1440))}–${clock(Math.round(e * 1440))}`}
+                      title={`${laneClock(dayStart + s * span)}–${laneClock(dayStart + e * span)}`}
                     />
                   ))}
                   {isToday && (
@@ -500,6 +496,13 @@ export function ScheduleLanes({
       )}
     </section>
   );
+}
+/** Local clock time of an instant; DST days are 23 or 25 hours long. */
+function laneClock(t: number): string {
+  return new Date(t).toLocaleTimeString([], {
+    hour: "numeric",
+    minute: "2-digit",
+  });
 }
 function fallbackSegments(g: Group, weekday: number): [number, number][] {
   const saved = daySegments(g.schedule.slots, weekday).sort(
@@ -550,7 +553,7 @@ function StatusBanner({
     ? snapshot.platform === "macos"
       ? "Turn web filter off…"
       : snapshot.platform === "ios"
-        ? "Turning Screen Time off…"
+        ? "Turn Screen Time off…"
         : "Disable with passage…"
     : snapshot.platform === "macos"
       ? "Install / turn on web filter"
@@ -775,7 +778,8 @@ export function Dashboard({
   edit(group: Group): void;
   onNew?: () => void;
   onPreset?: (p: Preset) => void;
-  onRetreats(): void;
+  /** Absent: the host has no retreats, so nothing about them is shown. */
+  onRetreats?: () => void;
   onNewRetreat?: () => void;
   onLockdown?: () => void;
   onHistory(id: string): void;
@@ -787,6 +791,7 @@ export function Dashboard({
   setControlsOpen(v: boolean): void;
 }) {
   const compact = useCompact();
+  const confirmed = enforcementConfirmed(snapshot);
   useNow(30_000);
   const [search, setSearch] = useState("");
   const live = snapshot.retreats.filter((r) => r.state === "active");
@@ -861,7 +866,7 @@ export function Dashboard({
                 group={g}
                 enforced={retreatGroupEnforced(g, snapshot)}
                 note={note}
-                onOpen={onRetreats}
+                onOpen={() => onRetreats?.()}
               />
             ))}
           {!!search &&
@@ -880,8 +885,7 @@ export function Dashboard({
     </section>
   );
 
-  const retreatsPanel =
-    compact && !live.length ? (
+  const retreatsPanel = !onRetreats ? null : compact && !live.length ? (
       <button className="slim-row" onClick={onNewRetreat ?? onRetreats}>
         <House size={16} aria-hidden="true" />
         <span>No retreat running</span>
@@ -893,23 +897,22 @@ export function Dashboard({
         <header className="panel-heading">
           <h2>Active retreats</h2>
           <span className="count-badge">{live.length}</span>
-          {!compact && (
-            <button disabled={!onNewRetreat || busy} onClick={onNewRetreat}>
+          {!compact && onNewRetreat && (
+            <button disabled={busy} onClick={onNewRetreat}>
               New retreat
             </button>
           )}
         </header>
         {live.map((r) => (
           <button
-            className="object-row is-blocking retreat-object"
+            // Styled as blocking only while the host confirms enforcement.
+            className={`object-row retreat-object${confirmed ? " is-blocking" : " not-enforced"}`}
             key={r.id}
             onClick={onRetreats}
           >
             <span className="state-bar" aria-hidden="true" />
             <span className="row-copy">
-              <strong role="heading" aria-level={3}>
-                {r.name}
-              </strong>
+              <strong>{r.name}</strong>
               <small>
                 {r.groupNames.length}{" "}
                 {r.groupNames.length === 1 ? "group" : "groups"} · ends{" "}
@@ -920,7 +923,7 @@ export function Dashboard({
               </small>
               <small>{r.groupNames.join(" · ")}</small>
             </span>
-            <span className="chip">{r.changePolicyLabel}</span>
+            <span className="chip">{changePolicyText(r.changePolicyLabel)}</span>
             <ArrowUpRight size={14} weight="bold" aria-hidden="true" />
           </button>
         ))}
@@ -945,15 +948,11 @@ export function Dashboard({
           <p className="row-badge">
             <ShieldCheck size={13} aria-hidden="true" />{" "}
             {snapshot.lockdown.groupNames.join(", ")} · Lockdown until{" "}
-            {duration(snapshot.lockdown.endsAt)}
+            {moment(snapshot.lockdown.endsAt)}
           </p>
         )}
-        {compact && (
-          <button
-            className="hero-button"
-            disabled={!onLockdown || busy}
-            onClick={onLockdown}
-          >
+        {compact && onLockdown && (
+          <button className="hero-button" disabled={busy} onClick={onLockdown}>
             <ShieldCheck size={15} aria-hidden="true" />
             {snapshot.lockdown ? "Manage lockdowns" : "Lockdown"}
           </button>
@@ -984,7 +983,7 @@ export function Dashboard({
           </div>
           <div className="lockdown-item">
             <strong>{snapshot.lockdown.groupNames.join(", ")}</strong>
-            <span>Ends {duration(snapshot.lockdown.endsAt)}</span>
+            <span>Ends {moment(snapshot.lockdown.endsAt)}</span>
           </div>
           <p>
             Holds these groups on outside their normal schedules.{" "}
@@ -998,9 +997,11 @@ export function Dashboard({
       </div>
       {!compact && (
         <div className="dashboard-actions">
-          <button className="primary" disabled={!onNew || busy} onClick={onNew}>
-            New blocking group
-          </button>
+          {onNew && (
+            <button className="primary" disabled={busy} onClick={onNew}>
+              New blocking group
+            </button>
+          )}
           {presets.length > 0 && total > 0 && (
             <PresetMenu
               presets={presets}
@@ -1009,12 +1010,16 @@ export function Dashboard({
             />
           )}
           <span className="spacer" />
-          <button disabled={!onLockdown || busy} onClick={onLockdown}>
-            {snapshot.lockdown ? "Manage lockdowns" : "Lockdown"}
-          </button>
-          <button onClick={onRetreats}>
-            All retreats · {planned.length} planned
-          </button>
+          {onLockdown && (
+            <button disabled={busy} onClick={onLockdown}>
+              {snapshot.lockdown ? "Manage lockdowns" : "Lockdown"}
+            </button>
+          )}
+          {onRetreats && (
+            <button onClick={onRetreats}>
+              All retreats · {planned.length} planned
+            </button>
+          )}
         </div>
       )}
       {total > 0 && (
@@ -1023,7 +1028,7 @@ export function Dashboard({
           onSelect={(id) => {
             const g = snapshot.groups.find((v) => v.id === id);
             if (g) edit(g);
-            else onRetreats();
+            else onRetreats?.();
           }}
         />
       )}

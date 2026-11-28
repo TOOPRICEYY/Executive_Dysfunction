@@ -13,8 +13,3 @@ export const when = (iso: string) =>
     hour: "numeric",
     minute: "2-digit",
   });
-export const duration = (iso: string) =>
-  new Date(iso).toLocaleTimeString(undefined, {
-    hour: "numeric",
-    minute: "2-digit",
-  });

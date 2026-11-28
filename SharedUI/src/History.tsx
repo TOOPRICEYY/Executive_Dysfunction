@@ -1,7 +1,8 @@
 import { useState } from "react";
 import type { Snapshot } from "./contract.ts";
 import { Modal } from "./components.tsx";
-import { when, duration } from "./view-format.ts";
+import { when } from "./view-format.ts";
+import { endMoment } from "./presentation.ts";
 
 export function History({
   snapshot,
@@ -62,7 +63,7 @@ export function History({
               <div>
                 <strong>{b.groupName}</strong>
                 <p>
-                  {when(b.startedAt)} — {duration(b.endsAt)}
+                  {when(b.startedAt)} — {endMoment(b.endsAt, b.startedAt)}
                 </p>
               </div>
               <span>

@@ -2,8 +2,8 @@ import type React from "react";
 import { useEffect, useRef, useId } from "react";
 import { LockKey, LockOpen } from "@phosphor-icons/react";
 import type { Group, UnlockState } from "./contract.ts";
-import { clock, days, daySegments } from "./presentation.ts";
-import { labels, duration, when } from "./view-format.ts";
+import { clock, days, daySegments, moment } from "./presentation.ts";
+import { labels, when } from "./view-format.ts";
 import { unlockView } from "./controls.ts";
 
 export function SectionHeading({
@@ -80,7 +80,7 @@ export function GroupCard({
       </div>
       <p className="group-detail">
         {g.detail}
-        {g.suspendedUntil && <> · until {duration(g.suspendedUntil)}</>}
+        {g.suspendedUntil && <> · until {moment(g.suspendedUntil)}</>}
       </p>
       <ScheduleStrip group={g} />
       <div className="card-bottom">

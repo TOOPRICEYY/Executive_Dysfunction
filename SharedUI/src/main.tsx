@@ -25,7 +25,13 @@ import {
   CaretUp,
 } from "@phosphor-icons/react";
 import { when } from "./view-format.ts";
-import { accessRequestChoices } from "./presentation.ts";
+import {
+  accessRequestChoices,
+  changePolicyText,
+  enforcementConfirmed,
+  retreatStateText,
+  unconfirmedView,
+} from "./presentation.ts";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type {
@@ -123,19 +129,23 @@ function App({ connection }: { connection: Adapter | null }) {
     return () => window.removeEventListener("holdfast-appearance", change);
   }, [connection, snapshot?.capabilities.includes("appearance")]);
   const reading = useRef(false);
-  const readFailed = useRef(false);
+  // Live status could not be read: what is on screen is the last snapshot, so
+  // nothing in it may read as confirmed blocking until a read succeeds.
+  const [statusStale, setStatusStale] = useState(false);
   const request = async (command: Command): Promise<Reply | null> => {
     if (!connection || busyRef.current) return null;
     busyRef.current = true;
     requestSequence.current++;
     setBusy(true);
     setError("");
-    readFailed.current = false;
     setNotice("");
     try {
       const reply = await connection.send(command);
       if (!mounted.current) return null;
-      if (reply.snapshot) setSnapshot(reply.snapshot);
+      if (reply.snapshot) {
+        setSnapshot(reply.snapshot);
+        setStatusStale(false);
+      }
       else if (command.type === "snapshot")
         throw new Error("The device did not return a status snapshot.");
       if (reply.message) setNotice(reply.message);
@@ -147,8 +157,8 @@ function App({ connection }: { connection: Adapter | null }) {
     } catch (e) {
       if (mounted.current)
         setError(e instanceof Error ? e.message : "The request failed.");
-      // A later background read that succeeds may retire a failed status read.
-      if (command.type === "snapshot") readFailed.current = true;
+      // A later background read that succeeds retires a failed status read.
+      if (command.type === "snapshot") setStatusStale(true);
       return null;
     } finally {
       busyRef.current = false;
@@ -173,14 +183,10 @@ function App({ connection }: { connection: Adapter | null }) {
       )
         return;
       setSnapshot(reply.snapshot);
-      if (readFailed.current) setError("");
-      readFailed.current = false;
+      setStatusStale(false);
     } catch {
       if (!mounted.current || sequence !== requestSequence.current) return;
-      readFailed.current = true;
-      setError(
-        "Live status could not be refreshed. Blocking state is unconfirmed; reconnect before making changes.",
-      );
+      setStatusStale(true);
     } finally {
       reading.current = false;
     }
@@ -199,12 +205,17 @@ function App({ connection }: { connection: Adapter | null }) {
   }, [connection]);
   const supports = (name: Capability) =>
     snapshot?.capabilities.includes(name) ?? false;
+  /** What status displays read: never confirmed blocking while reads fail. */
+  const shown = snapshot && statusStale ? unconfirmedView(snapshot) : snapshot;
   const compact = useCompact();
   const [controlsOpen, setControlsOpen] = useState(false);
   const [plusOpen, setPlusOpen] = useState(false);
   const edit = (group: Group) => {
     editorRevision.current = snapshot?.revision ?? "";
-    setEditor(structuredClone(group));
+    // Rows may come from the display view; the editor works on the host's own.
+    setEditor(
+      structuredClone(snapshot?.groups.find((g) => g.id === group.id) ?? group),
+    );
   };
   const newBlockingGroup = supports("editGroups")
     ? () => edit(newGroup())
@@ -425,7 +436,7 @@ function App({ connection }: { connection: Adapter | null }) {
           </a>
           {navigation}
           <button
-            className={`device-label tone-${snapshot?.enforcement.state ?? "unknown"}`}
+            className={`device-label tone-${shown?.enforcement.state ?? "unknown"}`}
             onClick={() => {
               setPage("Status");
               setControlsOpen(true);
@@ -435,11 +446,10 @@ function App({ connection }: { connection: Adapter | null }) {
             <span>
               <strong>{enforcementTitle}</strong>
               <span>
-                {snapshot
-                  ? snapshot.platform === "preview"
+                {shown
+                  ? shown.platform === "preview"
                     ? "Preview only"
-                    : (snapshot.enforcement.headline ??
-                      snapshot.enforcement.title)
+                    : (shown.enforcement.headline ?? shown.enforcement.title)
                   : "Not connected"}
               </span>
             </span>
@@ -471,6 +481,21 @@ function App({ connection }: { connection: Adapter | null }) {
         {error && (
           <div role="alert" className="banner error">
             {error}
+            {connection && (
+              <button
+                className="link"
+                disabled={busy}
+                onClick={() => void request({ type: "snapshot" })}
+              >
+                Refresh status
+              </button>
+            )}
+          </div>
+        )}
+        {statusStale && snapshot && (
+          <div role="alert" className="banner error" data-status-stale>
+            Live status could not be refreshed. Blocking is not confirmed;
+            reconnect before making changes.
             {connection && (
               <button
                 className="link"
@@ -522,11 +547,11 @@ function App({ connection }: { connection: Adapter | null }) {
             </span>
           </div>
         )}
-        {snapshot && (
+        {snapshot && shown && (
           <>
             {page === "Status" && (
               <Dashboard
-                snapshot={snapshot}
+                snapshot={shown}
                 busy={busy}
                 edit={edit}
                 onNew={newBlockingGroup}
@@ -595,7 +620,8 @@ function App({ connection }: { connection: Adapter | null }) {
                 <section className="object-panel">
                   {retreatList.map((r) => (
                     <article
-                      className={`object-row static${r.state === "active" ? " is-blocking" : ""}`}
+                      // Blocking styling only while the host confirms enforcement.
+                      className={`object-row static${r.state === "active" ? (enforcementConfirmed(shown) ? " is-blocking" : " not-enforced") : ""}`}
                       key={r.id}
                     >
                       <span className="state-bar" aria-hidden="true" />
@@ -605,14 +631,16 @@ function App({ connection }: { connection: Adapter | null }) {
                             {r.name}
                           </strong>
                           <span className="chip">
-                            {r.state} · v{r.version}
+                            {retreatStateText[r.state]} · v{r.version}
                           </span>
                         </span>
                         <span className="row-headline">
                           {when(r.startsAt)} — {when(r.endsAt)}
                         </span>
                         <small>{r.groupNames.join(" · ") || "No groups"}</small>
-                        <small>Changes: {r.changePolicyLabel}</small>
+                        <small>
+                          Changes: {changePolicyText(r.changePolicyLabel)}
+                        </small>
                       </span>
                       {editRetreat && editable(r) && (
                         <button

@@ -6,6 +6,10 @@ import {
   clock,
   days,
   daySegments,
+  groupEnforced,
+  groupNow,
+  isBlockingState,
+  moment,
   policyName,
   policyWarning,
 } from "./presentation.ts";
@@ -16,7 +20,6 @@ import {
   withGroupDetails,
 } from "./controls.ts";
 import { websiteCategories, type DomainCategory } from "./contract.ts";
-import { duration } from "./view-format.ts";
 import {
   accessTimingDescription,
   temporaryPassageDescription,
@@ -282,10 +285,10 @@ function LockCard({
       ? "Not locked"
       : unlocked
         ? at
-          ? `Unlocked until ${duration(at)}`
+          ? `Unlocked until ${moment(at)}`
           : "Unlocked"
         : phase === "waiting"
-          ? `Unlocking · opens ${at ? new Date(at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "later"}`
+          ? `Unlocking · opens ${at ? moment(at) : "later"}`
           : phase === "confirmationDue"
             ? "Unlock needs today's confirmation"
             : phase === "cancelled"
@@ -795,9 +798,12 @@ export function GroupEditor({
                 <div className="list-row access-pending" data-access-pending>
                   <span>
                     <strong>
-                      Access opens at {duration(current.accessOpensAt)}
+                      Access opens {moment(current.accessOpensAt, undefined, true)}
                     </strong>
-                    <small>Still blocking until then.</small>
+                    {groupEnforced(current) &&
+                      isBlockingState(groupNow(current).state) && (
+                        <small>Still blocking until then.</small>
+                      )}
                   </span>
                   {onResume && (
                     <button type="button" disabled={busy} onClick={onResume}>
@@ -810,7 +816,7 @@ export function GroupEditor({
                 <div className="list-row">
                   <span>
                     <strong>
-                      Paused until {duration(current.suspendedUntil)}
+                      Paused until {moment(current.suspendedUntil)}
                     </strong>
                   </span>
                   {onResume && (
@@ -823,7 +829,7 @@ export function GroupEditor({
               {current.lockdownUntil ? (
                 <p>
                   A lockdown holds this group until{" "}
-                  {duration(current.lockdownUntil)}. It overrides temporary
+                  {moment(current.lockdownUntil)}. It overrides temporary
                   access.
                 </p>
               ) : !current.temporaryPolicy.allowed ? (

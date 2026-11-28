@@ -416,9 +416,11 @@ final class SharedInterfaceSession: ObservableObject {
                 value["unlock"] = unlockObject(model.ruleUnlockPhase(for: group.id))
                 #endif
             }
-            summaryGroups.append(.init(name: group.name, state: state))
             if let until = pause(group.id) { value["suspendedUntil"] = iso(until) }
             if let opens = accessOpens(group.id) { value["accessOpensAt"] = iso(opens) }
+            // The headline counts only what this device confirms enforcing; a
+            // group with no targets here, or left off this device, is not.
+            summaryGroups.append(.init(name: group.name, state: state, isEnforced: value["status"] as? String != "unsupported"))
             #if os(iOS)
             let s = model.selectionForBlockingGroup(group)
             value["applicationSummary"] = "\(s.applicationTokens.count) apps · \(s.categoryTokens.count) categories · \(s.webDomainTokens.count) Screen Time websites"
@@ -430,7 +432,7 @@ final class SharedInterfaceSession: ObservableObject {
             let state = GroupNowStatus.evaluate(isEnabled: rule.isEnabled, windows: rule.windows, now: now,
                 allowanceUntil: pause(rule.id), lockdownUntil: model.lockdownExpirations[rule.id],
                 accessOpensAt: accessOpens(rule.id))
-            summaryGroups.append(.init(name: rule.name, state: state))
+            summaryGroups.append(.init(name: rule.name, state: state, isEnforced: blockingConfirmed))
             var value: [String: Any] = ["id": rule.id.uuidString, "name": rule.name,
                     "now": nowObject(state, now: now, coveredBy: coverage[rule.id]),
                     "enforced": blockingConfirmed,

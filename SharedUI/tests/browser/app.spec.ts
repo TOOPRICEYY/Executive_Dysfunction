@@ -74,7 +74,7 @@ test("native passage rejection does not unlock; acknowledgement preserves the ed
     "unlocked-revision",
   );
   await expect(
-    page.getByRole("heading", { name: "My preserved draft" }),
+    page.getByRole("button", { name: "Edit My preserved draft" }),
   ).toBeVisible();
 });
 test("missing host is not silently replaced with fake enforcement", async ({
@@ -115,7 +115,7 @@ test("single interface supports status, editor, policies and history without ove
   await page.getByLabel("Name", { exact: true }).fill("Careful social use");
   await page.getByRole("button", { name: "Save group" }).click();
   await expect(
-    page.getByRole("heading", { name: "Careful social use", exact: true }),
+    page.getByRole("button", { name: "Edit Careful social use", exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("status")).toContainText(
     "No device settings changed",
@@ -144,13 +144,17 @@ test("single interface supports status, editor, policies and history without ove
   ).toBeLessThanOrEqual(page.viewportSize()!.width);
   expect(errors).toEqual([]);
 });
-test("new group edits are shared and unsupported actions stay disabled", async ({
+test("new group edits are shared and unsupported actions are not offered", async ({
   page,
 }) => {
   await page.goto("/?preview=1");
   await expect(
+    page.getByRole("button", { name: "New blocking group" }).first(),
+  ).toBeVisible();
+  // The preview host has no lockdown: no dead button for it.
+  await expect(
     page.getByRole("button", { name: "Lockdown", exact: true }),
-  ).toBeDisabled();
+  ).toHaveCount(0);
   await page.getByRole("button", { name: "New blocking group" }).click();
   await page.getByLabel("Name", { exact: true }).fill("Evenings");
   await page.getByLabel("Website domains").fill("example.com\nexample.org");
@@ -165,7 +169,7 @@ test("new group edits are shared and unsupported actions stay disabled", async (
   ).toBeVisible();
   await page.getByRole("button", { name: "Save group" }).click();
   await expect(
-    page.getByRole("heading", { name: "Evenings", exact: true }),
+    page.getByRole("button", { name: "Edit Evenings", exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });
