@@ -532,3 +532,27 @@ test("at 390px no dialog scrolls sideways", async ({ page }) => {
   await page.getByRole("button", { name: "New retreat" }).click();
   await check("retreat dialog");
 });
+
+test("a row's temporary-access button has room on every side", async ({
+  page,
+}) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  await host(page, phoneState());
+  await page.goto("/");
+  for (const name of ["Temporary access for News & opinion", "Resume blocking"]) {
+    const button = page.getByRole("button", { name }).first();
+    await expect(button).toBeVisible();
+    const line = button.locator("xpath=ancestor::div[contains(@class,'row-access')][1]");
+    const panel = button.locator("xpath=ancestor::section[1]");
+    const b = (await button.boundingBox())!;
+    const l = (await line.boundingBox())!;
+    const p = (await panel.boundingBox())!;
+    // Clear of the row above, the line's bottom edge and the panel's side.
+    expect(b.y - l.y).toBeGreaterThanOrEqual(4);
+    expect(l.y + l.height - (b.y + b.height)).toBeGreaterThanOrEqual(10);
+    expect(p.x + p.width - (b.x + b.width)).toBeGreaterThanOrEqual(10);
+  }
+  await page.screenshot({
+    path: `/private/tmp/claude-501/-Users-gp-Documents-claude/41fbc4e2-d70f-48c9-80b2-ce7685cfd488/scratchpad/rowaccess-${isCompact(page) ? "phone" : "desktop"}.png`,
+  });
+});

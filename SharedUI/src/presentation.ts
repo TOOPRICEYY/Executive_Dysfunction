@@ -414,6 +414,15 @@ export function accessOffer(g: Group, now = new Date()): AccessOffer | null {
   // "unsupported" is the host saying blocking is not confirmed here (a
   // Windows filter not yet acknowledged may still be blocking): offer it too.
   if (!isBlockingState(state) && g.status !== "unsupported") return null;
+  // A group with nothing to block on this device has nothing to grant here.
+  if (
+    g.status === "unsupported" &&
+    !g.domains.length &&
+    !g.applications.length &&
+    !g.selectionToken &&
+    !g.applicationSummary
+  )
+    return null;
   if (g.lockdownUntil || state === "lockdown")
     return { kind: "none", text: "No temporary access during a lockdown" };
   const policy = g.temporaryPolicy;

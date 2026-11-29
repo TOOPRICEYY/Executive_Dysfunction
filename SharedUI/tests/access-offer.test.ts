@@ -147,3 +147,21 @@ test("plain words: reasons, durations, locks and far-off dates", () => {
     /^tomorrow /,
   );
 });
+
+test("a group with nothing to block on this device offers no temporary access", () => {
+  const empty = blocking({
+    status: "unsupported",
+    domains: [],
+    applications: [],
+    detail: "No apps or websites are selected for this device.",
+  });
+  delete empty.selectionToken;
+  delete empty.applicationSummary;
+  assert.equal(accessOffer(empty), null);
+  // An unconfirmed group that does have targets here still offers it.
+  assert.equal(
+    accessOffer(blocking({ status: "unsupported", domains: ["example.com"] }))
+      ?.kind,
+    "request",
+  );
+});
