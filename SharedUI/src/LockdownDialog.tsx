@@ -3,6 +3,7 @@ import type { LockdownLock, Snapshot } from "./contract.ts";
 import { Modal, NumberField } from "./components.tsx";
 import { lockdownLock, lockdownLockProblem } from "./controls.ts";
 import { when } from "./view-format.ts";
+import { policyName } from "./presentation.ts";
 
 /** Hours offered for a new lockdown. The host re-validates the value. */
 export const lockdownHours = [1, 4, 12, 24, 72, 168];
@@ -45,11 +46,6 @@ export function LockdownDialog({
     delayDays: 1,
   });
   const lockProblem = options ? lockdownLockProblem(lock) : "";
-  const lockNames = {
-    passage: "Type a passage",
-    delay: "Wait, then type a passage",
-    checkpoints: "Repeated confirmations",
-  };
   const toggle = (id: string) =>
     setSelected((old) =>
       old.includes(id) ? old.filter((v) => v !== id) : [...old, id],
@@ -164,7 +160,7 @@ export function LockdownDialog({
                 >
                   {options.locks.map((k) => (
                     <option key={k} value={k}>
-                      {lockNames[k]}
+                      {policyName(k)}
                     </option>
                   ))}
                 </select>

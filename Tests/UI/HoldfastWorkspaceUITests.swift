@@ -21,7 +21,7 @@ final class HoldfastWorkspaceUITests: XCTestCase {
 
     func testEveryTabPresentsItsPage() {
         let pages: [(tab: String, marker: String)] = [
-            ("Retreats", "Live retreats"),
+            ("Retreats", "Running and planned"),
             ("History", "Past retreats"),
             ("Settings", "Device connection"),
             ("Dashboard", "Blocking Groups"),

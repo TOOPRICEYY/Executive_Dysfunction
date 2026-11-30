@@ -74,6 +74,34 @@ final class GroupNowStatusTests: XCTestCase {
         XCTAssertEqual(DashboardNowSummary(groups: []).headline, "Nothing is blocked right now")
     }
 
+    /// A group this device cannot enforce (no targets here, or enforcement
+    /// unconfirmed) is shown as "not enforced" on its row, so the headline
+    /// must not count it as blocking either.
+    func testSummaryLeavesOutGroupsThisDeviceDoesNotEnforce() {
+        let now = date(29, 10)
+        let summary = DashboardNowSummary(groups: [
+            .init(name: "Mac apps only", state: .blocking(until: date(29, 12)), isEnforced: false),
+            .init(name: "Evenings", state: .upcoming(at: date(29, 21)))
+        ])
+        XCTAssertEqual(summary.blockingCount, 0)
+        XCTAssertEqual(summary.headline, "Nothing is blocked right now")
+        XCTAssertTrue(summary.nextLine(now: now, calendar: calendar)?.hasPrefix("Next: Evenings starts ") ?? false)
+        XCTAssertNil(DashboardNowSummary(groups: [
+            .init(name: "Mac apps only", state: .blocking(until: date(29, 12)), isEnforced: false)
+        ]).nextLine(now: now, calendar: calendar))
+    }
+
+    /// A weekday alone is only unambiguous within the coming week: a lockdown
+    /// ending in ten days must name its date.
+    func testMomentNamesTheDateBeyondTheComingWeek() {
+        let now = date(29, 12)
+        let inThreeDays = GroupNowStatus.moment(date(29, 12).addingTimeInterval(3 * 86_400), now: now, calendar: calendar)
+        XCTAssertFalse(inThreeDays.contains(","), inThreeDays)
+        let inTenDays = GroupNowStatus.moment(date(29, 12).addingTimeInterval(10 * 86_400), now: now, calendar: calendar)
+        XCTAssertTrue(inTenDays.contains(","), inTenDays)
+        XCTAssertTrue(inTenDays.contains("Oct"), inTenDays)
+    }
+
     func testLaneLayoutClampsAndSortsInForceFirst() {
         let start = calendar.startOfDay(for: date(29, 12))
         XCTAssertEqual(ScheduleLanes.fraction(of: date(29, 12), dayStart: start, calendar: calendar), 0.5, accuracy: 0.001)

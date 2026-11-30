@@ -39,6 +39,11 @@ struct DesktopEnforcementPolicy: Codable, Equatable {
     var lockdownSessions: [DesktopLockdownSession]?
     /// Shared cancellation cannot authorize unrelated rule weakening.
     var lockdownCancellationAuthorization: DesktopLockdownCancellationAuthorization? = nil
+    /// The build (CFBundleVersion) of the app that published this policy. The
+    /// filter refuses a policy from an app build older than one it has
+    /// already accepted (`DesktopPublisherBuildFloor`). Optional so policies
+    /// from older builds decode; not part of `hasSameContent`.
+    var publisherBuild: Int? = nil
 
     static let empty = DesktopEnforcementPolicy(
         revision: 0,
@@ -337,6 +342,9 @@ struct DesktopLockdownPolicy: Codable, Equatable {
         temporaryAllowanceResetDays != nil
             || effectiveTemporaryAccessPassageWordCount != min(300, max(20, passageWordCount))
             || effectiveTemporaryAccessWaitMinutes > 0
+            // The block page offers up to an hour; a smaller session maximum
+            // is enforced by the native path (DesktopPauseBound).
+            || effectiveMaximumTemporaryAccessMinutes < BlockPagePauseDuration.longestMinutes
     }
 
     var permitsAnyTemporaryAccess: Bool {
@@ -419,9 +427,17 @@ struct DesktopBlockProfile: Equatable {
     /// A pending pause is published only while it is still pending, opens no
     /// later than a day from now (the longest wait) and lasts no longer than
     /// the rule's session maximum from its opening.
+    ///
+    /// The grant rounds its opening up to a whole second, so a full-day wait
+    /// published within that second lands just past `now + 1440 min`; the
+    /// same few seconds of slack the cross-device receive path allows keep
+    /// such a pause. The slack only admits a later opening, never an earlier.
+    static let pendingOpeningSlack: TimeInterval = 5
+
     static func clampedPendingPause(_ interval: DateInterval?, maximumMinutes: Int, now: Date) -> DateInterval? {
         guard let interval, interval.start > now, maximumMinutes > 0,
-              interval.start <= now.addingTimeInterval(TimeInterval(TemporaryAccessWait.range.upperBound) * 60)
+              interval.start <= now.addingTimeInterval(
+                TimeInterval(TemporaryAccessWait.range.upperBound) * 60 + pendingOpeningSlack)
         else { return nil }
         let end = min(interval.end, interval.start.addingTimeInterval(TimeInterval(maximumMinutes) * 60))
         guard end > interval.start else { return nil }
@@ -615,6 +631,37 @@ enum DesktopPolicyRestrictionEvaluator {
 struct AuthenticatedDesktopPolicy: Codable, Equatable {
     var policy: DesktopEnforcementPolicy
     var authenticationCode: String
+}
+
+extension DesktopEnforcementPolicy {
+    /// While the clock guard reports the wall clock moved, keeps a Retreat
+    /// copy the previous policy held if trusted time is still inside its
+    /// planned interval but wall time is past it, so moving the clock forward
+    /// does not end a Retreat early. It only ever keeps a rule the filter was
+    /// already enforcing, never past that rule's own `activeUntil` at trusted
+    /// time, and does nothing when the clocks agree or the policy carries a
+    /// sanctioned weakening authorization (a Retreat ended through its gate).
+    func carryingForwardRetreatRulesUnderClockTamper(
+        from previous: DesktopEnforcementPolicy,
+        at now: Date = Date()
+    ) -> DesktopEnforcementPolicy {
+        guard let trusted = ClockTamperGuard.shared.alternateDate(for: now), trusted < now else { return self }
+        if let authorizedUntil = weakeningAuthorizationExpiresAt, now < authorizedUntil { return self }
+        var result = self
+        for old in previous.rules where old.isEnabled {
+            guard let oldEnd = old.activeUntil,
+                  old.isWithinPlannedInterval(at: trusted),
+                  !old.isWithinPlannedInterval(at: now) else { continue }
+            if let index = result.rules.firstIndex(where: { $0.id == old.id }) {
+                if let newEnd = result.rules[index].activeUntil, newEnd < oldEnd {
+                    result.rules[index].activeUntil = oldEnd
+                }
+            } else {
+                result.rules.append(old)
+            }
+        }
+        return result
+    }
 }
 
 /// `NEFilterProviderConfiguration.vendorConfiguration` is the supported bridge
@@ -955,6 +1002,32 @@ private enum VendorPolicyDiagnosticOutcome: String, Equatable {
     case accepted
     case malformedRejected = "malformed-rejected"
     case missingRevision = "missing-revision"
+    case olderPublisherRejected = "older-publisher-rejected"
+}
+
+/// The filter's only check on who published a policy: never an app build
+/// older than one it already accepted. A policy without a build (written
+/// by a build from before this field) is accepted only until a build that
+/// sets it has been accepted.
+///
+/// This is deliberately all the vendor path checks. A stronger-only check
+/// there once rejected every later policy after a group was deleted, and
+/// the filter enforced a stale snapshot forever. The floor cannot do that:
+/// any newer or equal build is accepted, and installing the current build
+/// always clears a refusal. Known limit: an older app copy can still replace
+/// the filter itself with its own older version through system-extension
+/// activation, which this check cannot see.
+enum DesktopPublisherBuildFloor {
+    static func accepts(proposed: Int?, floor: Int?) -> Bool {
+        guard let floor else { return true }
+        guard let proposed else { return false }
+        return proposed >= floor
+    }
+
+    /// This app's build, published with every policy.
+    static var currentAppBuild: Int? {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap { Int($0) }
+    }
 }
 
 private struct VendorPolicyDiagnosticKey: Equatable {
@@ -1015,7 +1088,18 @@ final class ResilientDesktopPolicyLoader: @unchecked Sendable {
         if let proposedRevision = DesktopPolicyConfigurationTransport.revision(
             from: vendorConfiguration
         ), proposedRevision != ingestedVendorRevision {
-            if proposedRevision < cached.revision {
+            if let proposed = DesktopPolicyConfigurationTransport.policy(from: vendorConfiguration),
+               !DesktopPublisherBuildFloor.accepts(proposed: proposed.publisherBuild, floor: cached.publisherBuild) {
+                // An older kept copy of the app: its gates may be weaker.
+                // Latched, so the filter does not re-decode it on every flow;
+                // the next publish carries a new revision.
+                ingestedVendorRevision = proposedRevision
+                logVendorTransitionLocked(
+                    .olderPublisherRejected,
+                    proposedRevision: proposedRevision,
+                    cachedRevision: cached.revision
+                )
+            } else if proposedRevision < cached.revision {
                 logVendorTransitionLocked(
                     .rollbackRejected,
                     proposedRevision: proposedRevision,
@@ -1032,6 +1116,7 @@ final class ResilientDesktopPolicyLoader: @unchecked Sendable {
                 // end at the next routine save rather than at the time promised.
                 let merged = proposed
                     .carryingForwardSessions(from: cached, at: now)
+                    .carryingForwardRetreatRulesUnderClockTamper(from: cached, at: now)
                     .boundingPauses(from: cached, at: now)
                 cached = merged
                 logVendorTransitionLocked(
@@ -1091,6 +1176,7 @@ final class ResilientDesktopPolicyLoader: @unchecked Sendable {
             lock.lock()
             isRefreshing = false
             if let loaded, loaded.revision >= cached.revision,
+               DesktopPublisherBuildFloor.accepts(proposed: loaded.publisherBuild, floor: cached.publisherBuild),
                DesktopPolicyRestrictionEvaluator.canReplace(existing: cached, with: loaded, at: now) {
                 let loaded = loaded
                     .carryingForwardSessions(from: cached, at: now)

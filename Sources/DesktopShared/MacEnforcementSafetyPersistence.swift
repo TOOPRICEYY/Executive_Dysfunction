@@ -59,6 +59,25 @@ enum MacEnforcementSafetyPersistence {
     static let activationSafetyTriggeredAtKey = "desktop-enforcement.activation-safety.triggered-at"
     static let activationSafetyReasonKey = "desktop-enforcement.activation-safety.reason"
     static let sameBootResetReceiptDataKey = "desktop-enforcement.same-boot-reset.receipt-v1"
+    /// Set the first time the provider proves it is filtering on this Mac and
+    /// never cleared by any app action (reset, disable and removal leave it).
+    /// It decides whether "Cancel enable" may skip the passage: only a first
+    /// activation that never ran can be backed out of for free.
+    static let filterHasBeenEnabledKey = "desktop-enforcement.filter-has-been-enabled"
+
+    /// Either this app recorded a ready filter, or the root-owned status file
+    /// the provider writes exists (covering builds from before the key, and a
+    /// preferences domain that was wiped by hand). Fails towards "enabled".
+    static func filterHasBeenEnabled(
+        defaults: UserDefaults,
+        providerStatusFileExists: Bool
+    ) -> Bool {
+        defaults.bool(forKey: filterHasBeenEnabledKey) || providerStatusFileExists
+    }
+
+    static func recordFilterEnabled(defaults: UserDefaults) {
+        defaults.set(true, forKey: filterHasBeenEnabledKey)
+    }
 
     static func encode(_ receipt: MacEnforcementSameBootResetReceipt) throws -> Data {
         guard receipt.isWellFormed else {

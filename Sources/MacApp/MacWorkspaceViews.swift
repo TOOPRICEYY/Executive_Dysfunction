@@ -439,11 +439,6 @@ struct MacDashboardView<StatusContent: View>: View {
             .overlay { Rectangle().stroke(MacBrutalPalette.rule, lineWidth: 1) }
     }
 
-    private var availableRules: [CloudRulePreference] {
-        let activeIDs = Set(activeRules.map(\.id))
-        return baselineRules.filter { !activeIDs.contains($0.id) }
-    }
-
     private var baselineRuleIDs: Set<UUID> {
         Set(baselineRules.map(\.id))
     }
@@ -603,99 +598,6 @@ private struct MacDashboardRetreatRow: View {
         .overlay(alignment: .bottom) {
             Rectangle().fill(MacBrutalPalette.rule.opacity(0.65)).frame(height: 1)
         }
-    }
-}
-
-struct MacActivityGroupsView: View {
-    let groups: [CloudActivityGroup]
-    let onEdit: (CloudActivityGroup) -> Void
-    let onAdd: () -> Void
-    let onDelete: (CloudActivityGroup) -> Void
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 30) {
-                HStack(alignment: .bottom) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("ACTIVITY GROUPS")
-                            .font(.system(size: 34, weight: .semibold, design: .default))
-                            .tracking(-0.5)
-                        Text("REUSABLE LIVE OBJECTS. CHANGES APPLY EVERYWHERE.")
-                            .font(.system(.caption, design: .default, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("NEW GROUP", action: onAdd)
-                        .buttonStyle(MacBrutalButtonStyle(.primary))
-                }
-
-                Rectangle().fill(MacBrutalPalette.rule).frame(height: 2)
-
-                ForEach(groups) { group in
-                    Button { onEdit(group) } label: {
-                        MacActivityGroupRow(group: group)
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        Button("Delete Activity Group", role: .destructive) { onDelete(group) }
-                    }
-                }
-
-                if groups.isEmpty {
-                    Text("NO ACTIVITY GROUPS YET. CREATE ONE TO COLLECT WEBSITES, CATEGORIES, AND APPLICATION TARGETS.")
-                        .font(.system(.callout, design: .default, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 36)
-                }
-            }
-            .padding(28)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .background(MacBrutalPalette.canvas)
-    }
-}
-
-private struct MacActivityGroupRow: View {
-    let group: CloudActivityGroup
-
-    var body: some View {
-        HStack(spacing: 24) {
-            Rectangle()
-                .fill(MacBrutalPalette.signal)
-                .frame(width: 12, height: 54)
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(group.name.uppercased())
-                    .font(.system(.title3, design: .default, weight: .semibold))
-                Text("LIVE TARGET COLLECTION")
-                    .font(.system(.caption2, design: .default, weight: .bold))
-                    .foregroundStyle(.secondary)
-            }
-            .frame(minWidth: 220, alignment: .leading)
-
-            Text("\(group.domains.count) DOMAINS")
-            Text("\(group.websiteCategories.count) CATEGORIES")
-            Text("\(portableApplicationCount) APP TARGETS")
-            if group.deviceLocalSelectionCount > 0 {
-                Text("\(group.deviceLocalSelectionCount) DEVICE-LOCAL")
-            }
-            Spacer()
-            Text("EDIT →")
-                .fontWeight(.bold)
-        }
-        .font(.system(.caption, design: .default, weight: .medium))
-        .padding(.vertical, 18)
-        .padding(.horizontal, 4)
-        .contentShape(Rectangle())
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(MacBrutalPalette.rule.opacity(0.65)).frame(height: 1)
-        }
-    }
-
-    private var portableApplicationCount: Int {
-        group.macApplicationIdentifiers.count
-            + group.windowsExecutablePaths.count
-            + group.windowsPublisherRules.count
     }
 }
 

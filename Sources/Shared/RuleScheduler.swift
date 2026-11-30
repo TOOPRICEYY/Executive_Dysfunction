@@ -52,12 +52,25 @@ struct RuleScheduler {
     }
 
     private func lockdownSchedule(_ session: TimedLockdownSession) -> DeviceActivitySchedule {
-        let components: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
-        return DeviceActivitySchedule(
-            intervalStart: Calendar.current.dateComponents(components, from: session.monitoringInterval.start),
-            intervalEnd: Calendar.current.dateComponents(components, from: session.monitoringInterval.end),
+        DeviceActivitySchedule(
+            intervalStart: Self.absoluteComponents(session.monitoringInterval.start),
+            intervalEnd: Self.absoluteComponents(session.monitoringInterval.end),
             repeats: false
         )
+    }
+
+    /// An instant as schedule components that carry their time zone, so a
+    /// later time-zone change cannot move it. Without `timeZone` Screen Time
+    /// reads the components in whatever zone is current when it evaluates
+    /// them, which stretches a pause or shifts a lockdown's end. Recurring
+    /// time blocks are deliberately local and do not use this.
+    static func absoluteComponents(_ date: Date, timeZone: TimeZone = .current) -> DateComponents {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        var components = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        components.calendar = calendar
+        components.timeZone = timeZone
+        return components
     }
 
     static func requiredActivityCount(for rules: [BlockingRule]) -> Int {
@@ -73,6 +86,17 @@ struct RuleScheduler {
     }
 
     func rebuildMonitoring(for rules: [BlockingRule]) -> [String] {
+        rebuildMonitoringReport(for: rules).errors
+    }
+
+    /// `unmonitoredRuleIDs`: enabled groups with at least one time block that
+    /// has no Screen Time monitor (over budget, or refused by the system).
+    /// Such a block is never shielded, so the group must not be shown as
+    /// blocking.
+    func rebuildMonitoringReport(
+        for rules: [BlockingRule],
+        appDefault: LockdownConfiguration = SharedConfiguration.loadLockdownConfiguration()
+    ) -> (errors: [String], unmonitoredRuleIDs: Set<UUID>) {
         var errors: [String] = []
         let now = Date()
         let sessions = SharedConfiguration.loadTimedLockdowns()
@@ -160,8 +184,19 @@ struct RuleScheduler {
             )
         }
 
+        // Locked and Retreat groups first, by strictness; unlocked last. A
+        // cheap unlocked group can no longer crowd a locked one out.
+        let budgetJobs = windowJobs.map { job in
+            MonitorBudget.Job(ruleID: job.rule.id, windowID: job.window.id,
+                              priority: MonitorPriority(job.rule.lockdownPolicy.configuration(appDefault: appDefault)))
+        }
+        let allocation = MonitorBudget.allocate(budgetJobs, capacity: capacity.scheduledWindowCount)
+        var unmonitoredRuleIDs = allocation.unmonitoredRuleIDs
+        let scheduledJobs = allocation.scheduled.compactMap { slot in
+            windowJobs.first { $0.rule.id == slot.ruleID && $0.window.id == slot.windowID }
+        }
         var monitoredWindowIDs: Set<UUID> = []
-        for job in windowJobs.prefix(capacity.scheduledWindowCount) {
+        for job in scheduledJobs {
             let descriptor = MonitorDescriptor.window(
                 ruleID: job.rule.id,
                 windowID: job.window.id
@@ -173,6 +208,7 @@ struct RuleScheduler {
                 )
                 monitoredWindowIDs.insert(job.window.id)
             } catch {
+                unmonitoredRuleIDs.insert(job.rule.id)
                 errors.append(monitoringError(for: job.rule.name, error: error))
             }
         }
@@ -241,7 +277,7 @@ struct RuleScheduler {
         }
 
         reconcileScheduledWindows(rules: rules, monitoredWindowIDs: monitoredWindowIDs)
-        return errors
+        return (errors, unmonitoredRuleIDs)
     }
 
     /// Registration, not the capacity estimate, authorizes suspension. The
@@ -352,12 +388,9 @@ struct RuleScheduler {
     /// Screen Time itself lifts the shield at the opening (intervalDidStart)
     /// and restores it at the end (intervalDidEnd) without the app.
     private func allowanceSchedule(for allowance: RuleTimeAllowance, now: Date) -> DeviceActivitySchedule {
-        let calendar = Calendar.current
-        let components: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
         let interval = Self.allowanceInterval(for: allowance, now: now)
-        let start = calendar.dateComponents(components, from: interval.start)
-        let end = calendar.dateComponents(components, from: interval.end)
-        return DeviceActivitySchedule(intervalStart: start, intervalEnd: end, repeats: false)
+        return DeviceActivitySchedule(intervalStart: Self.absoluteComponents(interval.start),
+                                      intervalEnd: Self.absoluteComponents(interval.end), repeats: false)
     }
 
     /// Never starts before the grant opens. `opensAt` is already a whole

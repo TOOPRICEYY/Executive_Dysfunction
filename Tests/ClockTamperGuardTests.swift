@@ -52,7 +52,8 @@ final class ClockTamperGuardTests: XCTestCase {
             anchor: first.anchor
         )
         XCTAssertTrue(afterReboot.tampered)
-        XCTAssertEqual(afterReboot.trustedNow, start)
+        // The lower bound: last trusted time plus this boot's 30 s of uptime.
+        XCTAssertEqual(afterReboot.trustedNow, start.addingTimeInterval(30))
     }
 
     func testTamperedEvaluationEnforcesUnionOfBothInstants() {
@@ -78,6 +79,37 @@ final class ClockTamperGuardTests: XCTestCase {
         XCTAssertTrue(policy.activeRules(at: evening, calendar: calendar).isEmpty)
         ClockTamperGuard.shared.setOffsetForTesting(-8 * 3_600)
         XCTAssertEqual(policy.activeRules(at: evening, calendar: calendar).count, 1)
+    }
+
+    // Audit round 1, finding 6: moving the clock forward past a Retreat's end
+    // must not let the next policy drop its copies in the filter.
+    func testFilterKeepsARetreatCopyWhileTrustedTimeIsInsideItsRun() {
+        let end = start.addingTimeInterval(3_600)
+        var copy = DesktopEnforcementRule(
+            id: UUID(), name: "Retreat copy", isEnabled: true, enforcementMode: .blockList,
+            windows: [.init(weekdays: [1, 2, 3, 4, 5, 6, 7], startMinutes: 0, endMinutes: 1_440)],
+            domains: ["example.com"], macApplicationIdentifiers: [], windowsExecutablePaths: [],
+            windowsPublisherRules: [],
+            lockdown: DesktopLockdownPolicy(severity: "delayed", unlockDelayDays: 3, passageWordCount: 40,
+                confirmationWindowHours: 24, editWindowHours: 24, allowsTimeExtensions: false,
+                maximumTimeExtensionHours: 1))
+        copy.activeFrom = start
+        copy.activeUntil = end
+        let previous = DesktopEnforcementPolicy(revision: 1, issuedAt: start, rules: [copy], weakeningAuthorizationExpiresAt: nil)
+        let next = DesktopEnforcementPolicy(revision: 2, issuedAt: start, rules: [], weakeningAuthorizationExpiresAt: nil)
+        let wall = end.addingTimeInterval(600)
+
+        // Clocks agree: the Retreat really ended, nothing is carried.
+        XCTAssertTrue(next.carryingForwardRetreatRulesUnderClockTamper(from: previous, at: wall).rules.isEmpty)
+        // Wall clock moved 30 minutes forward: trusted time is inside the run.
+        ClockTamperGuard.shared.setOffsetForTesting(-1_800)
+        let kept = next.carryingForwardRetreatRulesUnderClockTamper(from: previous, at: wall)
+        XCTAssertEqual(kept.rules.map(\.id), [copy.id])
+        XCTAssertEqual(kept.activeRules(at: wall).map(\.id), [copy.id])
+        // A sanctioned early end (authorized weakening) is not overridden.
+        var authorized = next
+        authorized.weakeningAuthorizationExpiresAt = wall.addingTimeInterval(120)
+        XCTAssertTrue(authorized.carryingForwardRetreatRulesUnderClockTamper(from: previous, at: wall).rules.isEmpty)
     }
 
     private func reading(_ uptime: TimeInterval) -> SystemClockReading {

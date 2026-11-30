@@ -23,6 +23,7 @@ extension AppModel {
             ruleUnlockPhases: ruleUnlockPhases,
             retreatUnlockPhases: retreatUnlockPhases,
             redaction: redaction,
+            offDeviceGroupIDs: deviceRules.excluded,
             now: now
         )
     }
@@ -89,4 +90,99 @@ extension AppModel {
         return "All Screen Time restrictions were cleared and the current schedule was reapplied. "
             + "Confirm a rule still blocks during its next window: Apple's selection tokens are tied to the authorisation that issued them."
     }
+}
+
+/// What clearing every Screen Time restriction costs right now.
+///
+/// The reset revokes Family Controls authorization, which removes every
+/// shield and anti-uninstall at once, so it is the strongest weakening this
+/// app can perform. With nothing holding it stays a confirmation. While any
+/// lock, Retreat or lockdown holds, it needs the strictest of their passages;
+/// and a hold whose unlock has a wait or checkpoints must be in its unlocked
+/// phase first, or the reset would be a way around the wait.
+enum ScreenTimeResetGate {
+    struct Hold: Equatable {
+        var name: String
+        var passageWordCount: Int
+        /// The hold's own unlock has a delay or daily checkpoints.
+        var hasWait: Bool
+        /// Its unlock is complete and its edit window is open.
+        var isUnlocked: Bool
+    }
+
+    enum Requirement: Equatable {
+        case confirmation
+        case passage(wordCount: Int)
+        case unlockFirst(String)
+    }
+
+    static func requirement(for holds: [Hold]) -> Requirement {
+        let holding = holds.filter { !$0.isUnlocked }
+        guard !holding.isEmpty else { return .confirmation }
+        if let waiting = holding.first(where: \.hasWait) {
+            return .unlockFirst("\(waiting.name) is locked with a waiting period. Complete its unlock first; clearing Screen Time restrictions must not skip that wait.")
+        }
+        return .passage(wordCount: min(300, max(20, holding.map(\.passageWordCount).max() ?? 40)))
+    }
+
+    /// Recorded for every reset, before access is revoked.
+    static func bypassEvent(at now: Date, whileLocked: Bool) -> BypassEvent {
+        BypassEvent(
+            id: UUID(), groupID: allScreenTimeGroupID,
+            groupName: whileLocked ? "All Screen Time restrictions (reset while locked)" : "All Screen Time restrictions (reset)",
+            grantedAt: now, expiresAt: now.addingTimeInterval(60), grantedMinutes: 1, source: .emergencyDisable
+        )
+    }
+
+    static let allScreenTimeGroupID = UUID(uuidString: "00000000-0000-0000-0000-00000000E1E1")!
+}
+
+extension AppModel {
+    /// Every lock, Retreat and lockdown that holds on this iPhone now.
+    func screenTimeResetHolds(now: Date = CloudTrustedTime.now()) -> [ScreenTimeResetGate.Hold] {
+        var holds: [ScreenTimeResetGate.Hold] = []
+        if lockdownConfiguration.isEnabled {
+            holds.append(.init(name: "App-wide change protection", passageWordCount: lockdownConfiguration.passageWordCount,
+                hasWait: lockdownConfiguration.unlockDelayDays > 0 || lockdownConfiguration.repeatConfirmations,
+                isUnlocked: !isEditingLocked))
+        }
+        for rule in rules {
+            let configuration = ruleLockdownConfiguration(for: rule)
+            guard configuration.isEnabled else { continue }
+            holds.append(.init(name: "“\(rule.name)”", passageWordCount: configuration.passageWordCount,
+                hasWait: configuration.unlockDelayDays > 0 || configuration.repeatConfirmations,
+                isUnlocked: !isRuleEditingLocked(rule.id, now: now)))
+        }
+        for retreat in retreats where retreat.state == .active {
+            let policy = retreatChangePolicy(for: retreat.id)
+            var unlocked = false
+            if case .unlocked = retreatUnlockPhase(for: retreat.id, now: now) { unlocked = true }
+            holds.append(.init(name: "The Retreat “\(retreat.name)”",
+                passageWordCount: policy?.passageWordCount ?? ScreenTimeResetGate.defaultPassageWordCount,
+                hasWait: (policy?.requiresAuthorization ?? false) && ((policy?.unlockDelayDays ?? 0) > 0 || (policy?.repeatConfirmations ?? false)),
+                isUnlocked: (policy?.requiresAuthorization ?? false) && unlocked))
+        }
+        for session in activeTimedLockdowns {
+            holds.append(.init(name: "A lockdown", passageWordCount: session.earlyExitPassage.split(separator: " ").count,
+                hasWait: false, isUnlocked: false))
+        }
+        return holds
+    }
+
+    func screenTimeResetRequirement(now: Date = CloudTrustedTime.now()) -> ScreenTimeResetGate.Requirement {
+        ScreenTimeResetGate.requirement(for: screenTimeResetHolds(now: now))
+    }
+
+    /// Writes the bypass-history event and tamper-journal entry every reset
+    /// leaves, whether or not anything was locked.
+    func recordScreenTimeReset(whileLocked: Bool, now: Date = Date()) {
+        BypassHistoryStore.record([ScreenTimeResetGate.bypassEvent(at: now, whileLocked: whileLocked)],
+            defaults: SharedConfiguration.bypassHistoryDefaults, at: now)
+        TamperJournal.shared.record(.screenTimeReset, detail: whileLocked ? "passage typed while locked" : "nothing was locked", at: now)
+        TamperJournalCloudMirror.publish(TamperJournal.shared.events())
+    }
+}
+
+extension ScreenTimeResetGate {
+    static let defaultPassageWordCount = 40
 }

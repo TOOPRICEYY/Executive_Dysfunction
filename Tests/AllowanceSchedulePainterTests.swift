@@ -48,28 +48,6 @@ final class AllowanceSchedulePainterTests: XCTestCase {
         XCTAssertFalse(AllowanceScheduleGridGeometry.showsTimeLabel(forSlot: 47))
     }
 
-    func testResponsiveLayoutUsesCompactModeWhenThreeColumnsWouldCrushGrid() {
-        XCTAssertEqual(
-            AllowanceScheduleResponsiveLayout.mode(for: 1_039),
-            .compact
-        )
-        XCTAssertEqual(
-            AllowanceScheduleResponsiveLayout.mode(for: 720),
-            .compact
-        )
-    }
-
-    func testResponsiveLayoutKeepsThreeColumnsAtComfortableWidth() {
-        XCTAssertEqual(
-            AllowanceScheduleResponsiveLayout.mode(for: 1_040),
-            .threeColumn
-        )
-        XCTAssertEqual(
-            AllowanceScheduleResponsiveLayout.mode(for: 1_400),
-            .threeColumn
-        )
-    }
-
     func testWeekdayEveningWindowRoundTripsThroughPaintCells() {
         let source = CloudTimeWindow(
             weekdays: [2, 3, 4, 5, 6],

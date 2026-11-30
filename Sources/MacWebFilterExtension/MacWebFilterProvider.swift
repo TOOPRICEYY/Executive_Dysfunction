@@ -80,7 +80,8 @@ final class MacWebFilterProvider: NEFilterDataProvider, @unchecked Sendable {
         // Before any policy evaluation: from here on a wall-clock change makes
         // rule windows and lockdowns stricter, not looser.
         TamperJournal.shared.install(storage: UserDefaults.standard, origin: "mac-filter")
-        ClockTamperGuard.shared.install()
+        // No network time here; see TrustedClock.evaluate.
+        ClockTamperGuard.shared.install(trustsWallAheadAfterRestart: true)
         let now = Date()
         let operationToken = beginProviderSettingsLifecycle()
         let policy = refreshTemporaryPauses(

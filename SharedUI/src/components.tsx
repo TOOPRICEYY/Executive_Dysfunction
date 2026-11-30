@@ -1,9 +1,15 @@
 import type React from "react";
-import { useEffect, useRef, useId } from "react";
-import { LockKey, LockOpen } from "@phosphor-icons/react";
-import type { Group, UnlockState } from "./contract.ts";
-import { clock, days, daySegments } from "./presentation.ts";
-import { labels, duration, when } from "./view-format.ts";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
+import { CaretDown, LockKey, LockOpen } from "@phosphor-icons/react";
+import type { UnlockState } from "./contract.ts";
+import { when } from "./view-format.ts";
 import { unlockView } from "./controls.ts";
 
 export function SectionHeading({
@@ -25,78 +31,76 @@ export function SectionHeading({
     </div>
   );
 }
-export function Empty({ title, detail }: { title: string; detail: string }) {
+/**
+ * A panel whose body can be hidden, with a one-line summary that stays
+ * visible. Used for the dashboard's secondary sections.
+ */
+export function Collapsible({
+  title,
+  summary,
+  label,
+  open,
+  setOpen,
+  className = "",
+  children,
+}: {
+  title: React.ReactNode;
+  summary?: React.ReactNode;
+  /** The toggle's accessible name, when the title alone is not it. */
+  label?: string;
+  open: boolean;
+  setOpen(open: boolean): void;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  const body = useId();
   return (
-    <section className="empty">
-      <h2>{title}</h2>
-      <p>{detail}</p>
+    <section
+      className={`panel collapsible ${className}`.trim()}
+      aria-label={label}
+    >
+      <button
+        type="button"
+        className="collapse-head"
+        aria-expanded={open}
+        aria-controls={body}
+        aria-label={label}
+        onClick={() => setOpen(!open)}
+      >
+        <span>
+          <strong>{title}</strong>
+          {summary && <small>{summary}</small>}
+        </span>
+        <CaretDown
+          size={14}
+          weight="bold"
+          className="collapse-caret"
+          aria-hidden="true"
+        />
+      </button>
+      {open && (
+        <div className="collapse-body" id={body}>
+          {children}
+        </div>
+      )}
     </section>
   );
 }
-export function ScheduleStrip({ group }: { group: Group }) {
-  return (
-    <div
-      className="schedule-strip"
-      aria-label={`${group.schedule.mode === "allow" ? "Allowance" : "Blocking"} windows by day`}
-    >
-      {days.map((day) => (
-        <div key={day.id}>
-          <span>{day.name}</span>
-          <div className="day-track">
-            {daySegments(group.schedule.slots, day.id).map(
-              ([start, end], i) => (
-                <i
-                  key={i}
-                  style={{
-                    left: `${(start / 1440) * 100}%`,
-                    width: `${((end - start) / 1440) * 100}%`,
-                  }}
-                  title={`${day.name} ${clock(start)}–${clock(end)}`}
-                />
-              ),
-            )}
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-export function GroupCard({
-  group: g,
-  onEdit,
-  onAccess,
-  onResume,
+/** Closes the surrounding dialog, asking first if it holds unsaved work. */
+const ModalClose = createContext<() => void>(() => {});
+/** A dialog's own Cancel button, with the same discard check as Escape. */
+export function CancelButton({
+  disabled,
+  children = "Cancel",
 }: {
-  group: Group;
-  onEdit(): void;
-  onAccess?: () => void;
-  onResume?: () => void;
+  disabled?: boolean;
+  children?: React.ReactNode;
 }) {
+  const close = useContext(ModalClose);
   return (
-    <article className={`group-card panel status-${g.status}`}>
-      <div className="section-heading">
-        <h3>{g.name}</h3>
-        <span className="tag">{labels[g.status]}</span>
-      </div>
-      <p className="group-detail">
-        {g.detail}
-        {g.suspendedUntil && <> · until {duration(g.suspendedUntil)}</>}
-      </p>
-      <ScheduleStrip group={g} />
-      <div className="card-bottom">
-        <span>
-          {g.domains.length} websites ·{" "}
-          {g.applicationSummary ?? `${g.applications.length} apps`}
-        </span>
-        <div className="actions">
-          {onAccess && <button onClick={onAccess}>Temporary access</button>}
-          {onResume && <button onClick={onResume}>Resume blocking</button>}
-          <button aria-label={`Edit ${g.name}`} onClick={onEdit}>
-            Open group
-          </button>
-        </div>
-      </div>
-    </article>
+    <button type="button" disabled={disabled} onClick={close}>
+      {children}
+    </button>
   );
 }
 export function Modal({
@@ -105,15 +109,33 @@ export function Modal({
   onClose,
   busy = false,
   wide = false,
+  dirty = false,
+  discard = "Discard your changes?",
 }: {
   title: string;
   children: React.ReactNode;
   onClose(): void;
   busy?: boolean;
   wide?: boolean;
+  /**
+   * Real unsaved work (an edited draft, typed passage text): Escape, Close
+   * and Cancel ask before throwing it away. Nothing is asked otherwise.
+   */
+  dirty?: boolean;
+  discard?: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleID = useId();
+  const [confirming, setConfirming] = useState(false);
+  const keep = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (confirming) keep.current?.focus();
+  }, [confirming]);
+  const requestClose = () => {
+    if (busy) return;
+    if (dirty && !confirming) setConfirming(true);
+    else if (!dirty) onClose();
+  };
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
@@ -134,16 +156,39 @@ export function Modal({
       aria-labelledby={titleID}
       onCancel={(e) => {
         e.preventDefault();
-        if (!busy) onClose();
+        // Escape on the question itself means "keep editing".
+        if (confirming) setConfirming(false);
+        else requestClose();
       }}
     >
       <header className="dialog-heading">
         <h2 id={titleID}>{title}</h2>
-        <button disabled={busy} aria-label="Close dialog" onClick={onClose}>
+        <button
+          disabled={busy}
+          aria-label="Close dialog"
+          onClick={requestClose}
+        >
           Close
         </button>
       </header>
-      {children}
+      {confirming && (
+        <div className="discard-bar" role="alert" data-discard>
+          <p>{discard}</p>
+          <div className="actions">
+            <button
+              type="button"
+              ref={keep}
+              onClick={() => setConfirming(false)}
+            >
+              Keep editing
+            </button>
+            <button type="button" className="danger" onClick={onClose}>
+              Discard
+            </button>
+          </div>
+        </div>
+      )}
+      <ModalClose.Provider value={requestClose}>{children}</ModalClose.Provider>
     </dialog>
   );
 }
@@ -233,27 +278,53 @@ export function NumberField({
   min,
   max,
   onChange,
+  free = false,
+  hint,
 }: {
   label: string;
   value: number;
   min: number;
   max: number;
   onChange(value: number): void;
+  /**
+   * Keep what is typed, even empty or out of range, and report anything that
+   * is not a whole number as NaN. The form validates in code and says what
+   * is wrong; nothing is left to browser validation.
+   */
+  free?: boolean;
+  /** Plain-language reading of the value, e.g. "1 hour 30 minutes". */
+  hint?: string;
 }) {
+  const [text, setText] = useState(String(value));
+  // Follow changes made elsewhere (a reset, a host update) without fighting
+  // what is being typed.
+  useEffect(() => {
+    if (Number.isFinite(value) && Number(text) !== value)
+      setText(String(value));
+  }, [value]);
+  const invalid =
+    free && !(Number.isInteger(value) && value >= min && value <= max);
   return (
     <label className="number-field">
       {label}
       <input
         type="number"
-        value={value}
+        inputMode="numeric"
+        value={free ? text : value}
         min={min}
         max={max}
-        required
+        step={1}
+        aria-invalid={invalid || undefined}
         onChange={(e) => {
-          const n = Number(e.target.value);
-          if (Number.isInteger(n)) onChange(n);
+          const raw = e.target.value;
+          const n = raw.trim() === "" ? NaN : Number(raw);
+          if (free) {
+            setText(raw);
+            onChange(Number.isInteger(n) ? n : NaN);
+          } else if (Number.isInteger(n)) onChange(n);
         }}
       />
+      {hint && <small className="field-note">{hint}</small>}
     </label>
   );
 }

@@ -8,6 +8,7 @@ import type {
 } from "./contract.ts";
 import { ConfirmDialog, NumberField, UnlockCard } from "./components.tsx";
 import { appLockProblem } from "./controls.ts";
+import { DeviceRulesSection } from "./DeviceRules.tsx";
 
 type Send = (command: Command) => Promise<Reply | null>;
 
@@ -84,6 +85,14 @@ export function Settings({
           </button>
         </div>
       </section>
+      {supports("deviceRules") && snapshot.deviceRules && (
+        <DeviceRulesSection
+          snapshot={snapshot}
+          rules={snapshot.deviceRules}
+          send={send}
+          busy={busy}
+        />
+      )}
       <section className="panel settings">
         <h2>Appearance</h2>
         <p>Choose the interface theme and highlight color.</p>
@@ -247,7 +256,7 @@ export function Settings({
       {confirming === "resetScreenTime" && (
         <ConfirmDialog
           title="Clear all restrictions?"
-          message="This revokes Screen Time access, which discards every restriction Holdfast holds, including ones it can no longer identify, then asks for access again and reapplies your schedules. Nothing is enforced until you grant access again. Your chosen apps stay on this device, but check that each group still blocks during its next window."
+          message="This revokes Screen Time access, which discards every restriction Holdfast holds, including ones it can no longer identify, then asks for access again and reapplies your schedules. Nothing is enforced until you grant access again. Your chosen apps stay on this device, but check that each group still blocks during its next window. While a lock, Retreat or lockdown holds, you will be asked to type its passage (a lock with a waiting period must be unlocked first), and every reset is recorded in your bypass history."
           confirm="Clear restrictions"
           danger
           busy={busy}

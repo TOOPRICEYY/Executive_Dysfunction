@@ -156,7 +156,11 @@ private func page(host: String, now: Date = Date()) -> String {
             policyRevision: status?.revision ?? 0,
             at: now
         ) else { return nil }
-        return BlockPageTemporaryPauseOption(rule: rule, challenge: challenge)
+        let offered = BlockPagePauseDuration.offeredSeconds(
+            maximumMinutes: rule.maximumTemporaryAccessMinutes,
+            sessionStartedAt: pauseStore.openSessionStart(for: rule.id, at: now), at: now)
+        guard !offered.isEmpty else { return nil }
+        return BlockPageTemporaryPauseOption(rule: rule, challenge: challenge, offeredSeconds: offered)
     }
     return BlockPageRenderer.html(
         host: host,
@@ -220,6 +224,14 @@ private func response(to request: BlockPageHTTPRequest, now: Date = Date()) -> D
         among: status.blockPageRules ?? []
     )
     let currentRule = eligible.first { $0.id == ruleID }
+    // The group's maximum bounds an unbroken run of pauses, not each one: a
+    // grant made while one is open continues its session.
+    if let currentRule,
+       !BlockPagePauseDuration.offeredSeconds(maximumMinutes: currentRule.maximumTemporaryAccessMinutes,
+            sessionStartedAt: pauseStore.openSessionStart(for: ruleID, at: now), at: now).contains(durationSeconds) {
+        return requestError(status: 409, reason: "Conflict",
+            message: "This group allows at most \(currentRule.maximumTemporaryAccessMinutes ?? 0) minutes of access in a row. No exception was made.")
+    }
     switch challengeStore.redeem(
         token: token,
         host: host,

@@ -75,4 +75,28 @@ final class RetreatIntervalTests: XCTestCase {
         XCTAssertFalse(DesktopPolicyRestrictionEvaluator.isSameOrStricter(old: rule, new: shortened))
         XCTAssertTrue(DesktopPolicyRestrictionEvaluator.isSameOrStricter(old: rule, new: rule))
     }
+
+    // Audit round 1, finding 2: an "App default" group under a published
+    // app-wide lock compiles to a locked Mac rule, and deleting it is refused.
+    func testAppDefaultGroupIsLockedOnTheMacAndCannotBeDeletedFreely() throws {
+        let now = Date(timeIntervalSince1970: 1_790_000_000)
+        var group = CloudBlockingGroup(name: "Inherits", isEnabled: true)
+        group.targets = CloudBlockingTargets(domains: [CloudDomainPreference(domain: "news.example", category: "news", source: "user")])
+        group.modificationPolicy = CloudRuleLockdownPreference(severity: "appDefault")
+        let lock = CloudRuleLockdownPreference(severity: "delayed", unlockDelayDays: 3, passageWordCount: 80)
+        var document = CloudPreferencesDocument(
+            baseline: CloudBaseline(blockingGroups: [group]),
+            appDefaultPolicy: CloudAppDefaultPolicy(policy: lock, publisherID: UUID(), modifiedAt: now)
+        )
+        document.rebuildLegacyRuleProjection(at: now)
+        let existing = DesktopEnforcementPolicy(blockProfile: DesktopBlockProfile(cloudRules: document.rules), revision: 1, lockdownSessions: nil)
+        let rule = try XCTUnwrap(existing.rules.first)
+        XCTAssertEqual(rule.lockdown.severity, "delayed")
+        XCTAssertEqual(RemoteWeakeningHold.holdDuration(for: rule.lockdown), 3 * 86_400)
+
+        document.baseline.blockingGroups.removeAll()
+        document.rebuildLegacyRuleProjection(at: now)
+        let deleted = DesktopEnforcementPolicy(blockProfile: DesktopBlockProfile(cloudRules: document.rules), revision: 1, lockdownSessions: nil)
+        XCTAssertFalse(DesktopPolicyRestrictionEvaluator.canReplace(existing: existing, with: deleted, at: now))
+    }
 }

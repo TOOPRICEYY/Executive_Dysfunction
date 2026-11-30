@@ -74,7 +74,11 @@ public struct HoldfastWebView {
                                       userInfo: [NSLocalizedDescriptionKey: "The device returned an invalid response."])
                     }
                     reply["ok"] = true; reply["result"] = object
-                } catch { reply["ok"] = false; reply["error"] = error.localizedDescription }
+                } catch {
+                    reply["ok"] = false; reply["error"] = error.localizedDescription
+                    // A passage that can no longer be used: the screen offers a new one.
+                    if (error as NSError).userInfo["HoldfastChallengeEnded"] as? Bool == true { reply["challengeEnded"] = true }
+                }
                 guard epoch == self.generation, self.trusted(view.url),
                       let encoded = try? JSONSerialization.data(withJSONObject: reply, options: [.fragmentsAllowed]),
                       let json = String(data: encoded, encoding: .utf8) else { return }

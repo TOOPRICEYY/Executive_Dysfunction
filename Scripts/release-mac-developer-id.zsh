@@ -50,12 +50,13 @@ if [[ "$(print -rn -- "$SPARKLE_KEY" | base64 -D 2>/dev/null | wc -c | tr -d ' '
 fi
 
 print "==> Building the shared interface"
-(cd "$ROOT/SharedUI" && npm run build)
+# A fresh or outdated install is rebuilt exactly from the lockfile.
+(cd "$ROOT/SharedUI" && { [[ -d node_modules && ! package-lock.json -nt node_modules ]] || npm ci; } && npm run build)
 
-print "==> Building Holdfast (Release, unsigned)"
+print "==> Building Holdfast (Release, unsigned, clean)"
 xcodebuild -project "$ROOT/Holdfast.xcodeproj" -scheme HoldfastMac -configuration Release \
   -destination 'generic/platform=macOS' -derivedDataPath "$DERIVED" \
-  CODE_SIGNING_ALLOWED=NO HOLDFAST_SPARKLE_PUBLIC_ED_KEY="$SPARKLE_KEY" build
+  CODE_SIGNING_ALLOWED=NO HOLDFAST_SPARKLE_PUBLIC_ED_KEY="$SPARKLE_KEY" clean build  # never seal stale products from an earlier build
 
 APP="$DERIVED/Build/Products/Release/Holdfast.app"
 FILTER="$APP/Contents/Library/SystemExtensions/$FILTER_ID.systemextension"
@@ -97,24 +98,33 @@ cp "$FILTER_PROFILE" "$FILTER/Contents/embedded.provisionprofile"
 
 SIGN=(codesign --force --options runtime --timestamp --sign "$IDENTITY")
 print "==> Signing with $IDENTITY"
-# Inside out: nested code first, the app last.
-find "$APP/Contents" -type f \( -name '*.dylib' -o -perm -111 \) \
-  -not -path "$FILTER/*" -not -path "$SPARKLE/*" -not -path "$APP/Contents/MacOS/Holdfast" | while read -r item; do
-  file -b "$item" | grep -q 'Mach-O' && "${SIGN[@]}" "$item"
-done
-# Sparkle ships its helpers ad-hoc signed. Re-sign each bundle inside out, per
-# Sparkle's sandboxing guide, without --deep. The app has the network client
-# entitlement, so the Downloader XPC service is unused: remove it rather than
-# ship and sign code that never runs.
+# Sparkle ships its helpers ad-hoc signed; the loop below re-signs them inside
+# out with everything else. The app has the network client entitlement, so the
+# Downloader XPC service is unused: remove it rather than ship code that never runs.
 rm -rf "$SPARKLE/Versions/B/XPCServices/Downloader.xpc"
-"${SIGN[@]}" "$SPARKLE/Versions/B/XPCServices/Installer.xpc"
-"${SIGN[@]}" "$SPARKLE/Versions/B/Autoupdate"
-"${SIGN[@]}" "$SPARKLE/Versions/B/Updater.app"
-"${SIGN[@]}" "$SPARKLE"
+# Inside out: nested code bundles and loose Mach-O files, deepest path first
+# (reverse order puts every child before its parent), then the filter, then the app.
+nested=()
+while IFS= read -r -d '' item; do
+  if [[ -d "$item" ]]; then nested+=("$item")
+  elif file -b "$item" | grep -q 'Mach-O'; then nested+=("$item")
+  fi
+done < <(find "$APP/Contents" \( -path "$FILTER" -o -path "$APP/Contents/MacOS/Holdfast" \) -prune -o \
+  -type d \( -name '*.framework' -o -name '*.appex' -o -name '*.xpc' -o -name '*.app' \) -print0 -o \
+  -type f \( -name '*.dylib' -o -perm -111 \) -print0)
+for item in "${(@O)nested}"; do "${SIGN[@]}" "$item"; done
 "${SIGN[@]}" --entitlements "$WORK/filter.entitlements" "$FILTER"
 "${SIGN[@]}" --entitlements "$WORK/app.entitlements" "$APP"
 
 codesign --verify --deep --strict --verbose=2 "$APP"
+entitlement_keys() { plutil -p "$1" | sed -n 's/^  "\([^"]*\)" =>.*/\1/p' | sort; }
+verify_entitlements() {  # bundle, expected entitlements file
+  codesign -d --entitlements - --xml "$1" > "$WORK/signed.plist" 2>/dev/null
+  [[ "$(entitlement_keys "$WORK/signed.plist")" == "$(entitlement_keys "$2")" ]] \
+    || { print -u2 "Signed entitlements of $1 do not match $2"; exit 1; }
+}
+verify_entitlements "$FILTER" "$WORK/filter.entitlements"
+verify_entitlements "$APP" "$WORK/app.entitlements"
 SIGNED_ENTITLEMENTS="$(codesign -d --entitlements - "$APP" 2>/dev/null || true)"
 [[ "$SIGNED_ENTITLEMENTS" == *"$APP_ID-spks"* && "$SIGNED_ENTITLEMENTS" == *"$APP_ID-spki"* ]] \
   || { print -u2 "error: app is missing Sparkle's mach-lookup entitlements"; exit 1; }
@@ -122,6 +132,8 @@ SIGNED_ENTITLEMENTS="$(codesign -d --entitlements - "$APP" 2>/dev/null || true)"
 VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
 BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Contents/Info.plist")
 ZIP="$OUT/Holdfast-$VERSION-$BUILD.zip"
+# An unnotarized build gets its own name, so it never replaces or passes for a release.
+if (( SKIP_NOTARIZE )); then ZIP="${ZIP:r}-unnotarized.zip"; fi
 mkdir -p "$OUT"; rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
 
@@ -136,7 +148,7 @@ xcrun notarytool submit "$ZIP" --key "$ASC_KEY_PATH" --key-id "$ASC_KEY_ID" \
 xcrun stapler staple "$APP"
 rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
-spctl --assess --type execute --verbose=2 "$APP" || true
+spctl --assess --type execute --verbose=2 "$APP"  # fatal: a rejected app is not a release
 
 print "\nHoldfast $VERSION ($BUILD) is signed, notarized and stapled: $ZIP"
 print "Publish it to the update feed with: $ROOT/Scripts/publish-mac-update.zsh '$ZIP'"

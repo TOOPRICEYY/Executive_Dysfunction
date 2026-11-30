@@ -258,11 +258,4 @@ struct BlockingRule: Codable, Equatable, Identifiable {
                 .map(\.domain)
         )
     }
-
-    static var sample: BlockingRule {
-        var rule = BlockingRule()
-        rule.name = "Weekday focus"
-        rule.websiteCategories = [.social, .video, .gaming]
-        return rule
-    }
 }

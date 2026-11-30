@@ -12,6 +12,8 @@ final class MacAppModel: ObservableObject {
     @Published private(set) var retreats: [CloudRetreat] = []
     @Published private(set) var timeWindowTemplates: [CloudTimeWindowTemplate] = []
     @Published private(set) var syncStatus = "Not synced"
+    /// Which Baseline groups this Mac enforces. Device-local, in the protected ledger.
+    @Published private(set) var deviceRules = DeviceRuleSelection()
     @Published var errorMessage: String?
     @Published private(set) var smokeTestStatus: String?
     /// What the filter says it is enforcing, next to what this app published.
@@ -21,7 +23,10 @@ final class MacAppModel: ObservableObject {
     let enforcement = MacEnforcementController()
 
     private let store = ICloudPreferencesStore()
-    private let lockdownCloudStore = ICloudLockdownStore()
+    /// The replica lives in the protected ledger: a cancellation written into
+    /// the preferences plist while the app was quit must not end a lockdown
+    /// here and then, through iCloud, on every other device.
+    private let lockdownCloudStore = ICloudLockdownStore(ledger: MacLockLedger.shared, legacyDefaults: .standard)
     /// Spend replicates between devices even though a pause itself does not, so
     /// a session maximum is a budget for the person rather than one per machine.
     private let temporaryAccessCloudStore = ICloudTemporaryAccessStore(ledger: MacLockLedger.shared)
@@ -36,6 +41,8 @@ final class MacAppModel: ObservableObject {
     @Published private var lockdownSessions: [DesktopLockdownSession] = []
     private var retreatUnlockProcesses: [UUID: UnlockProcess] = [:]
     private var ruleEditUnlocks: [UUID: DesktopRuleEditUnlock] = [:]
+    /// Seeds for unlock requests shown but not yet started; see `ruleEditPassage`.
+    private var pendingRuleEditSeeds: [UUID: UUID] = [:]
     /// Guards against republishing identical content, which restarts the
     /// provider for no benefit. See `publishDesktopPolicy`.
     private var lastPublishedPolicy: DesktopEnforcementPolicy?
@@ -123,9 +130,27 @@ final class MacAppModel: ObservableObject {
                 )
             }
         }
+        // The Mac has no app-wide setting of its own: it resolves "App
+        // default" groups with the iPhone's published one, and keeps the last
+        // value it saw when a document arrives without it.
         MacLockLedger.migrateLegacyState()
+        // In the protected ledger (moved once from the old plist location).
+        store.appDefaultResolver = CloudAppDefaultRetention.resolver(defaults: MacLockLedger.shared)
+        // A Mac that has already published a policy was enforcing every group
+        // before per-device selection existed; it keeps them and skips setup.
+        deviceRules = DeviceRuleSelectionStore.loadOrCreate(
+            from: MacLockLedger.shared,
+            existingInstall: lastPublishedPolicy != nil,
+            currentGroups: []
+        )
         TamperJournal.shared.install(storage: MacLockLedger.shared, origin: "mac-app")
         ClockTamperGuard.shared.install(defaults: MacLockLedger.shared)
+        // Retreat starts and ends, and the compiled rules, are judged by
+        // trusted time: moving the clock forward cannot end a Retreat early.
+        CloudTrustedTime.provider = { ClockTamperGuard.shared.conservativeNow() }
+        // After a restart with the clock ahead of the lower bound, ask network
+        // time in the background; until it answers, commitments run long.
+        ClockTamperGuard.shared.confirmWithNetworkTimeIfNeeded()
         enforcement.startExternalToggleMonitoring()
         retreatUnlockProcesses = loadRetreatUnlockProcesses()
         if let data = retreatUnlockDefaults.data(forKey: "lockdown.mac-rule-edits.v1") {
@@ -142,6 +167,9 @@ final class MacAppModel: ObservableObject {
                 // Keeps the uninstall countdown live, and lets a confirmation
                 // window expire on screen rather than only on next launch.
                 self?.enforcement.refreshRemovalState()
+                // A time-boxed pause re-arms on its own at its end.
+                self?.enforcement.rearmTemporaryDisableIfDue()
+                ClockTamperGuard.shared.confirmWithNetworkTimeIfNeeded()
                 self?.pruneExpiredSessions()
                 self?.pruneExpiredTemporaryPauses()
                 self?.publishOpenedPendingPauses()
@@ -190,7 +218,7 @@ final class MacAppModel: ObservableObject {
             )
             errorMessage = "Connectivity smoke test refused: \(error.localizedDescription)"
             clearSmokeTestRecoveryMarker()
-            enforcement.disableBlockingImmediately()
+            enforcement.disableBlockingTemporarily(trigger: "smoke-test-invalid-request")
             return
         }
 
@@ -209,7 +237,8 @@ final class MacAppModel: ObservableObject {
                     "smoke_test_rejected id=\(request.identifier.uuidString, privacy: .public) reason=filter-not-paused action=disable"
                 )
                 errorMessage = "Connectivity smoke test refused because filtering was not paused first."
-                enforcement.disableBlockingForSafety(trigger: "smoke-test-started-with-filter-active")
+                enforcement.disableBlockingTemporarily(trigger: "smoke-test-started-with-filter-active",
+                                                       requireRestartBeforeReenable: true)
                 return
             }
             beginBoundedSmokeTest(request, now: now)
@@ -221,24 +250,35 @@ final class MacAppModel: ObservableObject {
             arguments: CommandLine.arguments,
             hasActiveMarker: defaults.bool(forKey: Self.smokeTestActiveKey)
         ) {
+        // Each of these can be reached by hand (a launch option, a marker in
+        // the preferences plist), so each is a 30-minute pause, journaled and
+        // counted as a bypass. The latch is kept exactly where it was set
+        // before: connectivity comes first.
         case .forcedHealthyDisable:
             clearSmokeTestRecoveryMarker()
-            enforcement.disableBlockingImmediately(trigger: "smoke-test-cooperative-deadline")
+            enforcement.disableBlockingTemporarily(trigger: "smoke-test-cooperative-deadline")
         case .forcedUnsafeDisable:
             clearSmokeTestRecoveryMarker()
-            enforcement.disableBlockingForSafety(trigger: "smoke-test-connectivity-outage")
+            enforcement.disableBlockingTemporarily(trigger: "smoke-test-connectivity-outage", requireRestartBeforeReenable: true)
         case .abandonedRun:
             let identifier = defaults.string(forKey: Self.smokeTestIdentifierKey) ?? "unknown"
             smokeTestLogger.fault(
                 "smoke_test_recovery id=\(identifier, privacy: .public) reason=launch-with-active-marker action=disable"
             )
             clearSmokeTestRecoveryMarker()
-            enforcement.disableBlockingForSafety(trigger: "abandoned-smoke-test")
+            enforcement.disableBlockingTemporarily(trigger: "abandoned-smoke-test", requireRestartBeforeReenable: true)
         case .none:
             if CommandLine.arguments.contains("--reset-enforcement-safely") {
+                // Acts only while the activation latch is set, and keeps
+                // blocking off; it never turns an enforcing filter off.
                 enforcement.resetEnforcementWithoutRestart()
             } else if enforcement.isBlockingDisabled {
-                enforcement.disableBlockingImmediately()
+                // Re-arm a pause that ended while the app was closed (the
+                // controller's launch resolution leaves it recorded only when
+                // the latch also holds); otherwise keep the recorded off state.
+                if !enforcement.rearmTemporaryDisableIfDue(now: now) {
+                    enforcement.disableBlockingImmediately()
+                }
             } else {
                 enforcement.reassert()
             }
@@ -267,7 +307,7 @@ final class MacAppModel: ObservableObject {
                 "smoke_test_internal_deadline_reached id=\(request.identifier.uuidString, privacy: .public) action=disable"
             )
             self.smokeTestStatus = "Smoke-test deadline reached; disabling filtering…"
-            self.enforcement.disableBlockingForSafety(trigger: "smoke-test-hard-deadline")
+            self.enforcement.disableBlockingTemporarily(trigger: "smoke-test-hard-deadline", requireRestartBeforeReenable: true)
             self.clearSmokeTestRecoveryMarker()
         }
     }
@@ -296,66 +336,15 @@ final class MacAppModel: ObservableObject {
         }
     }
 
-    func save(_ value: CloudRulePreference) {
-        guard !uiPreviewMode else { return }
-        var value = value
-        value.name = value.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.name.isEmpty { value.name = "Focus rule" }
-        value.modifiedAt = Date()
-        do {
-            let document = try store.merge(rules: [value])
-            apply(document)
-            syncStatus = "Synced — awaiting iPhone enforcement"
-            publishDesktopPolicy()
-        } catch {
-            syncStatus = "Sync failed"
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func delete(_ value: CloudRulePreference) {
-        guard !uiPreviewMode else { return }
-        do {
-            let document = try store.merge(tombstones: [.init(id: value.id, modifiedAt: Date())])
-            apply(document)
-            syncStatus = "Deletion proposed to iPhone"
-            publishDesktopPolicy()
-        } catch {
-            syncStatus = "Sync failed"
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func saveActivityGroup(_ value: CloudActivityGroup) {
-        guard !uiPreviewMode else { return }
-        do {
-            var document = try store.load()
-            var group = value
-            group.modifiedAt = Date()
-            group.name = normalizedName(group.name, fallback: "Activity group")
-            if let index = document.activityGroups.firstIndex(where: { $0.id == group.id }) {
-                document.activityGroups[index] = group
-            } else {
-                document.activityGroups.append(group)
-            }
-            document.rebuildLegacyRuleProjection()
-            try store.save(document)
-            apply(document)
-            syncStatus = "Activity Group saved"
-            publishDesktopPolicy()
-        } catch {
-            syncStatus = "Sync failed"
-            errorMessage = error.localizedDescription
-        }
-    }
-
     /// Adds a ready-made Blocking Group (and any Activity Groups it needs).
     /// Purely additive, so it never needs an unlock.
     func installPreset(_ preset: HoldfastPresets.BlockingPreset) {
         guard !uiPreviewMode else { return }
         do {
             var document = try store.load()
+            let before = Set(document.baseline.blockingGroups.map(\.id))
             HoldfastPresets.install(preset, into: &document)
+            markLocallyCreated(Set(document.baseline.blockingGroups.map(\.id)).subtracting(before))
             try store.save(document)
             apply(document)
             syncStatus = "\(preset.name) added"
@@ -379,6 +368,11 @@ final class MacAppModel: ObservableObject {
                 errorMessage = "Add this Blocking Group's apps or websites before saving."
                 return false
             }
+            guard deviceRules.enforces(group.id) || canRemoveGroupFromDevice(group.id) else {
+                errorMessage = Self.offDeviceEditRefusal
+                return false
+            }
+            let isNew = !document.baseline.blockingGroups.contains { $0.id == group.id }
             if let index = document.baseline.blockingGroups.firstIndex(where: { $0.id == group.id }) {
                 document.baseline.blockingGroups[index] = group
             } else {
@@ -401,6 +395,7 @@ final class MacAppModel: ObservableObject {
                     return false
                 }
             }
+            if isNew { markLocallyCreated([group.id]) }
             try store.save(document)
             apply(document)
             syncStatus = "Blocking Group saved"
@@ -422,6 +417,12 @@ final class MacAppModel: ObservableObject {
             let previous = try store.load()
             var document = previous
             guard document.baseline.blockingGroups.contains(where: { $0.id == group.id }) else { return false }
+            // This Mac's published policy no longer holds a group that is off
+            // this Mac, so the comparison below cannot see its lock. Ask for it.
+            guard deviceRules.enforces(group.id) || canRemoveGroupFromDevice(group.id) else {
+                errorMessage = Self.offDeviceEditRefusal
+                return false
+            }
             document.baseline.blockingGroups.removeAll { $0.id == group.id }
             document.baseline.modifiedAt = Date()
             document.rebuildLegacyRuleProjection()
@@ -447,6 +448,132 @@ final class MacAppModel: ObservableObject {
         } catch { errorMessage = error.localizedDescription; return false }
     }
 
+    // MARK: - Groups on this Mac
+
+    static let offDeviceEditRefusal = "This group is off this Mac, so this Mac cannot check it against its lock. Add it back to this Mac, or unlock it, before changing it here."
+
+    private func markLocallyCreated(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        ids.forEach { deviceRules.observeLocalCreation($0) }
+        DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
+    }
+
+    /// The Mac has no app-wide settings lock, so the group's own change
+    /// unlock decides. A group without change protection is already unlocked;
+    /// one this Mac cannot resolve counts as locked.
+    func canRemoveGroupFromDevice(_ id: UUID) -> Bool {
+        let unlocked: Bool
+        guard let policy = ruleEditPolicy(id) else { return false }
+        if policy.severity == "none" { unlocked = true }
+        else if case .unlocked = ruleEditPhase(id) { unlocked = true }
+        else { unlocked = false }
+        return DeviceRuleRemovalGate.canRemove(groupUnlocked: unlocked)
+    }
+
+    /// Set by the setup answer when it could not leave every chosen group off.
+    private(set) var deviceSetupNotice: String?
+
+    @discardableResult
+    func addGroupToDevice(_ id: UUID) -> Bool {
+        guard !uiPreviewMode, baseline.blockingGroups.contains(where: { $0.id == id }) else { return false }
+        deviceRules.add(id)
+        DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
+        return publishDesktopPolicy()
+    }
+
+    @discardableResult
+    func removeGroupFromDevice(_ id: UUID) -> Bool {
+        guard !uiPreviewMode, baseline.blockingGroups.contains(where: { $0.id == id }) else { return false }
+        guard deviceRules.enforces(id) else { return true }
+        guard canRemoveGroupFromDevice(id) else {
+            errorMessage = DeviceRuleRemovalGate.refusal
+            return false
+        }
+        let previous = deviceRules
+        var next = deviceRules
+        next.remove(id)
+        guard let authorization = deviceRemovalAuthorization(removing: [id], after: next) else {
+            errorMessage = DeviceRuleRemovalGate.refusal
+            return false
+        }
+        deviceRules = next
+        DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
+        guard publishDesktopPolicy(weakeningAuthorizationExpiresAt: authorization.expiresAt, authorizedRuleIDs: [id]) else {
+            deviceRules = previous
+            DeviceRuleSelectionStore.save(previous, to: MacLockLedger.shared)
+            return false
+        }
+        TamperJournal.shared.record(.groupRemovedFromDevice, detail: "group=\(id.uuidString)")
+        return true
+    }
+
+    struct DeviceRemovalAuthorization { let expiresAt: Date? }
+
+    /// The filter refuses a weaker policy unless it carries a short
+    /// authorization, as group saves and deletes do. Grant one only when the
+    /// change is exactly these groups leaving this Mac (each unlocked, unless
+    /// this is the setup answer). `expiresAt` is nil when nothing weakens.
+    private func deviceRemovalAuthorization(
+        removing ids: Set<UUID>,
+        after next: DeviceRuleSelection
+    ) -> DeviceRemovalAuthorization? {
+        guard let existing = lastPublishedPolicy else { return DeviceRemovalAuthorization(expiresAt: nil) }
+        let sessions = lockdownSessions.isEmpty ? nil : lockdownSessions
+        let candidate = DesktopEnforcementPolicy(blockProfile: DesktopBlockProfile(cloudRules: next.enforced(rules, id: \.id)),
+            revision: 1, lockdownSessions: sessions)
+        if DesktopPolicyRestrictionEvaluator.canReplace(existing: existing, with: candidate) { return DeviceRemovalAuthorization(expiresAt: nil) }
+        if !ids.allSatisfy(canRemoveGroupFromDevice) { return nil }
+        // Put the leaving groups back: what remains must be same-or-stronger.
+        var comparison = candidate
+        comparison.rules.removeAll { ids.contains($0.id) }
+        comparison.rules += existing.rules.filter { ids.contains($0.id) }
+        guard comparison.lockdownSessions == existing.lockdownSessions,
+              DesktopPolicyRestrictionEvaluator.canReplace(existing: existing, with: comparison) else { return nil }
+        return DeviceRemovalAuthorization(expiresAt: Date().addingTimeInterval(120))
+    }
+
+    /// Only changes what happens to groups this Mac has not seen yet, so it
+    /// removes nothing that is enforced now.
+    func setAddsNewGroupsToDevice(_ enabled: Bool) {
+        guard !uiPreviewMode else { return }
+        deviceRules.addsNewGroups = enabled
+        DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
+    }
+
+    /// The one-time setup answer. Only groups that are not locked can be
+    /// left off by it; a locked group stays on until its own unlock is done.
+    @discardableResult
+    func completeDeviceRuleSetup(included: Set<UUID>, addsNewGroups: Bool) -> Bool {
+        guard !uiPreviewMode else { return false }
+        let available = baseline.blockingGroups.map(\.id)
+        let previous = deviceRules
+        var next = deviceRules
+        guard let leftOff = next.completeSetup(available: available, included: included,
+                                               addsNewGroups: addsNewGroups, removable: canRemoveGroupFromDevice) else {
+            errorMessage = "This Mac's groups were already chosen. Change them in Settings."
+            return false
+        }
+        let kept = Set(available).subtracting(included).subtracting(leftOff)
+        // The filter still only accepts a weaker policy that carries an
+        // authorization, and every group leaving must be unlocked.
+        guard let authorization = deviceRemovalAuthorization(removing: leftOff, after: next) else {
+            errorMessage = "Something else in this Mac's policy changed. Sync, then answer again."
+            return false
+        }
+        deviceRules = next
+        DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
+        guard publishDesktopPolicy(weakeningAuthorizationExpiresAt: authorization.expiresAt, authorizedRuleIDs: leftOff) else {
+            deviceRules = previous
+            DeviceRuleSelectionStore.save(previous, to: MacLockLedger.shared)
+            return false
+        }
+        deviceSetupNotice = DeviceRuleRemovalGate.keptLockedMessage(
+            names: baseline.blockingGroups.filter { kept.contains($0.id) }.map(\.name), device: "Mac")
+        TamperJournal.shared.record(.deviceSetupAnswered,
+            detail: "left_off=\(leftOff.count) kept_locked=\(kept.count) adds_new=\(addsNewGroups)")
+        return true
+    }
+
     func ruleEditPolicy(_ id: UUID) -> DesktopLockdownPolicy? {
         // Use the durable published policy, not the in-progress editor draft.
         lastPublishedPolicy?.rules.first(where: { $0.id == id })?.lockdown ?? desktopRule(for: id)?.lockdown
@@ -457,13 +584,23 @@ final class MacAppModel: ObservableObject {
         return ruleEditUnlocks[id]?.phase(for: policy, at: now) ?? .idle
     }
 
+    /// The passage this group's current unlock request asks for: new for each
+    /// request, the same for every checkpoint within one.
+    func ruleEditPassage(_ id: UUID, now: Date = ClockTamperGuard.shared.conservativeNow()) -> String? {
+        guard let policy = ruleEditPolicy(id) else { return nil }
+        let seed = DesktopRuleEditUnlock.passageSeed(ruleID: id, unlock: ruleEditUnlocks[id],
+            phase: ruleEditPhase(id, now: now), pending: &pendingRuleEditSeeds)
+        return DesktopRemovalGate.passage(wordCount: DesktopRuleEditUnlock.configuration(policy).passageWordCount, seed: seed)
+    }
+
     func submitRuleEditPassage(_ id: UUID, typed: String, expectedPolicy: DesktopLockdownPolicy, now: Date = ClockTamperGuard.shared.conservativeNow()) -> Bool {
-        guard !uiPreviewMode, ruleEditPolicy(id) == expectedPolicy else { return false }
-        let config = DesktopRuleEditUnlock.configuration(expectedPolicy)
-        guard DesktopRemovalGate.passageMatches(typed, requiredPassage: DesktopRemovalGate.passage(wordCount: config.passageWordCount, seed: id)) else { return false }
+        guard !uiPreviewMode, ledgerAllowsUnlockProgress(), ruleEditPolicy(id) == expectedPolicy,
+              let required = ruleEditPassage(id, now: now),
+              DesktopRemovalGate.passageMatches(typed, requiredPassage: required) else { return false }
         switch ruleEditPhase(id, now: now) {
         case .idle, .cancelled:
-            ruleEditUnlocks[id] = DesktopRuleEditUnlock(policy: expectedPolicy, process: UnlockProcess(startedAt: now))
+            ruleEditUnlocks[id] = DesktopRuleEditUnlock(policy: expectedPolicy, process: UnlockProcess(startedAt: now),
+                passageSeed: pendingRuleEditSeeds.removeValue(forKey: id))
         case .confirmationDue:
             ruleEditUnlocks[id]?.process.confirmedAt.append(now)
         default: return false
@@ -472,8 +609,18 @@ final class MacAppModel: ObservableObject {
         return true
     }
 
+    /// Unlock progress is only recorded in the protected ledger. While it has
+    /// fallen back to the editable preferences plist (an unsigned build, no
+    /// data-protection keychain), no unlock can start or advance.
+    private func ledgerAllowsUnlockProgress() -> Bool {
+        guard MacLockLedger.shared.isUsingFallback else { return true }
+        errorMessage = "Holdfast cannot reach its protected lock storage on this Mac, so unlocks cannot start or advance right now. Locks stay in force."
+        return false
+    }
+
     func cancelRuleEditUnlock(_ id: UUID) {
         ruleEditUnlocks[id] = nil
+        pendingRuleEditSeeds[id] = nil
         persistRuleEditUnlocks()
     }
 
@@ -482,21 +629,6 @@ final class MacAppModel: ObservableObject {
             retreatUnlockDefaults.set(data, forKey: "lockdown.mac-rule-edits.v1")
         }
         objectWillChange.send()
-    }
-
-    func deleteActivityGroup(_ value: CloudActivityGroup) {
-        guard !uiPreviewMode else { return }
-        do {
-            var document = try store.load()
-            document.deleteActivityGroup(id: value.id)
-            try store.save(document)
-            apply(document)
-            syncStatus = "Activity Group deleted"
-            publishDesktopPolicy()
-        } catch {
-            syncStatus = "Sync failed"
-            errorMessage = error.localizedDescription
-        }
     }
 
     func saveRetreat(
@@ -736,7 +868,7 @@ final class MacAppModel: ObservableObject {
     }
 
     func startRetreatUnlock(_ id: UUID, now: Date = ClockTamperGuard.shared.conservativeNow()) {
-        guard let policy = retreatChangePolicy(for: id),
+        guard ledgerAllowsUnlockProgress(), let policy = retreatChangePolicy(for: id),
               policy.requiresAuthorization,
               retreatUnlockPhase(for: id, now: now).isIdleOrCancelled
         else { return }
@@ -746,7 +878,7 @@ final class MacAppModel: ObservableObject {
     }
 
     func confirmRetreatUnlock(_ id: UUID, now: Date = ClockTamperGuard.shared.conservativeNow()) {
-        guard let policy = retreatChangePolicy(for: id),
+        guard ledgerAllowsUnlockProgress(), let policy = retreatChangePolicy(for: id),
               var process = retreatUnlockProcesses[id],
               case .confirmationDue = Lockdown.phase(
                 of: process,
@@ -834,6 +966,11 @@ final class MacAppModel: ObservableObject {
         rules = document.rules.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
+        // After `rules`, so a new group's own lock is known when deciding
+        // whether "don't add new groups" may leave it off.
+        if !uiPreviewMode, deviceRules.observe(baseline.blockingGroups.map(\.id), removable: canRemoveGroupFromDevice) {
+            DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared)
+        }
     }
 
     private func normalizedName(_ value: String, fallback: String) -> String {
@@ -848,9 +985,40 @@ final class MacAppModel: ObservableObject {
         enforcement.install()
     }
 
-    func disableDesktopBlockingImmediately() {
-        guard !uiPreviewMode else { return }
-        enforcement.disableBlockingForSafety(trigger: "manual-emergency-disable")
+    enum CancelEnableOutcome: Equatable {
+        case cancelled
+        /// The filter has enforced on this Mac before, so backing out of a
+        /// re-activation is an ordinary disable and needs its passage.
+        case needsPassage(DesktopBlockingDisableChallenge)
+        case unavailable
+    }
+
+    /// Backs out of an activation. Free only for a first activation that never
+    /// ran (`DesktopEnforcementActionGate.cancelEnable`); otherwise it returns
+    /// the same passage challenge as "Disable blocking".
+    func cancelDesktopEnable(now: Date = Date()) -> CancelEnableOutcome {
+        guard !uiPreviewMode else { return .unavailable }
+        switch DesktopEnforcementActionGate.cancelEnable(in: enforcement.actionGateState) {
+        case .unavailable:
+            return .unavailable
+        case .requiresPassage:
+            return .needsPassage(makeDesktopBlockingDisableChallenge(now: now))
+        case .immediate:
+            enforcement.disableBlockingForSafety(trigger: "cancel-first-enable")
+            mirrorTamperJournal()
+            return .cancelled
+        }
+    }
+
+    /// Repeats a disable whose preference write failed. Only offered, and only
+    /// accepted, while blocking is already disabled, so it never turns an
+    /// enforcing filter off.
+    @discardableResult
+    func retryDesktopDisable() -> Bool {
+        guard !uiPreviewMode,
+              DesktopEnforcementActionGate.offers(.retryDisable, in: enforcement.actionGateState) else { return false }
+        enforcement.disableBlockingForSafety(trigger: "retry-disable")
+        return true
     }
 
     func resetDesktopEnforcementWithoutRestart() {
@@ -873,7 +1041,11 @@ final class MacAppModel: ObservableObject {
         id: UUID = UUID()
     ) -> DesktopBlockingDisableChallenge {
         let policy = lastPublishedPolicy ?? .empty
-        let challenge = DesktopBlockingDisableGate.makeChallenge(for: policy, at: now, id: id)
+        let challenge = DesktopBlockingDisableGate.makeChallenge(
+            for: policy, hold: commitmentHold(at: now),
+            priorUses: DesktopDisablePassageGrowth.priorUses(ledger: MacLockLedger.shared,
+                                                             at: ClockTamperGuard.shared.conservativeNow(wall: now)),
+            at: now, id: id)
         let wordCount = challenge.requiredPassage.split(separator: " ").count
         let expiresMilliseconds = Int(challenge.expiresAt.timeIntervalSince1970 * 1_000)
         blockingDisableLogger.notice(
@@ -908,32 +1080,94 @@ final class MacAppModel: ObservableObject {
         )
         // Kept as the always-available fallback, but never silent: each use is
         // counted in bypass history with whether the filter was misbehaving.
+        // While something with a wait holds this Mac it is a pause that
+        // re-arms on its own; the stricter of the mode shown with the passage
+        // and the mode right now applies.
         let recoveryWarningLive = enforcement.recoveryWarning != nil || enforcement.deliveryError != nil
+        let mode: DesktopBlockingDisableGate.Mode
+        switch (challenge.mode, DesktopBlockingDisableGate.mode(for: commitmentHold(at: now))) {
+        case (.persistent, .persistent): mode = .persistent
+        case let (.timeBoxed(a), .timeBoxed(b)): mode = .timeBoxed(min(a, b))
+        case let (.timeBoxed(a), .persistent), let (.persistent, .timeBoxed(a)): mode = .timeBoxed(a)
+        }
+        let pauseMinutes: Int? = { if case let .timeBoxed(duration) = mode { return Int((duration / 60).rounded()) }; return nil }()
         BypassHistoryStore.record(
-            [BypassEvent.emergencyDisable(at: now, recoveryWarningLive: recoveryWarningLive)],
+            [BypassEvent.emergencyDisable(
+                at: now, recoveryWarningLive: recoveryWarningLive, minutes: pauseMinutes ?? 1,
+                label: pauseMinutes.map { "All web blocks (paused \($0) min with passage\(recoveryWarningLive ? " during a filter warning" : ""))" })],
             defaults: .standard,
             at: now
         )
         DesktopDiagnosticTrace.record(
             component: "enforcement",
             event: "emergency_disable_recorded",
-            fields: ["recovery_warning_live": recoveryWarningLive]
+            fields: ["recovery_warning_live": recoveryWarningLive, "pause_minutes": pauseMinutes ?? 0]
         )
         TamperJournal.shared.record(
-            .emergencyDisable,
-            detail: recoveryWarningLive ? "filter warning was live" : "filter was healthy",
+            pauseMinutes == nil ? .emergencyDisable : .temporaryDisable,
+            detail: (recoveryWarningLive ? "filter warning was live" : "filter was healthy")
+                + (pauseMinutes.map { "; re-arms in \($0) min" } ?? ""),
             at: now
         )
         mirrorTamperJournal()
-        enforcement.disableBlockingImmediately()
+        if case let .timeBoxed(duration) = mode {
+            DesktopDisablePassageGrowth.recordUse(ledger: MacLockLedger.shared,
+                                                  at: ClockTamperGuard.shared.conservativeNow(wall: now))
+            enforcement.pauseBlockingWithPassage(for: duration)
+        } else {
+            enforcement.disableBlockingImmediately(trigger: MacEnforcementController.passageDisableTrigger)
+        }
         return .authorized
     }
 
-    func beginDesktopEnforcementRemoval() {
-        guard !uiPreviewMode else { return }
-        enforcement.beginRemoval()
-        TamperJournal.shared.record(.removalRequested)
+    // MARK: - What holds this Mac
+
+    /// Retreats running now, by trusted time, with their change policies.
+    private func runningRetreatPolicies(at now: Date) -> [CloudRetreatChangePolicy] {
+        let trusted = min(now, CloudTrustedTime.now())
+        return retreats.filter { $0.state == .active && $0.isActive(at: trusted) }
+            .map { CloudRetreatEarlyEndGate.policy(for: $0, appDefault: retreatAppDefaultPolicy) }
+    }
+
+    /// Locked groups and lockdown sessions in the published policy, plus
+    /// running Retreats. Decides the passage disable's mode and whether
+    /// removal is immediate or delayed.
+    func commitmentHold(at now: Date = Date()) -> DesktopCommitmentHold {
+        var policy = lastPublishedPolicy ?? .empty
+        // Sessions still running here count even before the next publish.
+        if policy.lockdownSessions == nil, !lockdownSessions.isEmpty { policy.lockdownSessions = lockdownSessions }
+        return DesktopCommitmentHold.current(policy: policy, runningRetreats: runningRetreatPolicies(at: now), at: now)
+    }
+
+    /// The controller's state plus what only the model knows (locks, health,
+    /// a pending removal). The single input the shared screens and the native
+    /// window use to decide which enforcement actions to offer and accept.
+    var enforcementActionState: DesktopEnforcementActionGate.State {
+        var state = enforcement.actionGateState
+        state.isLocked = commitmentHold().isLocked
+        state.filterUnhealthy = enforcement.recoveryWarning != nil || enforcement.deliveryError != nil
+            || enforcement.activationSafetyRequiresRestart
+        switch enforcement.removalState {
+        case .waiting: state.removalRequest = .waiting
+        case .ready: state.removalRequest = .ready
+        case .notRequested, .expired: state.removalRequest = .none
+        }
+        return state
+    }
+
+    /// Starts the delayed removal while something holds this Mac and the
+    /// filter is healthy. Terms are the strictest of every lock, lockdown
+    /// session and running Retreat. Nothing is torn down; filtering continues.
+    @discardableResult
+    func beginDesktopEnforcementRemoval(now: Date = Date()) -> Bool {
+        guard !uiPreviewMode,
+              DesktopEnforcementActionGate.offers(.requestRemoval, in: enforcementActionState) else { return false }
+        let terms = DesktopRemovalGate.terms(for: commitmentHold(at: now))
+        enforcement.beginRemoval(terms: terms)
+        TamperJournal.shared.record(.removalRequested,
+            detail: "delayed wait_hours=\(Int(terms.delaySeconds / 3_600)) passage_words=\(terms.passageWordCount)", at: now)
         mirrorTamperJournal()
+        return true
     }
 
     func cancelDesktopEnforcementRemoval() {
@@ -941,17 +1175,44 @@ final class MacAppModel: ObservableObject {
         enforcement.cancelRemoval()
     }
 
+    /// Completes a delayed removal whose wait has run, with its passage.
     func completeDesktopEnforcementRemoval(passage: String) -> Bool {
-        guard !uiPreviewMode else { return false }
-        return enforcement.completeRemoval(passage: passage)
+        guard !uiPreviewMode,
+              DesktopEnforcementActionGate.offers(.completeRemoval, in: enforcementActionState) else { return false }
+        guard enforcement.completeRemoval(passage: passage) else { return false }
+        TamperJournal.shared.record(.removalRequested, detail: "completed after the wait")
+        mirrorTamperJournal()
+        return true
     }
 
+    /// A fresh 80-word passage for the immediate removal path.
+    func makeNetworkExtensionRemovalChallenge(now: Date = Date()) -> DesktopNetworkExtensionRemovalChallenge {
+        DesktopNetworkExtensionRemovalGate.makeChallenge(at: now)
+    }
+
+    /// The immediate removal. Accepted only where the action gate offers it:
+    /// nothing is locked, or the filter is unhealthy. In the second case it is
+    /// journaled and recorded as a bypass.
     @discardableResult
     func removeDesktopNetworkExtension(
-        passage: String
+        challenge: DesktopNetworkExtensionRemovalChallenge,
+        passage: String,
+        now: Date = Date()
     ) -> DesktopNetworkExtensionRemovalGate.Validation {
         guard !uiPreviewMode else { return .passageMismatch }
-        return enforcement.removeNetworkExtension(passage: passage)
+        let state = enforcementActionState
+        guard DesktopEnforcementActionGate.offers(.removeNetworkExtension, in: state) else { return .notAllowed }
+        let validation = DesktopNetworkExtensionRemovalGate.validate(typedPassage: passage, challenge: challenge, at: now)
+        guard validation == .authorized else { return validation }
+        if state.isLocked {
+            TamperJournal.shared.record(.removalRequested, detail: "immediate removal while the filter was unhealthy", at: now)
+            BypassHistoryStore.record([BypassEvent.emergencyDisable(at: now, recoveryWarningLive: true,
+                label: "All web blocks (filter removed during a filter warning)")], defaults: .standard, at: now)
+        } else {
+            TamperJournal.shared.record(.removalRequested, detail: "immediate removal, nothing locked", at: now)
+        }
+        mirrorTamperJournal()
+        return enforcement.removeNetworkExtension(passage: passage, challenge: challenge, now: now)
     }
 
     // MARK: - Temporary pauses
@@ -998,10 +1259,14 @@ final class MacAppModel: ObservableObject {
     /// opened it from the pending window by itself), and the shared record is
     /// rewritten as an ordinary pause for older iPhone/Mac builds. Driven by
     /// the 5-second timer, so it needs this app running; until then an older
-    /// filter keeps blocking (late, never early).
+    /// filter keeps blocking (late, never early). The app's own pause store is
+    /// the source, so a pending pause the published policy never carried
+    /// still opens here (see `openedPausesNeedingPublication`).
     private func publishOpenedPendingPauses(at now: Date = Date()) {
         guard !uiPreviewMode, let published = lastPublishedPolicy else { return }
-        let due = published.rules.filter { ($0.pendingPauseOpensAt.map { $0 <= now }) ?? false }.map(\.id)
+        let due = MacTemporaryPauseStore.openedPausesNeedingPublication(
+            stored: MacTemporaryPauseStore.load(defaults: MacLockLedger.shared),
+            published: published.rules, at: now)
         guard !due.isEmpty else { return }
         publishDesktopPolicy()
         let replica = temporaryAccessCloudStore.load()
@@ -1105,7 +1370,9 @@ final class MacAppModel: ObservableObject {
         verifiedWordCount: Int? = nil,
         intent: BypassEvent.Intent? = nil,
         reflection: String? = nil,
-        at now: Date = Date()
+        // Trusted time, so the expiry recorded for a pause granted under a
+        // forward-moved clock does not outlast the grant once it is set back.
+        at now: Date = ClockTamperGuard.shared.conservativeNow()
     ) -> Bool {
         guard !uiPreviewMode else { return false }
         guard !lockdownSessions.contains(where: { $0.isActive(at: now) && $0.ruleIDs.contains(ruleID) }) else {
@@ -1227,6 +1494,7 @@ final class MacAppModel: ObservableObject {
     }
 
     private var tamperJournalMirrored = false
+    private var lastMirroredTamperEventID: UUID?
 
     /// Locked rules whose weakening arrived without this Mac's unlock and is
     /// waiting out the rule's delay. Shown so a held change is never silent.
@@ -1249,16 +1517,16 @@ final class MacAppModel: ObservableObject {
 
     /// Rules whose weakening is legitimate without a hold: ones this Mac has
     /// unlocked, and groups of a Retreat that reached its planned end.
-    private func weakeningHoldExemptions(now: Date = Date()) -> Set<UUID> {
+    private func weakeningHoldExemptions(now: Date = ClockTamperGuard.shared.conservativeNow()) -> Set<UUID> {
         var exempt = Set<UUID>()
         for id in lastPublishedPolicy?.rules.map(\.id) ?? [] {
             if case .unlocked = ruleEditPhase(id) { exempt.insert(id) }
         }
-        for retreat in retreats where retreat.plannedEnd <= now {
-            for version in retreat.versions {
-                exempt.formUnion(version.blockingGroups.map(\.id))
-            }
-        }
+        // Copies held only by Retreats past their planned end at trusted time
+        // (never a group the Baseline or a running Retreat also holds).
+        let document = CloudPreferencesDocument(activityGroups: activityGroups, baseline: baseline, retreats: retreats)
+        exempt.formUnion(CloudPreferencesDocument.ruleIDsReleasedByFinishedRetreats(
+            current: document, proposed: document, trustedNow: now))
         return exempt
     }
 
@@ -1284,8 +1552,13 @@ final class MacAppModel: ObservableObject {
         // the iCloud copy current so the iPhone (and an accountability
         // partner) can see them.
         let filterTamperEvents = readResult.status?.tamperEvents ?? []
-        if TamperJournal.shared.merge(filterTamperEvents) || !tamperJournalMirrored {
+        // Also republish when this process recorded something itself (the
+        // controller journals every passage-free disable).
+        let newestTamperEventID = TamperJournal.shared.events().last?.id
+        if TamperJournal.shared.merge(filterTamperEvents) || !tamperJournalMirrored
+            || newestTamperEventID != lastMirroredTamperEventID {
             tamperJournalMirrored = true
+            lastMirroredTamperEventID = TamperJournal.shared.events().last?.id
             TamperJournalCloudMirror.publish(TamperJournal.shared.events())
         }
         logStatusReadTransition(readResult)
@@ -1526,6 +1799,7 @@ final class MacAppModel: ObservableObject {
         guard let index = lockdownSessions.firstIndex(where: { $0.id == id }) else { return false }
         let session = lockdownSessions[index]
         guard DesktopLockdownSessionGate.passageMatches(passage, session: session) else { return false }
+        guard ledgerAllowsUnlockProgress() else { return false }
         let exitKey = MacLockLedger.sessionExitsKey
         let defaults: any KeyValueLedger = MacLockLedger.shared
         var exits = defaults.data(forKey: exitKey).flatMap {
@@ -1656,8 +1930,10 @@ final class MacAppModel: ObservableObject {
         // A pause is part of the published content, so granting or expiring one
         // produces a new revision and the filter picks it up like any other
         // policy change.
+        // Groups left off this Mac are not enforced here. Retreat copies and
+        // lockdowns carry their own ids and are always enforced.
         var blockProfile = DesktopBlockProfile(
-            cloudRules: rules,
+            cloudRules: deviceRules.enforced(rules, id: \.id),
             temporaryPauses: MacTemporaryPauseStore.activeExpirations(at: Date(), defaults: MacLockLedger.shared),
             temporaryPauseAuthorizationIDs: MacTemporaryPauseStore.activeAuthorizationIDs(at: Date(), defaults: MacLockLedger.shared),
             pendingTemporaryPauses: MacTemporaryPauseStore.pendingIntervals(at: Date(), defaults: MacLockLedger.shared)
@@ -1734,6 +2010,7 @@ final class MacAppModel: ObservableObject {
         )
         do {
             policy.lockdownCancellationAuthorization = cancellation
+            policy.publisherBuild = DesktopPublisherBuildFloor.currentAppBuild
             try desktopPolicyStore.publish(policy)
             // Do not suppress a retry after a transient file/keychain failure.
             // A policy counts as published only after its durable write succeeds.

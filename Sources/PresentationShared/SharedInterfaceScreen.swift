@@ -9,10 +9,8 @@ import UIKit
 /// Screen Time prompt. The native editors open only if the bundle is missing.
 struct SharedInterfaceScreen: View {
     @StateObject private var session: SharedInterfaceSession
-    @ObservedObject private var model: SharedInterfaceNativeModel
     @AppStorage("executiveDysfunction.interfaceTheme") private var appearanceTheme = "light"
     init(model: SharedInterfaceNativeModel) {
-        self.model = model
         _session = StateObject(wrappedValue: SharedInterfaceSession(model: model))
     }
 
@@ -56,23 +54,6 @@ struct SharedInterfaceScreen: View {
             }
             #endif
         }
-        .sheet(isPresented: Binding(get: { session.nativePanel != nil }, set: { if !$0 { session.nativePanel = nil } })) {
-            #if os(macOS)
-            VStack {
-                // The lockdown and diagnostics sheets carry their own Close button.
-                if session.nativePanel != "startLockdown" && session.nativePanel != "diagnostics" {
-                    HStack { Spacer(); Button("Close") { session.nativePanel = nil }.padding() }
-                }
-                if let error = model.errorMessage { Text(error).foregroundStyle(.red).padding().accessibilityLabel("Action needed: \(error)") }
-                nativePanel
-            }
-            .frame(minWidth: 900, minHeight: 650)
-            #else
-            // Each iOS panel carries its own navigation bar, dismiss button and
-            // error reporting; a second "Close" row above it only adds noise.
-            nativePanel
-            #endif
-        }
         #if os(iOS)
         .sheet(isPresented: $session.pickingApplications, onDismiss: { session.finishPicker(accept: false) }) {
             NavigationStack {
@@ -95,43 +76,6 @@ struct SharedInterfaceScreen: View {
         appearanceTheme == "dark"
             ? Color(red: 9 / 255, green: 11 / 255, blue: 11 / 255)
             : Color(red: 244 / 255, green: 241 / 255, blue: 233 / 255)
-    }
-
-    @ViewBuilder private var nativePanel: some View {
-        #if os(macOS)
-        switch session.nativePanel {
-        case "startLockdown": MacLockdownSessionSheet(model: session.model)
-        case "diagnostics": MacDiagnosticsSheet(model: session.model)
-        case "createRetreat":
-            MacRetreatComposerView(baselineGroups: session.model.baseline.blockingGroups,
-                retreats: [], initialRetreat: nil, onOpenRetreat: { _ in }) { value in
-                    session.model.errorMessage = nil
-                    session.model.saveRetreat(name: value.name, goal: value.goal, plannedStart: value.plannedStart,
-                        plannedEnd: value.plannedEnd, sourceBlockingGroups: value.blockingGroups,
-                        modificationPolicy: value.modificationPolicy, startImmediately: value.startImmediately)
-                    if session.model.errorMessage == nil { session.nativePanel = nil }
-                }
-        default: MacContentView().environmentObject(session.model)
-        }
-        #else
-        switch session.nativePanel {
-        case "startLockdown": IOSTimedLockdownView().environmentObject(session.model)
-        case "diagnostics":
-            NavigationStack {
-                IOSDiagnosticsView()
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { session.nativePanel = nil } } }
-                    .iosModelErrorAlert()
-            }
-            .environmentObject(session.model)
-        case "createRetreat": IOSRetreatEditor(initialRetreat: CloudRetreat(), isNew: true).environmentObject(session.model)
-        default:
-            VStack(spacing: 0) {
-                HStack { Spacer(); Button("Close") { session.nativePanel = nil }.padding() }
-                ContentView().environmentObject(session.model)
-            }
-        }
-        #endif
     }
 }
 

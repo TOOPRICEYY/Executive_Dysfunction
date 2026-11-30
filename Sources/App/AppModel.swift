@@ -18,12 +18,17 @@ final class AppModel: ObservableObject {
     @Published private(set) var retreatUnlockPhases: [UUID: UnlockPhase] = [:]
     @Published private(set) var cloudSyncStatus = "Not synced"
     @Published private(set) var pendingCloudRuleIDs: Set<UUID> = []
+    /// Which Baseline groups this iPhone enforces. Device-local; never synced.
+    @Published private(set) var deviceRules = DeviceRuleSelection()
     @Published private(set) var ruleTimeAllowances: [UUID: RuleTimeAllowance]
     @Published private(set) var pendingTemporaryAccessRequest: PendingTemporaryAccessRequest?
     @Published var errorMessage: String?
     @Published var isRequestingAuthorization = false
     @Published private(set) var timedLockdowns = SharedConfiguration.loadTimedLockdowns()
     @Published private(set) var lockdownMonitoringFailures: Set<UUID> = []
+    /// Groups with a time block Screen Time gave no monitor (over the budget
+    /// or refused). Never shielded, so never shown as blocking.
+    @Published private(set) var monitorBudgetUnmonitored: Set<UUID> = []
     @Published private(set) var lockdownSyncStatus = "Lockdowns use all devices"
     private let lockdownCloudStore = ICloudLockdownStore()
     /// Spend replicates between devices even though a pause itself does not, so
@@ -124,11 +129,72 @@ final class AppModel: ObservableObject {
         retreatUnlockProcesses = SharedConfiguration.loadRetreatUnlockProcesses()
         ruleTimeAllowances = SharedConfiguration.loadRuleTimeAllowances()
         pendingTemporaryAccessRequest = ShieldTemporaryAccessCoordinator.loadPendingRequest()
+        // The same trusted time the Mac uses: within a boot, moving the wall
+        // clock forward cannot end a Retreat early.
+        TamperJournal.shared.install(storage: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard, origin: "ios-app")
+        ClockTamperGuard.shared.install(defaults: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard)
+        CloudTrustedTime.provider = { ClockTamperGuard.shared.conservativeNow() }
+        // After a restart with the clock ahead of the lower bound, ask network
+        // time in the background; until it answers, commitments run long.
+        ClockTamperGuard.shared.confirmWithNetworkTimeIfNeeded()
+        // Publish this iPhone's app-wide protection in the synced document so
+        // the Mac resolves "App default" groups to it (never looser than the
+        // value it last saw). This iPhone itself keeps resolving them live
+        // against its own setting; see `localRuleProjection`.
+        cloudStore.appDefaultResolver = CloudAppDefaultRetention.resolver(
+            defaults: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard,
+            local: { AppModel.cloudPolicy(for: SharedConfiguration.loadLockdownConfiguration()) }
+        )
+        // An iPhone that already holds compiled rules was enforcing every group
+        // before per-device selection existed; it keeps them and skips setup.
+        deviceRules = DeviceRuleSelectionStore.loadOrCreate(
+            from: Self.deviceRuleLedger,
+            existingInstall: !rules.isEmpty,
+            currentGroups: []
+        )
         bootstrapPortableArchitecture()
         refreshLockdown()
         refreshRuleLockdowns()
         refreshRetreatLockdowns()
         refreshTimeAllowances()
+        observeTimeZoneChanges()
+        retreatBoundaryTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                ClockTamperGuard.shared.confirmWithNetworkTimeIfNeeded()
+                self?.reconcileRetreatBoundaries()
+            }
+        }
+    }
+    private var retreatBoundaryTimer: Timer?
+    private var timeZoneObserver: NSObjectProtocol?
+    private static let lastTimeZoneKey = "holdfast.last-time-zone.v1"
+
+    /// A time-zone change moves every recurring time block (they follow local
+    /// time by design) and, before allowance and lockdown intervals carried
+    /// their zone, stretched pauses. It is journaled, including one that
+    /// happened while Holdfast was closed, and monitoring is rebuilt.
+    private func observeTimeZoneChanges() {
+        let defaults = UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard
+        let current = TimeZone.current.identifier
+        if let last = defaults.string(forKey: Self.lastTimeZoneKey), last != current {
+            TamperJournal.shared.record(.timeZoneChanged, detail: "from=\(last) to=\(current) noticed_at_launch")
+        }
+        defaults.set(current, forKey: Self.lastTimeZoneKey)
+        timeZoneObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                NSTimeZone.resetSystemTimeZone()
+                let defaults = UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard
+                let previous = defaults.string(forKey: Self.lastTimeZoneKey) ?? "unknown"
+                let now = TimeZone.current.identifier
+                guard previous != now else { return }
+                defaults.set(now, forKey: Self.lastTimeZoneKey)
+                TamperJournal.shared.record(.timeZoneChanged, detail: "from=\(previous) to=\(now)")
+                TamperJournalCloudMirror.publish(TamperJournal.shared.events())
+                self?.synchronize()
+            }
+        }
     }
 
     var isAuthorized: Bool {
@@ -180,66 +246,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    @discardableResult
-    func save(_ rule: BlockingRule) -> Bool {
-        var rule = rule
-        rule.preferenceModifiedAt = Date()
-        if let index = rules.firstIndex(where: { $0.id == rule.id }) {
-            if isRuleEditingLocked(rule.id) {
-                let change = RuleRestrictionEvaluator.compare(
-                    existing: rules[index],
-                    proposed: rule,
-                    appDefaultLockdown: lockdownConfiguration
-                )
-                guard change != .requiresUnlock else {
-                    return false
-                }
-            }
-            rules[index] = rule
-            if !rule.lockdownPolicy.allowsTimeExtensions {
-                removeTimeAllowance(rule.id)
-            }
-        } else {
-            rules.append(rule)
-        }
-        return persistAndSchedule()
-    }
-
-    func deleteRules(at offsets: IndexSet) {
-        let selectedRules = offsets.compactMap { rules.indices.contains($0) ? rules[$0] : nil }
-        guard !selectedRules.contains(where: { isRuleEditingLocked($0.id) }) else {
-            errorMessage = "One or more selected rules are locked. Complete each rule's unlock process before removing it."
-            return
-        }
-        for rule in selectedRules { ruleUnlockProcesses[rule.id] = nil }
-        var storedAllowances = SharedConfiguration.loadRuleTimeAllowances()
-        for rule in selectedRules { storedAllowances[rule.id] = nil }
-        ruleTimeAllowances = storedAllowances
-        SharedConfiguration.saveRuleTimeAllowances(storedAllowances)
-        var tombstones = CloudTombstonePersistence.load()
-        let deletedAt = Date()
-        for rule in selectedRules {
-            tombstones.removeAll { $0.id == rule.id }
-            tombstones.append(CloudRuleTombstone(id: rule.id, modifiedAt: deletedAt))
-        }
-        CloudTombstonePersistence.save(tombstones)
-        saveRuleUnlockProcesses()
-        rules.remove(atOffsets: offsets)
-        persistAndSchedule()
-    }
-
-    func setRuleEnabled(_ id: UUID, enabled: Bool) {
-        guard let index = rules.firstIndex(where: { $0.id == id }) else { return }
-        guard enabled || !isRuleEditingLocked(id) else {
-            errorMessage = "This rule must be unlocked before it can be disabled."
-            return
-        }
-        rules[index].isEnabled = enabled
-        if !enabled { removeTimeAllowance(id) }
-        rules[index].preferenceModifiedAt = Date()
-        persistAndSchedule()
-    }
-
     func setAntiUninstall(_ enabled: Bool) {
         guard isAuthorized || !enabled else {
             errorMessage = "Grant Screen Time access before enabling anti-uninstall protection."
@@ -261,7 +267,7 @@ final class AppModel: ObservableObject {
         let livePhase = Lockdown.phase(
             of: unlockProcess,
             configuration: lockdownConfiguration,
-            at: Date()
+            at: CloudTrustedTime.now()
         )
         if case .unlocked = livePhase { return false }
         return true
@@ -269,11 +275,11 @@ final class AppModel: ObservableObject {
 
     /// The settings-lockdown phase right now, without the bookkeeping
     /// `refreshLockdown` does, so reading it never changes anything.
-    func currentUnlockPhase(now: Date = Date()) -> UnlockPhase {
+    func currentUnlockPhase(now: Date = CloudTrustedTime.now()) -> UnlockPhase {
         Lockdown.phase(of: unlockProcess, configuration: lockdownConfiguration, at: now)
     }
 
-    func refreshLockdown(now: Date = Date()) {
+    func refreshLockdown(now: Date = CloudTrustedTime.now()) {
         let phase = Lockdown.phase(of: unlockProcess, configuration: lockdownConfiguration, at: now)
         switch phase {
         case .cancelled:
@@ -295,6 +301,8 @@ final class AppModel: ObservableObject {
         }
         lockdownConfiguration = configuration
         SharedConfiguration.saveLockdownConfiguration(configuration)
+        // The Mac resolves "App default" groups with the published value.
+        try? cloudStore.publishAppDefaultPolicyIfNeeded()
         if !configuration.isEnabled { storeUnlockProcess(nil) }
         refreshLockdown()
         refreshRuleLockdowns()
@@ -302,7 +310,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Called after the user has typed the commitment passage.
-    func startUnlock(now: Date = Date()) {
+    func startUnlock(now: Date = CloudTrustedTime.now()) {
         guard lockdownConfiguration.isEnabled,
               Lockdown.liveProcess(unlockProcess, configuration: lockdownConfiguration, at: now) == nil
         else { return }
@@ -311,7 +319,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Called after the user has typed a daily confirmation passage.
-    func confirmUnlock(now: Date = Date()) {
+    func confirmUnlock(now: Date = CloudTrustedTime.now()) {
         guard var process = unlockProcess else { return }
         guard case .confirmationDue = Lockdown.phase(
             of: process,
@@ -344,7 +352,7 @@ final class AppModel: ObservableObject {
         rule.lockdownPolicy.configuration(appDefault: lockdownConfiguration)
     }
 
-    func ruleUnlockPhase(for id: UUID, now: Date = Date()) -> UnlockPhase {
+    func ruleUnlockPhase(for id: UUID, now: Date = CloudTrustedTime.now()) -> UnlockPhase {
         guard let rule = rules.first(where: { $0.id == id }) else { return .idle }
         return Lockdown.phase(
             of: ruleUnlockProcesses[id],
@@ -353,7 +361,7 @@ final class AppModel: ObservableObject {
         )
     }
 
-    func isRuleEditingLocked(_ id: UUID, now: Date = Date()) -> Bool {
+    func isRuleEditingLocked(_ id: UUID, now: Date = CloudTrustedTime.now()) -> Bool {
         guard let rule = rules.first(where: { $0.id == id }) else { return false }
         let configuration = ruleLockdownConfiguration(for: rule)
         guard configuration.isEnabled else { return false }
@@ -365,7 +373,7 @@ final class AppModel: ObservableObject {
         return true
     }
 
-    func refreshRuleLockdowns(now: Date = Date()) {
+    func refreshRuleLockdowns(now: Date = CloudTrustedTime.now()) {
         let knownIDs = Set(rules.map(\.id))
         ruleUnlockProcesses = ruleUnlockProcesses.filter { knownIDs.contains($0.key) }
         var phases: [UUID: UnlockPhase] = [:]
@@ -397,7 +405,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func startRuleUnlock(_ id: UUID, now: Date = Date()) {
+    func startRuleUnlock(_ id: UUID, now: Date = CloudTrustedTime.now()) {
         guard let rule = rules.first(where: { $0.id == id }),
               ruleLockdownConfiguration(for: rule).isEnabled,
               Lockdown.liveProcess(ruleUnlockProcesses[id], configuration: ruleLockdownConfiguration(for: rule), at: now) == nil
@@ -407,7 +415,7 @@ final class AppModel: ObservableObject {
         refreshRuleLockdowns(now: now)
     }
 
-    func confirmRuleUnlock(_ id: UUID, now: Date = Date()) {
+    func confirmRuleUnlock(_ id: UUID, now: Date = CloudTrustedTime.now()) {
         guard let rule = rules.first(where: { $0.id == id }),
               var process = ruleUnlockProcesses[id]
         else { return }
@@ -446,7 +454,7 @@ final class AppModel: ObservableObject {
         )
     }
 
-    func retreatUnlockPhase(for id: UUID, now: Date = Date()) -> UnlockPhase {
+    func retreatUnlockPhase(for id: UUID, now: Date = CloudTrustedTime.now()) -> UnlockPhase {
         guard let policy = retreatChangePolicy(for: id) else { return .idle }
         return Lockdown.phase(
             of: retreatUnlockProcesses[id],
@@ -458,7 +466,7 @@ final class AppModel: ObservableObject {
         )
     }
 
-    func refreshRetreatLockdowns(now: Date = Date()) {
+    func refreshRetreatLockdowns(now: Date = CloudTrustedTime.now()) {
         let knownIDs = Set(retreats.filter { $0.state == .active }.map(\.id))
         retreatUnlockProcesses = retreatUnlockProcesses.filter { knownIDs.contains($0.key) }
         var phases: [UUID: UnlockPhase] = [:]
@@ -484,7 +492,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func startRetreatUnlock(_ id: UUID, now: Date = Date()) {
+    func startRetreatUnlock(_ id: UUID, now: Date = CloudTrustedTime.now()) {
         guard let policy = retreatChangePolicy(for: id),
               policy.requiresAuthorization,
               retreatUnlockPhase(for: id, now: now).isIdleOrCancelled
@@ -494,7 +502,7 @@ final class AppModel: ObservableObject {
         refreshRetreatLockdowns(now: now)
     }
 
-    func confirmRetreatUnlock(_ id: UUID, now: Date = Date()) {
+    func confirmRetreatUnlock(_ id: UUID, now: Date = CloudTrustedTime.now()) {
         guard let policy = retreatChangePolicy(for: id),
               var process = retreatUnlockProcesses[id]
         else { return }
@@ -520,15 +528,20 @@ final class AppModel: ObservableObject {
     }
 
     private var retreatAppDefaultPolicy: CloudRuleLockdownPreference {
+        Self.cloudPolicy(for: lockdownConfiguration)
+    }
+
+    /// The app-wide change protection as a portable edit-lock policy.
+    nonisolated static func cloudPolicy(for configuration: LockdownConfiguration) -> CloudRuleLockdownPreference {
         CloudRuleLockdownPreference(
-            severity: lockdownConfiguration.isEnabled
-                ? (lockdownConfiguration.repeatConfirmations ? "repeatedConfirmations" :
-                    (lockdownConfiguration.unlockDelayDays > 0 ? "delayed" : "passageOnly"))
+            severity: configuration.isEnabled
+                ? (configuration.repeatConfirmations ? "repeatedConfirmations" :
+                    (configuration.unlockDelayDays > 0 ? "delayed" : "passageOnly"))
                 : "none",
-            unlockDelayDays: lockdownConfiguration.unlockDelayDays,
-            passageWordCount: lockdownConfiguration.passageWordCount,
-            confirmationWindowHours: lockdownConfiguration.confirmationWindowHours,
-            editWindowHours: lockdownConfiguration.editWindowHours
+            unlockDelayDays: configuration.unlockDelayDays,
+            passageWordCount: configuration.passageWordCount,
+            confirmationWindowHours: configuration.confirmationWindowHours,
+            editWindowHours: configuration.editWindowHours
         )
     }
 
@@ -660,7 +673,7 @@ final class AppModel: ObservableObject {
         }
         if merged != stored {
             for (id, previous) in stored where merged[id] == nil && previous.restoreUsageShield {
-                if let rule = rules.first(where: { $0.id == id && $0.isEnabled && $0.usageLimitEnabled }) {
+                if let rule = deviceEnforcedRules.first(where: { $0.id == id && $0.isEnabled && $0.usageLimitEnabled }) {
                     EnforcementEngine.apply(rule,
                         to: ManagedSettingsStore(named: MonitorDescriptor.usage(ruleID: id).storeName))
                 }
@@ -695,15 +708,6 @@ final class AppModel: ObservableObject {
             else { continue }
             publishTemporaryAccessSpend(for: allowance.ruleID, now: now)
         }
-    }
-
-    func nextTimeAllowanceIncrement(for ruleID: UUID, now: Date = Date()) -> Int {
-        (liveTimeAllowance(for: ruleID, now: now)?.grantCount ?? 0) + 1
-    }
-
-    @discardableResult
-    func grantTimeAllowance(for ruleID: UUID, now: Date = Date()) -> Bool {
-        grantTimeAllowance(for: ruleID, duration: .sixtyMinutes, now: now)
     }
 
     @discardableResult
@@ -861,7 +865,7 @@ final class AppModel: ObservableObject {
         for allowance in expired {
             ruleTimeAllowances[allowance.ruleID] = nil
             if allowance.restoreUsageShield,
-               let rule = rules.first(where: { $0.id == allowance.ruleID && $0.isEnabled && $0.usageLimitEnabled }) {
+               let rule = deviceEnforcedRules.first(where: { $0.id == allowance.ruleID && $0.isEnabled && $0.usageLimitEnabled }) {
                 EnforcementEngine.apply(
                     rule,
                     to: ManagedSettingsStore(named: MonitorDescriptor.usage(ruleID: rule.id).storeName)
@@ -894,7 +898,7 @@ final class AppModel: ObservableObject {
             backoffStartedAt: history?.startedAt ?? Date()
         )
         if removed.restoreUsageShield,
-           let rule = rules.first(where: { $0.id == ruleID && $0.isEnabled && $0.usageLimitEnabled }) {
+           let rule = deviceEnforcedRules.first(where: { $0.id == ruleID && $0.isEnabled && $0.usageLimitEnabled }) {
             EnforcementEngine.apply(
                 rule,
                 to: ManagedSettingsStore(named: MonitorDescriptor.usage(ruleID: ruleID).storeName)
@@ -924,7 +928,10 @@ final class AppModel: ObservableObject {
 
     func synchronize() {
         guard isAuthorized else { return }
-        let failures = scheduler.rebuildMonitoring(for: rules)
+        let report = scheduler.rebuildMonitoringReport(for: deviceEnforcedRules, appDefault: lockdownConfiguration)
+        let failures = report.errors
+        monitorBudgetUnmonitored = report.unmonitoredRuleIDs
+        clearShieldsOfGroupsOffThisDevice()
         timedLockdowns = SharedConfiguration.loadTimedLockdowns()
         lockdownMonitoringFailures = scheduler.unmonitoredLockdowns(at: Date())
         // Groups that were switched off, and every group belonging to a Retreat
@@ -937,39 +944,125 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // MARK: - Screen Time monitor budget
+
+    private func monitorJobs(_ rules: [BlockingRule]) -> [MonitorBudget.Job] {
+        rules.filter(\.isEnabled).flatMap { rule in
+            rule.windows.map { MonitorBudget.Job(ruleID: rule.id, windowID: $0.id,
+                priority: MonitorPriority(rule.lockdownPolicy.configuration(appDefault: lockdownConfiguration))) }
+        }
+    }
+
+    /// The slots left for time blocks after lockdown sessions, open
+    /// allowances and the shared usage monitor, as `rebuildMonitoring` plans.
+    private func estimatedWindowMonitorCapacity(for rules: [BlockingRule], at now: Date) -> Int {
+        let enabled = rules.filter(\.isEnabled)
+        let ids = Set(enabled.map(\.id))
+        let lockdowns = SharedConfiguration.loadTimedLockdowns().filter { $0.isActive(at: now) }.count
+        let allowances = SharedConfiguration.loadRuleTimeAllowances().values.filter { $0.isActive(at: now) && ids.contains($0.ruleID) }.count
+        let plan = ActivityMonitorCapacityPlan(maximumActivities: RuleScheduler.maximumConcurrentActivities,
+            occupiedActivities: lockdowns, allowanceCount: allowances,
+            needsUsageActivity: enabled.contains(where: \.usageLimitEnabled),
+            windowCount: enabled.reduce(0) { $0 + $1.windows.count })
+        return plan.availableActivities - plan.scheduledAllowanceCount - (plan.schedulesUsage ? 1 : 0)
+    }
+
+    // MARK: - Groups on this iPhone
+
+    private static var deviceRuleLedger: UserDefaults {
+        UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard
+    }
+
+    /// `rules` stays complete so every lock comparison still sees groups that
+    /// are off this device; only what Screen Time is asked to enforce shrinks.
+    var deviceEnforcedRules: [BlockingRule] { deviceRules.enforced(rules, id: \.id) }
+
+    /// Rebuilding monitoring stops the monitors of a group left off this
+    /// device, but a shield already applied by its window or usage limit
+    /// stays until something clears its store.
+    private func clearShieldsOfGroupsOffThisDevice() {
+        for rule in rules where !deviceRules.enforces(rule.id) {
+            var stores = rule.windows.map { MonitorDescriptor.window(ruleID: rule.id, windowID: $0.id).storeName }
+            stores.append(MonitorDescriptor.usage(ruleID: rule.id).storeName)
+            for store in stores where EnforcementEngine.shieldIsConfigured(storeNamed: store) {
+                EnforcementEngine.clear(storeNamed: store)
+            }
+        }
+    }
+
+    private func markLocallyCreated(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        ids.forEach { deviceRules.observeLocalCreation($0) }
+        DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+    }
+
+    /// Only this group's own change unlock. A group without change
+    /// protection is already unlocked; the app-wide lock being off or unlocked
+    /// does not unlock a group that has its own lock. A group not yet compiled
+    /// here counts as locked.
+    func canRemoveGroupFromDevice(_ id: UUID) -> Bool {
+        DeviceRuleRemovalGate.canRemove(
+            groupUnlocked: rules.contains(where: { $0.id == id }) && !isRuleEditingLocked(id)
+        )
+    }
+
+    /// Set by the setup answer when it could not leave every chosen group off.
+    private(set) var deviceSetupNotice: String?
+
+    @discardableResult
+    func addGroupToDevice(_ id: UUID) -> Bool {
+        guard baseline.blockingGroups.contains(where: { $0.id == id }) else { return false }
+        deviceRules.add(id)
+        DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+        synchronize()
+        return true
+    }
+
+    @discardableResult
+    func removeGroupFromDevice(_ id: UUID) -> Bool {
+        guard baseline.blockingGroups.contains(where: { $0.id == id }) else { return false }
+        guard deviceRules.enforces(id) else { return true }
+        guard canRemoveGroupFromDevice(id) else {
+            errorMessage = DeviceRuleRemovalGate.refusal
+            return false
+        }
+        deviceRules.remove(id)
+        DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+        TamperJournal.shared.record(.groupRemovedFromDevice, detail: "group=\(id.uuidString)")
+        synchronize()
+        return true
+    }
+
+    /// Only decides what happens to groups this iPhone has not seen yet.
+    func setAddsNewGroupsToDevice(_ enabled: Bool) {
+        deviceRules.addsNewGroups = enabled
+        DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+    }
+
+    /// The one-time setup answer. Only groups that are not locked can be
+    /// left off by it; a locked group stays on until its own unlock is done.
+    @discardableResult
+    func completeDeviceRuleSetup(included: Set<UUID>, addsNewGroups: Bool) -> Bool {
+        let available = baseline.blockingGroups.map(\.id)
+        guard let leftOff = deviceRules.completeSetup(available: available, included: included,
+                                                      addsNewGroups: addsNewGroups, removable: canRemoveGroupFromDevice) else {
+            errorMessage = "This iPhone's groups were already chosen. Change them in Settings."
+            return false
+        }
+        DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+        let kept = Set(available).subtracting(included).subtracting(leftOff)
+        deviceSetupNotice = DeviceRuleRemovalGate.keptLockedMessage(
+            names: baseline.blockingGroups.filter { kept.contains($0.id) }.map(\.name), device: "iPhone")
+        TamperJournal.shared.record(.deviceSetupAnswered,
+            detail: "left_off=\(leftOff.count) kept_locked=\(kept.count) adds_new=\(addsNewGroups)")
+        synchronize()
+        return true
+    }
+
     // MARK: - Portable activity architecture
 
     func localSelection(for activityGroupID: UUID) -> FamilyActivitySelection {
         ActivityGroupSelectionPersistence.selection(for: activityGroupID)
-    }
-
-    @discardableResult
-    func saveActivityGroup(
-        _ value: CloudActivityGroup,
-        selection: FamilyActivitySelection
-    ) -> Bool {
-        let previousSelection = ActivityGroupSelectionPersistence.selection(for: value.id)
-        var document = cloudDocument
-        var group = value
-        group.name = normalizedName(group.name, fallback: "Activity group")
-        group.modifiedAt = Date()
-        group.deviceLocalSelectionCount = selection.applicationTokens.count
-            + selection.categoryTokens.count
-            + selection.webDomainTokens.count
-        if let index = document.activityGroups.firstIndex(where: { $0.id == group.id }) {
-            document.activityGroups[index] = group
-        } else {
-            document.activityGroups.append(group)
-        }
-        ActivityGroupSelectionPersistence.save(selection, for: group.id)
-        guard commitArchitectureDocument(document, status: "Activity Group saved") else {
-            // The opaque FamilyControls tokens are part of the secured Activity
-            // Group edit on this device. Keep them transactionally aligned with
-            // the portable object graph when a lock rejects the change.
-            ActivityGroupSelectionPersistence.save(previousSelection, for: group.id)
-            return false
-        }
-        return true
     }
 
     @discardableResult
@@ -989,7 +1082,9 @@ final class AppModel: ObservableObject {
     @discardableResult
     func installPreset(_ preset: HoldfastPresets.BlockingPreset) -> Bool {
         var document = cloudDocument
+        let before = Set(document.baseline.blockingGroups.map(\.id))
         HoldfastPresets.install(preset, into: &document)
+        markLocallyCreated(Set(document.baseline.blockingGroups.map(\.id)).subtracting(before))
         return commitArchitectureDocument(document, status: "\(preset.name) added")
     }
 
@@ -1005,6 +1100,7 @@ final class AppModel: ObservableObject {
             return false
         }
         let isNew = !document.baseline.blockingGroups.contains { $0.id == group.id }
+        if isNew { markLocallyCreated([group.id]) }
         if let index = document.baseline.blockingGroups.firstIndex(where: { $0.id == group.id }) {
             document.baseline.blockingGroups[index] = group
         } else {
@@ -1043,13 +1139,6 @@ final class AppModel: ObservableObject {
             return false
         }
         return true
-    }
-
-    func setBlockingGroupEnabled(_ id: UUID, enabled: Bool) {
-        guard let index = baseline.blockingGroups.firstIndex(where: { $0.id == id }) else { return }
-        var group = baseline.blockingGroups[index]
-        group.isEnabled = enabled
-        _ = saveBlockingGroup(group)
     }
 
     @discardableResult
@@ -1199,6 +1288,7 @@ final class AppModel: ObservableObject {
     }
 
     private func bootstrapPortableArchitecture() {
+        try? cloudStore.publishAppDefaultPolicyIfNeeded()
         var document = (try? cloudStore.load()) ?? CloudPreferencesDocument()
         if document.activityGroups.isEmpty,
            document.baseline.blockingGroups.isEmpty,
@@ -1223,7 +1313,7 @@ final class AppModel: ObservableObject {
         let isSafeDisabledAddition = allowingDisabledAdditionID.map {
             isOnlyDisabledBlockingGroupAddition(source, id: $0)
         } ?? false
-        let comparisonDate = Date()
+        let comparisonDate = CloudTrustedTime.now()
         var document = source
         document.reconcileRetreatLifecycles(at: comparisonDate)
         document.rebuildLegacyRuleProjection(at: comparisonDate)
@@ -1257,6 +1347,18 @@ final class AppModel: ObservableObject {
             acceptedRules = rules.filter { $0.id != additionID } + [addedRule]
         } else {
             errorMessage = architectureChangeRejectionMessage(proposedRules, proposedDocument: document, at: comparisonDate)
+            return false
+        }
+        // A save may not take a monitor away from a locked group that has one.
+        let pushedOut = MonitorBudget.lockedGroupsPushedOut(
+            before: monitorJobs(deviceRules.enforced(rules, id: \.id)),
+            after: monitorJobs(deviceRules.enforced(acceptedRules, id: \.id)),
+            capacity: estimatedWindowMonitorCapacity(for: deviceRules.enforced(acceptedRules, id: \.id), at: comparisonDate)
+        )
+        guard pushedOut.isEmpty else {
+            errorMessage = MonitorBudget.refusal(
+                names: acceptedRules.filter { pushedOut.contains($0.id) }.map(\.name),
+                maximum: RuleScheduler.maximumConcurrentActivities)
             return false
         }
         do {
@@ -1341,6 +1443,11 @@ final class AppModel: ObservableObject {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
         rules = projectedRules ?? localRuleProjection(from: document)
+        // After `rules`, so a new group's own lock is known when deciding
+        // whether "don't add new groups" may leave it off.
+        if deviceRules.observe(baseline.blockingGroups.map(\.id), removable: canRemoveGroupFromDevice) {
+            DeviceRuleSelectionStore.save(deviceRules, to: Self.deviceRuleLedger)
+        }
     }
 
     private func captureOwnedSelections(in document: CloudPreferencesDocument) {
@@ -1376,7 +1483,10 @@ final class AppModel: ObservableObject {
             }
         }
 
-        return document.compiledRules(at: date).map { cloud in
+        // "App default" groups resolve against this iPhone's own app-wide
+        // protection, live, as native rules always have; they no longer
+        // collapse to "none" on the way through the synced document.
+        return document.compiledRulesResolvingAppDefaultLive(at: date, localAppDefault: retreatAppDefaultPolicy).map { cloud in
             var rule = CloudRuleBridge.applying(cloud, to: existingByID[cloud.id])
             if let group = blockingByID[cloud.id] {
                 rule.selection = selectionForBlockingGroup(group)
@@ -1384,6 +1494,23 @@ final class AppModel: ObservableObject {
             return rule
         }
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Copies held only by Retreats whose planned end has passed by trusted
+    /// time. Their leaving is the Retreat ending as planned; without this a
+    /// locked copy would refuse every later edit and sync, and keep blocking.
+    private func releasedByFinishedRetreats(_ proposedDocument: CloudPreferencesDocument) -> Set<UUID> {
+        CloudPreferencesDocument.ruleIDsReleasedByFinishedRetreats(
+            current: cloudDocument, proposed: proposedDocument, trustedNow: CloudTrustedTime.now())
+    }
+
+    /// A Retreat that starts or ends while the app is open is applied at once
+    /// rather than at the next foreground or iCloud change.
+    func reconcileRetreatBoundaries(now: Date = CloudTrustedTime.now()) {
+        guard cloudDocument.retreats.contains(where: {
+            ($0.state == .active && $0.plannedEnd <= now) || ($0.state == .scheduled && $0.plannedStart <= now)
+        }) else { return }
+        syncICloudPreferences()
     }
 
     private func architectureChangeIsAllowed(
@@ -1395,7 +1522,8 @@ final class AppModel: ObservableObject {
             return false
         }
         let proposedByID = Dictionary(uniqueKeysWithValues: proposedRules.map { ($0.id, $0) })
-        for existing in rules where isRuleEditingLocked(existing.id) {
+        let released = releasedByFinishedRetreats(proposedDocument)
+        for existing in rules where isRuleEditingLocked(existing.id) && !released.contains(existing.id) {
             guard let proposed = proposedByID[existing.id] else { return false }
             if !RuleRestrictionEvaluator.requiresArchitectureUnlock(
                 existing: existing,
@@ -1448,15 +1576,15 @@ final class AppModel: ObservableObject {
         proposedDocument: CloudPreferencesDocument,
         at date: Date
     ) -> Bool {
-        let existing = cloudDocument.compiledRules(at: date).first { $0.id == id }
-        let proposed = proposedDocument.compiledRules(at: date).first { $0.id == id }
+        let existing = cloudDocument.compiledRules(at: date, appDefault: CloudAppDefaultPolicy.unprotected).first { $0.id == id }
+        let proposed = proposedDocument.compiledRules(at: date, appDefault: CloudAppDefaultPolicy.unprotected).first { $0.id == id }
         return existing != nil && existing == proposed
     }
 
     private func portableTargetsAreSameOrStricter(_ id: UUID, proposedDocument: CloudPreferencesDocument, at date: Date) -> Bool {
         CloudPortableTargetRestriction.canReplace(
-            cloudDocument.compiledRules(at: date).first { $0.id == id },
-            with: proposedDocument.compiledRules(at: date).first { $0.id == id }
+            cloudDocument.compiledRules(at: date, appDefault: CloudAppDefaultPolicy.unprotected).first { $0.id == id },
+            with: proposedDocument.compiledRules(at: date, appDefault: CloudAppDefaultPolicy.unprotected).first { $0.id == id }
         )
     }
 
@@ -1467,7 +1595,8 @@ final class AppModel: ObservableObject {
         let proposedByID = Dictionary(uniqueKeysWithValues: proposedRules.map { ($0.id, $0) })
         var affected: [String] = []
 
-        for existing in rules where isRuleEditingLocked(existing.id) {
+        let released = releasedByFinishedRetreats(proposedDocument)
+        for existing in rules where isRuleEditingLocked(existing.id) && !released.contains(existing.id) {
             guard let proposed = proposedByID[existing.id] else {
                 affected.append("“\(existing.name)”\n• The entire Blocking Group would be removed.")
                 continue
@@ -1525,7 +1654,7 @@ final class AppModel: ObservableObject {
             document.migrateLegacyRulesIfNeeded()
             document.reconcileRetreatLifecycles()
             document.rebuildLegacyRuleProjection()
-            let comparisonDate = Date()
+            let comparisonDate = CloudTrustedTime.now()
             let proposedRules = localRuleProjection(from: document, at: comparisonDate)
             guard architectureChangeIsAllowed(
                 proposedRules,
@@ -1538,8 +1667,9 @@ final class AppModel: ObservableObject {
                         current.preferenceModifiedAt >= candidate.preferenceModifiedAt ? current : candidate
                     }
                 )
+                let released = releasedByFinishedRetreats(document)
                 pendingCloudRuleIDs = Set(rules.filter {
-                    guard isRuleEditingLocked($0.id) else { return false }
+                    guard isRuleEditingLocked($0.id), !released.contains($0.id) else { return false }
                     guard let proposed = proposedByID[$0.id] else { return true }
                     return RuleRestrictionEvaluator.requiresArchitectureUnlock(
                         existing: $0, proposed: proposed,
@@ -1566,16 +1696,6 @@ final class AppModel: ObservableObject {
         } catch {
             cloudSyncStatus = "Sync failed"
             errorMessage = "iCloud preference sync failed: \(error.localizedDescription)"
-        }
-    }
-
-    private func publishICloudPreferences() {
-        do {
-            try cloudStore.save(cloudDocument)
-            cloudSyncStatus = "Synced"
-        } catch {
-            cloudSyncStatus = "Sync failed"
-            errorMessage = "Rules were saved on this iPhone, but iCloud sync failed: \(error.localizedDescription)"
         }
     }
 
@@ -1628,20 +1748,5 @@ final class AppModel: ObservableObject {
             // existing lockdowns from reconciling with Screen Time.
             synchronize()
         }
-    }
-
-    @discardableResult
-    private func persistAndSchedule() -> Bool {
-        do {
-            try SharedConfiguration.saveRules(rules)
-        } catch {
-            errorMessage = "Could not save rules: \(error.localizedDescription)"
-            return false
-        }
-        refreshRuleLockdowns()
-        updateSystemHardening()
-        synchronize()
-        publishICloudPreferences()
-        return true
     }
 }

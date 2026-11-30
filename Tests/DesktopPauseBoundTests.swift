@@ -36,6 +36,23 @@ final class DesktopPauseBoundTests: XCTestCase {
         XCTAssertNil(fourth.rules[0].pausedUntil)
     }
 
+    // Audit round 1, finding 7: a pause granted while the clock was moved
+    // forward is bounded from trusted time, and keeps that bound once the
+    // clock is set back.
+    func testPauseGrantedUnderAForwardClockIsBoundedFromTrustedTime() {
+        defer { ClockTamperGuard.shared.setOffsetForTesting(0) }
+        let forwardWall = now.addingTimeInterval(5 * 3_600)
+        ClockTamperGuard.shared.setOffsetForTesting(-5 * 3_600)
+        // The app claims 3 hours from the forward wall clock.
+        let claim = forwardWall.addingTimeInterval(3 * 3_600)
+        let first = makePolicy(pausedUntil: claim).boundingPauses(from: .empty, at: forwardWall)
+        XCTAssertEqual(first.rules[0].pauseSessionStartedAt, now, "The session starts at trusted time")
+        // Clock set back: the ceiling stays three hours from the true start.
+        ClockTamperGuard.shared.setOffsetForTesting(0)
+        let restored = makePolicy(pausedUntil: claim).boundingPauses(from: first, at: now.addingTimeInterval(60))
+        XCTAssertEqual(restored.rules[0].pausedUntil, now.addingTimeInterval(3 * 3_600))
+    }
+
     func testSessionResetsOnceTheAppStopsClaimingAPause() {
         let first = makePolicy(pausedUntil: now.addingTimeInterval(1_800)).boundingPauses(from: .empty, at: now)
         let cleared = makePolicy(pausedUntil: nil).boundingPauses(from: first, at: now.addingTimeInterval(1_900))
@@ -215,5 +232,43 @@ final class DesktopPauseBoundTests: XCTestCase {
         let held = RemoteWeakeningHold.apply(previous: [longer], proposed: [shorter], exempt: [], holds: [:], now: now)
         XCTAssertEqual(held.rules[0].lockdown.temporaryAccessWaitMinutes, 30)
         XCTAssertEqual(held.held.count, 1)
+    }
+
+    // MARK: - Audit round 2, finding 9: block-page pauses
+
+    private func blockPagePause(_ policy: DesktopEnforcementPolicy, grantedAt: Date, seconds: Int, session: Date? = nil) -> BlockPageTemporaryPause {
+        let id = policy.rules[0].id
+        var pause = BlockPageTemporaryPause(ruleID: id, policyRevision: policy.revision,
+            policyFingerprint: policy.temporaryPauseFingerprint(for: id), grantedAt: grantedAt,
+            expiresAt: grantedAt.addingTimeInterval(TimeInterval(seconds)), durationSeconds: seconds, requestID: UUID())
+        pause.sessionStartedAt = session
+        return pause
+    }
+
+    func testBlockPagePausesAreBoundedByTheGroupMaximumAcrossAChain() {
+        var policy = makePolicy(pausedUntil: nil)
+        policy.rules[0].lockdown.maximumTimeExtensionHours = 1
+        policy.rules[0].lockdown.maximumTemporaryAccessMinutes = 60
+        XCTAssertFalse(policy.rules[0].lockdown.needsNativeTemporaryAccess)
+        // Third chained hour-long grant, session started 100 minutes ago.
+        let start = now.addingTimeInterval(-100 * 60)
+        let chained = blockPagePause(policy, grantedAt: now.addingTimeInterval(-60), seconds: 3_600, session: start)
+        XCTAssertNil(policy.validatedTemporaryPauseExpirations(from: [chained], at: now)[policy.rules[0].id],
+                     "an unbroken run past the maximum gives no more access")
+        let early = blockPagePause(policy, grantedAt: now.addingTimeInterval(-60), seconds: 3_600, session: now.addingTimeInterval(-50 * 60))
+        XCTAssertEqual(policy.validatedTemporaryPauseExpirations(from: [early], at: now)[policy.rules[0].id],
+                       now.addingTimeInterval(10 * 60))
+    }
+
+    func testGroupsWithASmallerMaximumUseTheNativePath() {
+        var lockdown = makePolicy(pausedUntil: nil).rules[0].lockdown
+        lockdown.maximumTemporaryAccessMinutes = 30
+        XCTAssertTrue(lockdown.needsNativeTemporaryAccess)
+    }
+
+    func testBlockPageOffersOnlyDurationsLeftInTheSession() {
+        XCTAssertEqual(BlockPagePauseDuration.offeredSeconds(maximumMinutes: nil, sessionStartedAt: nil, at: now), BlockPagePauseDuration.allowedSeconds)
+        XCTAssertEqual(BlockPagePauseDuration.offeredSeconds(maximumMinutes: 60, sessionStartedAt: now.addingTimeInterval(-50 * 60), at: now), [60, 300, 600])
+        XCTAssertEqual(BlockPagePauseDuration.offeredSeconds(maximumMinutes: 60, sessionStartedAt: now.addingTimeInterval(-60 * 60), at: now), [])
     }
 }

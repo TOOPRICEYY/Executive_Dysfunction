@@ -44,11 +44,9 @@ struct MacRuleEditUnlockSheet: View {
 
     private func passage(_ policy: DesktopLockdownPolicy) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            MacConfirmationPassageView(passage: DesktopRemovalGate.passage(
-                wordCount: DesktopRuleEditUnlock.configuration(policy).passageWordCount, seed: ruleID))
+            MacConfirmationPassageView(passage: model.ruleEditPassage(ruleID) ?? "")
             MacPassageInput(text: $typed).frame(height: 100).macBrutalTextField()
-            PassageCheckView(typed: typed, passage: DesktopRemovalGate.passage(
-                wordCount: DesktopRuleEditUnlock.configuration(policy).passageWordCount, seed: ruleID))
+            PassageCheckView(typed: typed, passage: model.ruleEditPassage(ruleID) ?? "")
             if failed { Text("Passage did not match, or the saved policy changed. Try again.").foregroundStyle(.red) }
             Button("CONFIRM PASSAGE") {
                 failed = !model.submitRuleEditPassage(ruleID, typed: typed, expectedPolicy: policy)

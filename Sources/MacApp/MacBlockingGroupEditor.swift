@@ -559,22 +559,6 @@ struct MacBlockingGroupEditor: View {
         }
     }
 
-    private var linkedAvailableCount: Int {
-        activityGroups.filter { group.activityGroupIDs.contains($0.id) }.count
-    }
-
-    private var missingLinkedCount: Int {
-        let availableIDs = Set(activityGroups.map(\.id))
-        return group.activityGroupIDs.filter { !availableIDs.contains($0) }.count
-    }
-
-    private func activitySummary(_ activity: CloudActivityGroup) -> String {
-        let portableApps = activity.macApplicationIdentifiers.count
-            + activity.windowsExecutablePaths.count
-            + activity.windowsPublisherRules.count
-        return "\(activity.domains.count) DOMAINS · \(activity.websiteCategories.count) CATEGORIES · \(portableApps) APP TARGETS · \(activity.deviceLocalSelectionCount) DEVICE-LOCAL"
-    }
-
     private var scheduleTitle: String {
         schedulePaintMode == .allow ? "ALLOWANCE WINDOWS" : "BLOCKING WINDOWS"
     }
@@ -617,16 +601,6 @@ struct MacBlockingGroupEditor: View {
         group.timeWindow.paintMode = schedulePaintMode
         group.timeWindow.slots = AllowanceSchedulePainterCodec.windows(from: allowanceCells)
         if onSave(group) { dismiss() }
-    }
-
-    private func severityLabel(_ value: String) -> String {
-        switch value {
-        case "appDefault": "App default"
-        case "none": "No edit lock"
-        case "passageOnly": "Passage only"
-        case "delayed": "Delayed unlock"
-        default: "Repeated confirmations"
-        }
     }
 }
 

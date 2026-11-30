@@ -4,6 +4,22 @@ param([Parameter(Mandatory=$true)][string]$PackageDirectory)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'Get-NativeArchitecture.ps1')
+function New-HoldfastProtectedDirectory([string]$Path) {
+    # Created with its protected ACL in one step, so no other user can plant files
+    # in it between creation and the ownership/ACL calls below.
+    $security = New-Object Security.AccessControl.DirectorySecurity
+    $security.SetAccessRuleProtection($true, $false)
+    $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $propagation = [Security.AccessControl.PropagationFlags]::None
+    $allow = [Security.AccessControl.AccessControlType]::Allow
+    foreach ($entry in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) {
+        $sid = New-Object Security.Principal.SecurityIdentifier($entry[0])
+        $rights = [Security.AccessControl.FileSystemRights]$entry[1]
+        $security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, $rights, $inherit, $propagation, $allow)))
+    }
+    if ($PSVersionTable.PSEdition -eq 'Core') { [void][IO.FileSystemAclExtensions]::CreateDirectory($security, $Path) }
+    else { [void][IO.Directory]::CreateDirectory($Path, $security) }
+}
 $source = (Resolve-Path $PackageDirectory).Path
 $destination = Join-Path $env:ProgramFiles 'Holdfast'
 $data = Join-Path $env:ProgramData 'Holdfast'
@@ -43,7 +59,7 @@ foreach ($directory in @($destination, $data)) {
             throw "Refusing an existing directory not owned by SYSTEM or Administrators: $directory"
         }
     }
-    New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    if (!(Test-Path -LiteralPath $directory)) { New-HoldfastProtectedDirectory $directory }
     & icacls.exe $directory /setowner '*S-1-5-18' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Cannot set trusted directory ownership' }
     & icacls.exe $directory /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
@@ -91,6 +107,13 @@ if (!$service) {
         -DisplayName 'Holdfast application network enforcement' -StartupType Automatic | Out-Null
 }
 Set-Service HoldfastEnforcement -StartupType Automatic
+# A dead service holds no filters, so the service manager restarts it after a
+# crash, or after it stops with an error (failureflag), instead of leaving the
+# machine unblocked until the next boot.
+& sc.exe failure HoldfastEnforcement reset= 86400 actions= restart/1000/restart/5000/restart/30000 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Cannot set the service recovery actions' }
+& sc.exe failureflag HoldfastEnforcement 1 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Cannot enable service recovery after error exits' }
 # Upgrades preserve saved intent. Only a first installation needs a disabled
 # legacy policy; never clear an existing user's blocks merely by updating.
 if (!(Test-Path (Join-Path $data 'policy.bin'))) {

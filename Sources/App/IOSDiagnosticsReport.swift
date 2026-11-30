@@ -37,15 +37,20 @@ enum IOSDiagnosticsReport {
         ruleUnlockPhases: [UUID: UnlockPhase],
         retreatUnlockPhases: [UUID: UnlockPhase],
         redaction: HoldfastDiagnosticRedaction,
+        offDeviceGroupIDs: Set<UUID> = [],
         now: Date = Date()
     ) -> HoldfastDiagnosticReport {
         let redactor = HoldfastDiagnosticRedactor(redaction)
         let registered = registeredActivityNames()
+        // Groups left off this iPhone have no monitor here by design; they
+        // must not read as missing monitors.
         let states = windowStates(document: document, registered: registered, now: now)
+            .filter { !offDeviceGroupIDs.contains($0.group.id) }
         let ledger = SharedConfiguration.shieldedWindowStoreNames
 
         var sections: [HoldfastDiagnosticSection] = [
             deviceSection(),
+            TrustedTimeDiagnostics.section(),
             screenTimeSection(
                 authorizationStatus: authorizationStatus,
                 cloudSyncStatus: cloudSyncStatus,

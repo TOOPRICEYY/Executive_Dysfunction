@@ -9,51 +9,8 @@ import Security
 /// This file holds the decision logic only. It performs no I/O and takes its
 /// clock readings as parameters so the whole gate is testable.
 
-/// A monotonic clock reading that survives sleep but not reboot.
-///
-/// The wall clock belongs to the administrator: moving it forward would
-/// otherwise mature a pending removal instantly. `mach_continuous_time` cannot
-/// be set, and `kern.bootsessionuuid` tells us whether it is comparable with
-/// the reading taken when the removal was requested.
-struct SystemClockReading: Codable, Equatable, Sendable {
-    var bootIdentifier: String
-    var continuousUptime: TimeInterval
-
-    static func current() -> SystemClockReading {
-        SystemClockReading(
-            bootIdentifier: Self.bootSessionIdentifier(),
-            continuousUptime: Self.continuousUptime()
-        )
-    }
-
-    /// Stable for the life of a boot, and unaffected by clock changes. A
-    /// `kern.boottime` reading would not do: it is expressed in wall time and
-    /// moves whenever the clock is set.
-    private static func bootSessionIdentifier() -> String {
-        var size = 0
-        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 0 else {
-            return ""
-        }
-        var buffer = [CChar](repeating: 0, count: size)
-        guard sysctlbyname("kern.bootsessionuuid", &buffer, &size, nil, 0) == 0 else {
-            return ""
-        }
-        return String(
-            decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
-            as: UTF8.self
-        )
-    }
-
-    /// `ProcessInfo.systemUptime` stops while the machine is asleep, which on a
-    /// laptop would stall a multi-day wait indefinitely. The continuous clock
-    /// keeps counting through sleep.
-    private static func continuousUptime() -> TimeInterval {
-        var info = mach_timebase_info_data_t()
-        guard mach_timebase_info(&info) == KERN_SUCCESS, info.denom != 0 else { return 0 }
-        let nanoseconds = Double(mach_continuous_time()) * Double(info.numer) / Double(info.denom)
-        return nanoseconds / 1_000_000_000
-    }
-}
+// SystemClockReading lives in CloudShared/TamperJournal.swift so the iPhone
+// can judge trusted time with it too.
 
 /// A pending uninstall. Recorded before anything is torn down, so a removal
 /// that is merely *requested* leaves enforcement fully intact.
@@ -109,6 +66,38 @@ enum DesktopRemovalGate {
             delaySeconds: TimeInterval(max(1, delayDays)) * 86_400,
             confirmationWindowSeconds: TimeInterval(max(1, windowHours)) * 3_600,
             passageWordCount: max(0, passageWords)
+        )
+    }
+
+    /// Removal can never ask for less than the immediate path does.
+    static let minimumPassageWordCount = DesktopNetworkExtensionRemovalGate.passageWordCount
+
+    /// Terms for everything that holds this Mac: locked groups, active
+    /// lockdown sessions and running Retreats. The strictest of each wins:
+    /// the longest delay (at least a day), the longest passage (at least the
+    /// immediate path's 80 words) and the shortest confirmation window.
+    static func terms(for hold: DesktopCommitmentHold) -> Terms {
+        guard hold.isLocked else { return .unlocked }
+        return Terms(
+            delaySeconds: TimeInterval(max(1, hold.longestDelayDays)) * 86_400,
+            confirmationWindowSeconds: TimeInterval(max(1, hold.shortestEditWindowHours)) * 3_600,
+            passageWordCount: max(minimumPassageWordCount, hold.strictestPassageWordCount)
+        )
+    }
+
+    static func makeRequest(
+        terms: Terms,
+        at now: Date = Date(),
+        clock: SystemClockReading = .current(),
+        id: UUID = UUID()
+    ) -> DesktopRemovalRequest {
+        DesktopRemovalRequest(
+            id: id,
+            requestedAt: now,
+            delaySeconds: terms.delaySeconds,
+            confirmationWindowSeconds: terms.confirmationWindowSeconds,
+            requiredPassage: passage(wordCount: terms.passageWordCount, seed: id),
+            clockAtRequest: clock
         )
     }
 
