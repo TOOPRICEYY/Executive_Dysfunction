@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([ValidateSet('ARM64','x64')][string]$Architecture = 'ARM64', [string]$Configuration = 'Release', [switch]$SharedUI)
+param([ValidateSet('ARM64','x64')][string]$Architecture = 'ARM64', [string]$Configuration = 'Release', [switch]$SharedUI,
+    # Auto-updates (Docs/AutoUpdates.md): the build WinSparkle compares, and
+    # -ReleaseUpdates to refuse a package without the public EdDSA key.
+    [ValidatePattern('^[0-9]+$')][string]$BuildNumber = '0', [switch]$ReleaseUpdates)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Get-NativeArchitecture.ps1')
 $root = Split-Path $PSScriptRoot -Parent
@@ -14,7 +17,9 @@ if ($cmakeCommand) { $cmake = $cmakeCommand.Source } else {
 }
 $ctest = Join-Path (Split-Path $cmake -Parent) 'ctest.exe'
 $sharedUIOption = if ($SharedUI) { 'ON' } else { 'OFF' }
-& $cmake -S $root -B $build -A $Architecture -DBUILD_TESTING=ON "-DHOLDFAST_BUILD_SHARED_UI=$sharedUIOption"
+$requireUpdateKey = if ($ReleaseUpdates) { 'ON' } else { 'OFF' }
+& $cmake -S $root -B $build -A $Architecture -DBUILD_TESTING=ON "-DHOLDFAST_BUILD_SHARED_UI=$sharedUIOption" `
+    "-DHOLDFAST_BUILD_NUMBER=$BuildNumber" "-DHOLDFAST_REQUIRE_UPDATE_KEY=$requireUpdateKey"
 if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed; install Visual Studio C++ and the Windows SDK' }
 & $cmake --build $build --config $Configuration
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }

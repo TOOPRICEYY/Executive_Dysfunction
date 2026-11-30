@@ -8,3 +8,11 @@ Diagnostics/
 *.xcresult
 Holdfast UI Preview.command
 Claude outputs/
+
+# Auto-update signing (Docs/AutoUpdates.md). The Sparkle EdDSA private key lives
+# in the login Keychain or in a file outside this repository; never commit it.
+*.sparkle-private-key
+sparkle_private_key*
+*_ed25519_private*
+eddsa_priv*
+Platform/Windows/updates/

@@ -11,6 +11,9 @@
 #   - Developer ID profiles for the app and the web filter (HOLDFAST_PROFILE_DIR)
 #   - an App Store Connect API key for notarization (ASC_KEY_PATH, ASC_KEY_ID,
 #     ASC_ISSUER_ID). Pass --skip-notarize to stop after signing.
+#   - the Sparkle public EdDSA key in Config/SparklePublicEDKey.txt (the build
+#     refuses the placeholder). Publish the zip afterwards with
+#     Scripts/publish-mac-update.zsh; see Docs/AutoUpdates.md.
 set -euo pipefail
 
 ROOT="${0:A:h:h}"
@@ -32,6 +35,20 @@ done
 security find-identity -v -p codesigning | grep -Fq "$IDENTITY" \
   || { print -u2 "No signing identity named: $IDENTITY"; exit 1; }
 
+# Sparkle's public EdDSA key. A release must never ship with the placeholder:
+# that build could not verify, and so could never install, any later update.
+SPARKLE_KEY_FILE="$ROOT/Config/SparklePublicEDKey.txt"
+SPARKLE_KEY="$(tr -d '[:space:]' < "$SPARKLE_KEY_FILE" 2>/dev/null || true)"
+if [[ -z "$SPARKLE_KEY" || "$SPARKLE_KEY" == HOLDFAST_SPARKLE_PUBLIC_KEY_NOT_SET ]]; then
+  print -u2 "error: $SPARKLE_KEY_FILE still holds the placeholder."
+  print -u2 "       Run Sparkle's generate_keys once and paste its public key there (Docs/AutoUpdates.md)."
+  exit 1
+fi
+if [[ "$(print -rn -- "$SPARKLE_KEY" | base64 -D 2>/dev/null | wc -c | tr -d ' ')" != 32 ]]; then
+  print -u2 "error: $SPARKLE_KEY_FILE is not a base64 ed25519 public key (32 bytes)."
+  exit 1
+fi
+
 print "==> Building the shared interface"
 # A fresh or outdated install is rebuilt exactly from the lockfile.
 (cd "$ROOT/SharedUI" && { [[ -d node_modules && ! package-lock.json -nt node_modules ]] || npm ci; } && npm run build)
@@ -39,11 +56,28 @@ print "==> Building the shared interface"
 print "==> Building Holdfast (Release, unsigned, clean)"
 xcodebuild -project "$ROOT/Holdfast.xcodeproj" -scheme HoldfastMac -configuration Release \
   -destination 'generic/platform=macOS' -derivedDataPath "$DERIVED" \
-  CODE_SIGNING_ALLOWED=NO clean build  # never seal stale products from an earlier build
+  CODE_SIGNING_ALLOWED=NO HOLDFAST_SPARKLE_PUBLIC_ED_KEY="$SPARKLE_KEY" clean build  # never seal stale products from an earlier build
 
 APP="$DERIVED/Build/Products/Release/Holdfast.app"
 FILTER="$APP/Contents/Library/SystemExtensions/$FILTER_ID.systemextension"
 [[ -d "$APP" && -d "$FILTER" ]] || { print -u2 "Build products not found under $DERIVED"; exit 1; }
+SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
+[[ -d "$SPARKLE/Versions/B" ]] || { print -u2 "Sparkle.framework is not embedded in $APP"; exit 1; }
+
+# Updater preflight. Each check guards a way an update could weaken a lock.
+plist_value() { /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null || true; }
+[[ "$(plist_value "$APP/Contents/Info.plist" SUPublicEDKey)" == "$SPARKLE_KEY" ]] \
+  || { print -u2 "error: built SUPublicEDKey does not match $SPARKLE_KEY_FILE"; exit 1; }
+[[ "$(plist_value "$APP/Contents/Info.plist" SUFeedURL)" == https://* ]] \
+  || { print -u2 "error: SUFeedURL must be an https URL"; exit 1; }
+for key in SUEnableInstallerLauncherService SUVerifyUpdateBeforeExtraction SURequireSignedFeed; do
+  [[ "$(plist_value "$APP/Contents/Info.plist" "$key")" == true ]] \
+    || { print -u2 "error: Info.plist $key must be true"; exit 1; }
+done
+# The system extension is replaced only when its build differs, and the app
+# accepts a provider only at its own build (MacFilterActivationAuthorization).
+[[ "$(plist_value "$APP/Contents/Info.plist" CFBundleVersion)" == "$(plist_value "$FILTER/Contents/Info.plist" CFBundleVersion)" ]] \
+  || { print -u2 "error: app and web filter CFBundleVersion differ"; exit 1; }
 
 # Resolve the build-setting placeholders Xcode would have expanded, and add the
 # two identifiers Xcode injects automatically.
@@ -64,6 +98,10 @@ cp "$FILTER_PROFILE" "$FILTER/Contents/embedded.provisionprofile"
 
 SIGN=(codesign --force --options runtime --timestamp --sign "$IDENTITY")
 print "==> Signing with $IDENTITY"
+# Sparkle ships its helpers ad-hoc signed; the loop below re-signs them inside
+# out with everything else. The app has the network client entitlement, so the
+# Downloader XPC service is unused: remove it rather than ship code that never runs.
+rm -rf "$SPARKLE/Versions/B/XPCServices/Downloader.xpc"
 # Inside out: nested code bundles and loose Mach-O files, deepest path first
 # (reverse order puts every child before its parent), then the filter, then the app.
 nested=()
@@ -87,6 +125,9 @@ verify_entitlements() {  # bundle, expected entitlements file
 }
 verify_entitlements "$FILTER" "$WORK/filter.entitlements"
 verify_entitlements "$APP" "$WORK/app.entitlements"
+SIGNED_ENTITLEMENTS="$(codesign -d --entitlements - "$APP" 2>/dev/null || true)"
+[[ "$SIGNED_ENTITLEMENTS" == *"$APP_ID-spks"* && "$SIGNED_ENTITLEMENTS" == *"$APP_ID-spki"* ]] \
+  || { print -u2 "error: app is missing Sparkle's mach-lookup entitlements"; exit 1; }
 
 VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
 BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Contents/Info.plist")
@@ -110,3 +151,4 @@ ditto -c -k --keepParent "$APP" "$ZIP"
 spctl --assess --type execute --verbose=2 "$APP"  # fatal: a rejected app is not a release
 
 print "\nHoldfast $VERSION ($BUILD) is signed, notarized and stapled: $ZIP"
+print "Publish it to the update feed with: $ROOT/Scripts/publish-mac-update.zsh '$ZIP'"
