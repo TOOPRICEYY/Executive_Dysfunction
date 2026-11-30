@@ -84,8 +84,15 @@ final class MacWebFilterProvider: NEFilterDataProvider, @unchecked Sendable {
         ClockTamperGuard.shared.install(trustsWallAheadAfterRestart: true)
         let now = Date()
         let operationToken = beginProviderSettingsLifecycle()
+        // Start from the last good policy, never from an empty bypass plan: a
+        // disable/enable of the preference (launch reassert) or a crash restart
+        // must come back enforcing what it enforced before.
+        let selection = policyLoader.startSession(
+            vendorConfiguration: filterConfiguration.vendorConfiguration,
+            now: now
+        )
         let policy = refreshTemporaryPauses(
-            for: loadBasePolicy(at: now),
+            for: selection.policy,
             at: now
         )
         let failOpenState = failOpen.state(at: now)
@@ -97,7 +104,7 @@ final class MacWebFilterProvider: NEFilterDataProvider, @unchecked Sendable {
         )
         let plan = MacFilterInterceptionPlan.make(for: policy, at: now)
         logger.notice(
-            "provider_started session=\(startup.sessionID, privacy: .public) version=\(startup.providerVersion, privacy: .public) build=\(startup.providerBuild, privacy: .public) revision=\(policy.revision, privacy: .public) rules=\(policy.rules.count, privacy: .public) active_web=\(policy.hasActiveWebRestrictions(at: now), privacy: .public) interception=\(plan.mode.rawValue, privacy: .public) default_action=\(plan.defaultAction.rawValue, privacy: .public) system_domain_rules=\(plan.blockedDomainSuffixes.count, privacy: .public) system_port_rules=\(plan.blockedDestinationPorts.count * 2, privacy: .public) settings_ready=false startup_action=complete-before-resolution"
+            "provider_started session=\(startup.sessionID, privacy: .public) version=\(startup.providerVersion, privacy: .public) build=\(startup.providerBuild, privacy: .public) revision=\(policy.revision, privacy: .public) policy_source=\(selection.source.rawValue, privacy: .public) rules=\(policy.rules.count, privacy: .public) active_web=\(policy.hasActiveWebRestrictions(at: now), privacy: .public) interception=\(plan.mode.rawValue, privacy: .public) default_action=\(plan.defaultAction.rawValue, privacy: .public) system_domain_rules=\(plan.blockedDomainSuffixes.count, privacy: .public) system_port_rules=\(plan.blockedDestinationPorts.count * 2, privacy: .public) settings_ready=false startup_action=complete-before-resolution"
         )
         DesktopDiagnosticTrace.record(
             component: "provider",
@@ -110,9 +117,18 @@ final class MacWebFilterProvider: NEFilterDataProvider, @unchecked Sendable {
                 "active_web": policy.hasActiveWebRestrictions(at: now),
                 "interception_mode": plan.mode.rawValue,
                 "default_action": plan.defaultAction.rawValue,
-                "settings_ready": false
+                "settings_ready": false,
+                "policy_source": selection.source.rawValue,
+                "enforcing_policy": selection.isEnforcingPolicy
             ]
         )
+        if !selection.isEnforcingPolicy {
+            // First install only: nothing anywhere held a policy. The status
+            // reports revision 0, which the app shows as not enforcing.
+            logger.fault(
+                "provider_started_without_policy session=\(startup.sessionID, privacy: .public) configuration_revision=\(DesktopPolicyConfigurationTransport.revision(from: self.filterConfiguration.vendorConfiguration) ?? 0, privacy: .public) action=pass-through-report-not-enforcing"
+            )
+        }
 
         // This is the outage boundary. Never make macOS wait for DNS, disk, or
         // an apply-settings callback while the compulsory filter session is in

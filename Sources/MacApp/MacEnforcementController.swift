@@ -369,6 +369,9 @@ final class MacEnforcementController: NSObject, ObservableObject {
     }
 
     private var latestPolicy = DesktopEnforcementPolicy.empty
+    /// Set when the launch reassert was skipped for want of a loaded policy;
+    /// it runs once a policy arrives.
+    private var launchReassertDeferred = false
     private var lastDeliveryAttempt = Date.distantPast
     private var redeliveryAttempts = 0
     private var didLogRedeliveryCap = false
@@ -621,6 +624,15 @@ final class MacEnforcementController: NSObject, ObservableObject {
     func updatePolicy(_ policy: DesktopEnforcementPolicy) {
         let isUnchanged = policy.hasSameContent(as: latestPolicy) && latestPolicy.revision > 0
         latestPolicy = policy
+        if launchReassertDeferred, policy.revision > 0 {
+            // A changed policy requests activation below; an unchanged one
+            // still owes the launch reassert that was skipped.
+            launchReassertDeferred = false
+            if isUnchanged {
+                reassert()
+                return
+            }
+        }
         guard !isRemoving, !isBlockingDisabled, !isUnchanged else { return }
         redeliveryAttempts = 0
         didLogRedeliveryCap = false
@@ -639,6 +651,10 @@ final class MacEnforcementController: NSObject, ObservableObject {
     func seedLatestPolicyForLaunch(_ policy: DesktopEnforcementPolicy) {
         guard latestPolicy.revision == 0 else { return }
         latestPolicy = policy
+        if launchReassertDeferred, policy.revision > 0 {
+            launchReassertDeferred = false
+            reassert()
+        }
     }
 
     /// Re-sends the newest policy when the filter reports a lower revision.
@@ -758,11 +774,32 @@ final class MacEnforcementController: NSObject, ObservableObject {
     /// Note that an activation request for a version that is *already*
     /// installed is a no-op — it does not restart the provider. Only a
     /// configuration save does that.
-    func reassert() {
+    ///
+    /// `knownPublishedRevision` is the newest revision this app is known to
+    /// have published. If the controller holds no policy yet although one was
+    /// published (the launch read of the policy file failed, as it can right
+    /// after login), reasserting would write an empty revision-0 policy into
+    /// the provider configuration and restart the provider with it. The save
+    /// is skipped instead: the installed configuration and the running
+    /// provider are left exactly as they are, and the first policy the app
+    /// manages to load or publish goes out through `updatePolicy`.
+    func reassert(knownPublishedRevision: UInt64 = 0) {
         guard !isRemoving,
               !isBlockingDisabled,
               !isResettingEnforcement,
               !activationSafetyRequiresRestart else { return }
+        guard latestPolicy.revision > 0 || knownPublishedRevision == 0 else {
+            MacEnforcementLog.delivery.notice(
+                "Launch reassert deferred reason=policy-not-loaded knownPublishedRevision=\(knownPublishedRevision, privacy: .public) action=keep-installed-configuration"
+            )
+            DesktopDiagnosticTrace.record(
+                component: "enforcement",
+                event: "launch_reassert_deferred",
+                fields: ["reason": "policy-not-loaded", "known_published_revision": knownPublishedRevision]
+            )
+            launchReassertDeferred = true
+            return
+        }
         desiredStateGeneration &+= 1
         invalidateVerifiedActivation(reason: "launch-reassert")
         requestActivationBeforeEnablingPreferences(

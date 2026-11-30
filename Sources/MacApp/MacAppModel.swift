@@ -46,6 +46,15 @@ final class MacAppModel: ObservableObject {
     /// Guards against republishing identical content, which restarts the
     /// provider for no benefit. See `publishDesktopPolicy`.
     private var lastPublishedPolicy: DesktopEnforcementPolicy?
+    /// Retries a failed publish (1 s, 5 s, 15 s, 60 s, then every 60 s) until
+    /// the current revision is on disk and delivered.
+    private let publishRetrier = DesktopPolicyPublishRetrier()
+    /// Shown as an enforcement problem once publishing has kept failing. Kept
+    /// apart from the controller's `recoveryWarning`/`deliveryError`, which
+    /// mark the filter unhealthy and so offer immediate removal while locked:
+    /// the policy file is the user's to make unwritable, and that must never
+    /// turn into a way around a lock.
+    @Published private(set) var policyPublishProblem: String?
     private let diagnosticsLogger = Logger(
         subsystem: "com.GabrielPrice.ExecutiveDysfunction",
         category: "filter-health"
@@ -118,7 +127,20 @@ final class MacAppModel: ObservableObject {
         // before iCloud refresh can publish or the controller can reassert.
         // This prevents an unchanged launch from inventing a revision and
         // overlapping preference saves with system-extension activation.
-        if let persistedPolicy = try? desktopPolicyStore.loadVerified() {
+        let launchLoad = Result { try desktopPolicyStore.loadVerified() }
+        if case let .failure(error) = launchLoad {
+            let nsError = error as NSError
+            DesktopDiagnosticTrace.record(
+                component: "policy",
+                event: "policy_baseline_load_failed",
+                fields: [
+                    "error_domain": nsError.domain,
+                    "error_code": nsError.code,
+                    "transient": DesktopPolicyFileStore.isTransientReadFailure(error)
+                ]
+            )
+        }
+        if case let .success(persistedPolicy) = launchLoad {
             lastPublishedPolicy = persistedPolicy
             lockdownSessions = persistedPolicy.lockdownSessions ?? []
             enforcement.seedLatestPolicyForLaunch(persistedPolicy)
@@ -280,7 +302,9 @@ final class MacAppModel: ObservableObject {
                     enforcement.disableBlockingImmediately()
                 }
             } else {
-                enforcement.reassert()
+                enforcement.reassert(
+                    knownPublishedRevision: UInt64(max(0, UserDefaults.standard.integer(forKey: desktopRevisionKey)))
+                )
             }
         }
     }
@@ -1580,7 +1604,9 @@ final class MacAppModel: ObservableObject {
         // an idle provider. Warn without mutating preferences; the user can
         // deliberately recover via the offline passage if browsing is affected.
         switch enforcementHealth {
-        case .behind:
+        case .behind, .noPolicy:
+            // `noPolicy` with nothing published yet is a first install; the
+            // controller sends a policy only once it holds one (revision > 0).
             notReportingSince = nil
             applyingSince = nil
             applyingSessionID = nil
@@ -1723,6 +1749,7 @@ final class MacAppModel: ObservableObject {
         case .notReporting: "not-reporting"
         case .stale: "stale"
         case .behind: "behind"
+        case .noPolicy: "no-policy"
         case .applying: "applying"
         case .limited: "limited-retry-coverage"
         case .idle: "idle"
@@ -1920,10 +1947,40 @@ final class MacAppModel: ObservableObject {
     private func publishDesktopPolicy(
         weakeningAuthorizationExpiresAt: Date? = nil,
         cancelledLockdownEnds: [UUID: Date] = [:],
-        authorizedRuleIDs: Set<UUID> = []
+        authorizedRuleIDs: Set<UUID> = [],
+        isRetry: Bool = false
     ) -> Bool {
         let defaults = UserDefaults.standard
-        let previous = UInt64(max(0, defaults.integer(forKey: desktopRevisionKey)))
+        // Never number a policy below what the filter already enforces. The
+        // filter keeps its accepted policy across restarts and refuses an
+        // older revision, so a counter that restarted (preferences reset)
+        // would otherwise leave every later change refused.
+        let previous = max(
+            UInt64(max(0, defaults.integer(forKey: desktopRevisionKey))),
+            FilterStatusStore.read()?.revision ?? 0
+        )
+        // The launch read of the published policy can fail at login for the
+        // same reason a write can (no access before the keys are available).
+        // Without it, `lastPublishedPolicy` is nil and the weakening hold
+        // below is skipped, so wait for the file rather than publish unheld.
+        if lastPublishedPolicy == nil, previous > 0 {
+            do {
+                let persisted = try desktopPolicyStore.loadVerified()
+                lastPublishedPolicy = persisted
+                if lockdownSessions.isEmpty { lockdownSessions = persisted.lockdownSessions ?? [] }
+                enforcement.seedLatestPolicyForLaunch(persisted)
+                DesktopDiagnosticTrace.record(
+                    component: "policy",
+                    event: "policy_baseline_loaded_late",
+                    fields: ["revision": persisted.revision]
+                )
+            } catch where DesktopPolicyFileStore.isTransientReadFailure(error) {
+                notePolicyPublishFailure(error, revision: previous &+ 1, stage: "read-baseline", isRetry: isRetry)
+                return false
+            } catch {
+                // Missing or unauthenticated: not transient. Publish as before.
+            }
+        }
         // `rules` already contains the additive Baseline + active Retreat
         // projection. Normalize that complete profile once before either
         // policy object is created.
@@ -1997,6 +2054,8 @@ final class MacAppModel: ObservableObject {
         )
         candidate.lockdownCancellationAuthorization = cancellation
         if let lastPublishedPolicy, candidate.hasSameContent(as: lastPublishedPolicy) {
+            // What is on disk already matches: nothing left to retry.
+            notePolicyPublishSucceeded(revision: lastPublishedPolicy.revision)
             refreshEnforcementHealth()
             return true
         }
@@ -2016,6 +2075,7 @@ final class MacAppModel: ObservableObject {
             // A policy counts as published only after its durable write succeeds.
             lastPublishedPolicy = policy
             defaults.set(Int(min(revision, UInt64(Int.max))), forKey: desktopRevisionKey)
+            notePolicyPublishSucceeded(revision: revision)
             DesktopDiagnosticTrace.record(
                 component: "policy",
                 event: "policy_published",
@@ -2030,18 +2090,58 @@ final class MacAppModel: ObservableObject {
             refreshEnforcementHealth()
             return true
         } catch {
-            let nsError = error as NSError
-            DesktopDiagnosticTrace.record(
-                component: "policy",
-                event: "policy_publish_failed",
-                fields: [
-                    "revision": revision,
-                    "error_domain": nsError.domain,
-                    "error_code": nsError.code
-                ]
-            )
-            errorMessage = "Desktop enforcement policy was not published: \(error.localizedDescription)"
+            notePolicyPublishFailure(error, revision: revision, stage: "write", isRetry: isRetry)
             return false
         }
+    }
+
+    private func notePolicyPublishFailure(_ error: Error, revision: UInt64, stage: String, isRetry: Bool) {
+        let nsError = error as NSError
+        let delay = publishRetrier.noteFailure(revision: revision) { [weak self] in
+            guard let self, !self.uiPreviewMode else { return }
+            self.publishDesktopPolicy(isRetry: true)
+        }
+        DesktopDiagnosticTrace.record(
+            component: "policy",
+            event: "policy_publish_failed",
+            fields: [
+                "revision": revision,
+                "stage": stage,
+                "error_domain": nsError.domain,
+                "error_code": nsError.code,
+                "consecutive_failures": publishRetrier.consecutiveFailures,
+                "retry_in_s": Int(delay),
+                "is_retry": isRetry
+            ]
+        )
+        // A retry the user did not start must not raise an alert every minute;
+        // a lasting failure is shown as an enforcement problem instead.
+        if !isRetry {
+            errorMessage = "Desktop enforcement policy was not published: \(error.localizedDescription)"
+        }
+        if publishRetrier.isPersistentFailure {
+            let since = (publishRetrier.firstFailureAt ?? Date()).formatted(date: .omitted, time: .shortened)
+            let problem = "Holdfast could not save its website blocking policy on this Mac (failing since \(since): \(nsError.localizedDescription)). Your latest changes have not reached the web filter. Holdfast keeps retrying every minute."
+            if policyPublishProblem != problem {
+                policyPublishProblem = problem
+                DesktopDiagnosticTrace.record(
+                    component: "policy",
+                    event: "policy_publish_problem",
+                    fields: ["revision": revision, "consecutive_failures": publishRetrier.consecutiveFailures]
+                )
+            }
+        }
+    }
+
+    private func notePolicyPublishSucceeded(revision: UInt64) {
+        let recovered = publishRetrier.noteSuccess()
+        if recovered > 0 {
+            DesktopDiagnosticTrace.record(
+                component: "policy",
+                event: "policy_publish_recovered",
+                fields: ["revision": revision, "failed_attempts": recovered]
+            )
+        }
+        policyPublishProblem = nil
     }
 }

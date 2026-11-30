@@ -287,11 +287,16 @@ final class SharedInterfaceSession: ObservableObject {
         let blockingConfirmed: Bool
         if case .limited = model.enforcementHealth { blockingConfirmed = enabled } else { blockingConfirmed = confirmed }
         let controller = model.enforcement
+        // A publish that keeps failing is a problem to show, but it does not
+        // enter the action gate's `filterUnhealthy`, so it unlocks nothing.
+        let publishProblem = controller.isBlockingDisabled ? nil : model.policyPublishProblem
         let warning = controller.activationSafetyRequiresRestart || controller.recoveryWarning != nil || controller.deliveryError != nil
+            || publishProblem != nil
         let headline: String
         if controller.activationSafetyRequiresRestart { headline = "Safety locked" }
         else if controller.recoveryWarning != nil { headline = "Needs attention" }
         else if controller.deliveryError != nil { headline = "Delivery error" }
+        else if publishProblem != nil { headline = "Needs attention" }
         else if controller.isBlockingDisabled, controller.temporaryDisableEndsAt != nil { headline = "Web filter paused" }
         else if controller.isBlockingDisabled { headline = "Web filter off" }
         else if controller.status == .active { headline = FilterEnforcementSummary.isHealthy(model.enforcementHealth) ? "Web filter on" : "Needs attention" }
@@ -309,6 +314,8 @@ final class SharedInterfaceSession: ObservableObject {
             enforcement["problem"] = failure
         } else if let recovery = controller.recoveryWarning {
             enforcement["problem"] = recovery
+        } else if let publishProblem {
+            enforcement["problem"] = publishProblem
         }
         // A time-boxed pause says when blocking returns, in plain words.
         if controller.isBlockingDisabled, !controller.isRemoving, let returns = controller.temporaryDisableEndsAt {

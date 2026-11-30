@@ -857,6 +857,17 @@ final class DesktopPolicyKeyStore {
 final class DesktopPolicyFileStore {
     private let keyStore = DesktopPolicyKeyStore()
 
+    /// Atomic, with no explicit data-protection class.
+    ///
+    /// `.completeFileProtection` (class A) made the write fail with
+    /// NSCocoaErrorDomain 513 when Holdfast launched at login before macOS had
+    /// unlocked the class keys, and the published policy stayed one revision
+    /// behind for a whole session. The file is HMAC-authenticated and macOS
+    /// gives the App Group container no extra protection from class A, so the
+    /// container's default class is used: it is readable and writable from the
+    /// first unlock onward, which is when a login item runs.
+    static let writeOptions: Data.WritingOptions = [.atomic]
+
     func publish(_ policy: DesktopEnforcementPolicy) throws {
         let key = try keyStore.loadOrCreate()
         let envelope = AuthenticatedDesktopPolicy(
@@ -866,7 +877,22 @@ final class DesktopPolicyFileStore {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .millisecondsSince1970
         encoder.outputFormatting = [.sortedKeys]
-        try encoder.encode(envelope).write(to: try policyURL(), options: [.atomic, .completeFileProtection])
+        try encoder.encode(envelope).write(to: try policyURL(), options: Self.writeOptions)
+    }
+
+    /// True when the file exists but could not be read for a permission or
+    /// data-protection reason, which is transient right after login. A missing
+    /// file, or one that fails authentication, is not transient.
+    static func isTransientReadFailure(_ error: Error) -> Bool {
+        let error = error as NSError
+        if error.domain == NSCocoaErrorDomain {
+            return error.code == NSFileReadNoPermissionError
+                || error.code == NSFileWriteNoPermissionError
+        }
+        if error.domain == NSPOSIXErrorDomain {
+            return error.code == Int(EPERM) || error.code == Int(EACCES)
+        }
+        return false
     }
 
     func loadVerified(minimumRevision: UInt64 = 0) throws -> DesktopEnforcementPolicy {
@@ -911,6 +937,90 @@ final class DesktopPolicyFileStore {
             forSecurityApplicationGroupIdentifier: DesktopEnforcementConstants.appGroupIdentifier
         ) else { throw DesktopPolicyError.appGroupUnavailable }
         return container.appendingPathComponent(DesktopEnforcementConstants.policyFileName, isDirectory: false)
+    }
+}
+
+/// When to try a failed policy publish again: 1 s, 5 s, 15 s, 60 s, then every
+/// 60 s until the current revision is published.
+enum DesktopPolicyPublishRetrySchedule {
+    static let delays: [TimeInterval] = [1, 5, 15, 60]
+    static let steadyDelay: TimeInterval = 60
+    /// Failures in a row (about 21 s of trying) after which the failure is
+    /// shown as an enforcement problem rather than only traced.
+    static let persistentFailureThreshold = 4
+
+    static func delay(afterConsecutiveFailures failures: Int) -> TimeInterval {
+        guard failures > 0 else { return 0 }
+        return failures <= delays.count ? delays[failures - 1] : steadyDelay
+    }
+}
+
+/// Drives retries of a failed policy publish. A failure schedules the next
+/// attempt by `DesktopPolicyPublishRetrySchedule`; any successful publish
+/// (the retry itself or a newer one from another trigger) cancels it.
+@MainActor
+final class DesktopPolicyPublishRetrier {
+    /// Runs `action` after `delay` seconds; returns a cancel closure.
+    typealias Scheduler = (_ delay: TimeInterval, _ action: @escaping @MainActor () -> Void) -> () -> Void
+
+    private(set) var consecutiveFailures = 0
+    private(set) var failingRevision: UInt64?
+    private(set) var firstFailureAt: Date?
+    private var cancelPending: (() -> Void)?
+    private var generation: UInt64 = 0
+    private let scheduler: Scheduler
+
+    init(scheduler: @escaping Scheduler = DesktopPolicyPublishRetrier.taskScheduler) {
+        self.scheduler = scheduler
+    }
+
+    var isRetryScheduled: Bool { cancelPending != nil }
+    var isPersistentFailure: Bool {
+        consecutiveFailures >= DesktopPolicyPublishRetrySchedule.persistentFailureThreshold
+    }
+
+    /// Records a failed publish and schedules `retry`. Returns the delay.
+    @discardableResult
+    func noteFailure(revision: UInt64, at now: Date = Date(), retry: @escaping @MainActor () -> Void) -> TimeInterval {
+        consecutiveFailures += 1
+        failingRevision = revision
+        if firstFailureAt == nil { firstFailureAt = now }
+        cancelPending?()
+        generation &+= 1
+        let scheduled = generation
+        let delay = DesktopPolicyPublishRetrySchedule.delay(afterConsecutiveFailures: consecutiveFailures)
+        cancelPending = scheduler(delay) { [weak self] in
+            guard let self, self.generation == scheduled else { return }
+            self.cancelPending = nil
+            retry()
+        }
+        return delay
+    }
+
+    /// Records a successful publish, cancels any pending retry, and returns
+    /// how many failures it recovered from (0 when nothing was failing).
+    @discardableResult
+    func noteSuccess() -> Int {
+        let recovered = consecutiveFailures
+        cancelPending?()
+        cancelPending = nil
+        generation &+= 1
+        consecutiveFailures = 0
+        failingRevision = nil
+        firstFailureAt = nil
+        return recovered
+    }
+
+    nonisolated static func taskScheduler(
+        _ delay: TimeInterval,
+        _ action: @escaping @MainActor () -> Void
+    ) -> () -> Void {
+        let task = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            action()
+        }
+        return { task.cancel() }
     }
 }
 
@@ -989,6 +1099,218 @@ final class AcceptedDesktopPolicyStore: AcceptedPolicyPersisting, @unchecked Sen
     }
 }
 
+/// The provider's last accepted policy in a root-only file.
+///
+/// The Keychain copy alone was not enough: on the owner's laptop a provider
+/// restarted after login found no baseline at all and came up at revision 0
+/// with a bypass plan. A root system extension's legacy Keychain is not
+/// something this code can prove readable at every point of boot and login,
+/// whereas a file under `/Library/Application Support` on the system volume has
+/// no data-protection class to wait for. The directory is 0700 and the file
+/// 0600, both owned by root, so the signed-in user can neither read nor
+/// replace it without administrator rights (which already suffice to remove the
+/// filter). Anything else found at that path is ignored, never trusted.
+final class RootOwnedAcceptedPolicyFileStore: AcceptedPolicyPersisting, @unchecked Sendable {
+    static let defaultURL = URL(
+        fileURLWithPath: "/Library/Application Support/ExecutiveDysfunction/provider/accepted-policy.json"
+    )
+
+    let fileURL: URL
+    private let requiresRootOwnership: Bool
+    private let lock = NSLock()
+
+    init(fileURL: URL = defaultURL, requiresRootOwnership: Bool = true) {
+        self.fileURL = fileURL
+        self.requiresRootOwnership = requiresRootOwnership
+    }
+
+    func load() -> DesktopEnforcementPolicy? {
+        lock.lock(); defer { lock.unlock() }
+        guard isSafe(fileURL.deletingLastPathComponent(), directory: true),
+              isSafe(fileURL, directory: false),
+              let data = try? Data(contentsOf: fileURL) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        return try? decoder.decode(DesktopEnforcementPolicy.self, from: data)
+    }
+
+    func save(_ policy: DesktopEnforcementPolicy) throws {
+        lock.lock(); defer { lock.unlock() }
+        let directory = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        guard isSafe(directory, directory: true) else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .millisecondsSince1970
+        encoder.outputFormatting = [.sortedKeys]
+        // No protection class: this must be readable when the provider starts
+        // at boot, before anyone has logged in.
+        try encoder.encode(policy).write(to: fileURL, options: [.atomic])
+        guard chmod(fileURL.path, 0o600) == 0 else { throw POSIXError(.EPERM) }
+    }
+
+    private func isSafe(_ url: URL, directory: Bool) -> Bool {
+        var status = stat()
+        guard lstat(url.path, &status) == 0 else { return false }
+        let type = status.st_mode & S_IFMT
+        guard type == (directory ? S_IFDIR : S_IFREG) else { return false }
+        let forbidden = directory ? mode_t(S_IWGRP | S_IWOTH) : mode_t(S_IRWXG | S_IRWXO)
+        guard status.st_mode & forbidden == 0 else { return false }
+        return !requiresRootOwnership || status.st_uid == 0
+    }
+}
+
+/// Reads the newest valid baseline from several stores and writes to all of
+/// them. Saving succeeds if any store took the policy.
+final class LayeredAcceptedPolicyStore: AcceptedPolicyPersisting, @unchecked Sendable {
+    private let stores: [AcceptedPolicyPersisting]
+
+    init(_ stores: [AcceptedPolicyPersisting]) { self.stores = stores }
+
+    /// The provider's own baseline: the root-only file, then its Keychain item.
+    static func providerDefault() -> LayeredAcceptedPolicyStore {
+        LayeredAcceptedPolicyStore([RootOwnedAcceptedPolicyFileStore(), AcceptedDesktopPolicyStore()])
+    }
+
+    func load() -> DesktopEnforcementPolicy? {
+        stores.compactMap { $0.load() }.max { $0.revision < $1.revision }
+    }
+
+    func save(_ policy: DesktopEnforcementPolicy) throws {
+        var firstError: Error?
+        var saved = false
+        for store in stores {
+            do { try store.save(policy); saved = true } catch { firstError = firstError ?? error }
+        }
+        if !saved, let firstError { throw firstError }
+    }
+}
+
+/// How a provider session chooses the policy it starts with.
+///
+/// A fresh provider must begin from the last good policy, never from an empty
+/// bypass plan. Sources in order of trust:
+/// 1. the provider's own persisted last accepted policy (root-only);
+/// 2. the provider configuration the signed app wrote to Network Extension
+///    preferences, accepted on revision (not older) and publisher build;
+/// 3. the HMAC-authenticated shared policy file, only if it is newer and
+///    passes the stronger-only check against what is already chosen.
+/// Each later source is merged over the earlier one exactly as the running
+/// loader does (sessions carried forward, Retreat rules held under clock
+/// tamper, pauses bounded), so a restart cannot reset those checks. Only when
+/// no source holds a valid policy does the session start in pass-through, and
+/// then it says so: `isEnforcingPolicy` is false.
+enum DesktopProviderPolicySelection {
+    enum Source: String, Equatable, Sendable {
+        case none
+        case providerBaseline = "provider-baseline"
+        case providerConfiguration = "provider-configuration"
+        case sharedFile = "shared-file"
+    }
+
+    enum ConfigurationOutcome: Equatable {
+        case absent
+        case missingRevision
+        case malformed
+        case olderPublisherRejected
+        case rollbackRejected
+        case accepted(DesktopEnforcementPolicy)
+    }
+
+    struct Startup: Equatable {
+        var policy: DesktopEnforcementPolicy
+        var source: Source
+        var configurationOutcome: ConfigurationOutcome
+
+        /// False only when nothing anywhere held a policy: a first install,
+        /// running in pass-through. Never reported as healthy.
+        var isEnforcingPolicy: Bool { policy.revision > 0 }
+    }
+
+    /// The vendor-configuration rule the loader has always applied: no
+    /// stronger-only check (see `ResilientDesktopPolicyLoader.current`), but
+    /// never an older revision and never an older publishing app build.
+    static func applyingConfiguration(
+        _ configuration: [String: Any]?,
+        over cached: DesktopEnforcementPolicy,
+        at now: Date
+    ) -> ConfigurationOutcome {
+        guard let configuration else { return .absent }
+        guard let revision = DesktopPolicyConfigurationTransport.revision(from: configuration) else {
+            return .missingRevision
+        }
+        let proposed = DesktopPolicyConfigurationTransport.policy(from: configuration)
+        if let proposed,
+           !DesktopPublisherBuildFloor.accepts(proposed: proposed.publisherBuild, floor: cached.publisherBuild) {
+            return .olderPublisherRejected
+        }
+        if revision < cached.revision { return .rollbackRejected }
+        guard let proposed, proposed.revision == revision else { return .malformed }
+        return .accepted(
+            proposed
+                .carryingForwardSessions(from: cached, at: now)
+                .carryingForwardRetreatRulesUnderClockTamper(from: cached, at: now)
+                .boundingPauses(from: cached, at: now)
+        )
+    }
+
+    /// The shared-file rule: authenticated or monotonic-fallback content is
+    /// taken only if it is not older, not from an older app build, and the same
+    /// or stronger than what is enforced (unless the HMAC-covered weakening
+    /// authorization is live).
+    static func applyingSharedFile(
+        _ loaded: DesktopEnforcementPolicy,
+        over cached: DesktopEnforcementPolicy,
+        at now: Date
+    ) -> DesktopEnforcementPolicy? {
+        guard loaded.revision >= cached.revision,
+              DesktopPublisherBuildFloor.accepts(proposed: loaded.publisherBuild, floor: cached.publisherBuild),
+              DesktopPolicyRestrictionEvaluator.canReplace(existing: cached, with: loaded, at: now) else {
+            return nil
+        }
+        return loaded
+            .carryingForwardSessions(from: cached, at: now)
+            .boundingPauses(from: cached, at: now)
+    }
+
+    /// `sharedFile` must already be HMAC-verified; an unauthenticated or
+    /// unreadable file is passed as nil.
+    static func startup(
+        baseline: DesktopEnforcementPolicy?,
+        configuration: [String: Any]?,
+        sharedFile: DesktopEnforcementPolicy?,
+        at now: Date
+    ) -> Startup {
+        var policy = DesktopEnforcementPolicy.empty
+        var source = Source.none
+        if let baseline, baseline.revision > 0 {
+            policy = baseline
+            source = .providerBaseline
+        }
+        let outcome = applyingConfiguration(configuration, over: policy, at: now)
+        if case let .accepted(accepted) = outcome, accepted.revision > 0,
+           accepted.revision > policy.revision || source == .none {
+            policy = accepted
+            source = .providerConfiguration
+        } else if case let .accepted(accepted) = outcome, accepted.revision == policy.revision {
+            // Same revision as the baseline: the merge keeps the baseline's
+            // session and pause bookkeeping, so either copy is equivalent.
+            policy = accepted
+        }
+        if let sharedFile, sharedFile.revision > policy.revision,
+           let accepted = applyingSharedFile(sharedFile, over: policy, at: now) {
+            policy = accepted
+            source = .sharedFile
+        }
+        return Startup(policy: policy, source: source, configurationOutcome: outcome)
+    }
+}
+
 /// Keeps the last authenticated policy in memory. A corrupt, missing, or older
 /// shared file never clears a previously accepted restriction snapshot.
 ///
@@ -1058,9 +1380,74 @@ final class ResilientDesktopPolicyLoader: @unchecked Sendable {
     private var lastVendorDiagnostic: VendorPolicyDiagnosticKey?
     private var lastSharedDiagnostic: String?
 
-    init(acceptedStore: AcceptedPolicyPersisting = AcceptedDesktopPolicyStore()) {
+    private var source: DesktopProviderPolicySelection.Source = .none
+
+    init(acceptedStore: AcceptedPolicyPersisting = LayeredAcceptedPolicyStore.providerDefault()) {
         self.acceptedStore = acceptedStore
         cached = acceptedStore.load() ?? .empty
+        if cached.revision > 0 { source = .providerBaseline }
+    }
+
+    /// Where the enforced policy came from, for status and diagnostics.
+    var currentSource: DesktopProviderPolicySelection.Source {
+        lock.lock(); defer { lock.unlock() }
+        return source
+    }
+
+    /// Chooses the policy a fresh provider session enforces from its first
+    /// verdict: the newest valid of the persisted baseline and the provider
+    /// configuration (`DesktopProviderPolicySelection.startup`).
+    ///
+    /// No disk or Keychain I/O happens here, because `startFilter` is the
+    /// outage boundary. The baseline was read when the loader was created; the
+    /// refresh scheduled by the next `current()` re-reads it if it was missing
+    /// and folds in the authenticated shared file (which the root extension
+    /// normally cannot reach: its App Group container is root's, not the
+    /// signed-in user's).
+    func startSession(
+        vendorConfiguration: [String: Any]?,
+        now: Date = Date()
+    ) -> DesktopProviderPolicySelection.Startup {
+        lock.lock()
+        let previous = cached
+        let startup = DesktopProviderPolicySelection.startup(
+            baseline: cached,
+            configuration: vendorConfiguration,
+            sharedFile: nil,
+            at: now
+        )
+        cached = startup.policy
+        if startup.source == .providerConfiguration || startup.policy.revision == 0 {
+            source = startup.source
+        }
+        let proposedRevision = DesktopPolicyConfigurationTransport.revision(from: vendorConfiguration)
+        switch startup.configurationOutcome {
+        case .accepted, .olderPublisherRejected:
+            ingestedVendorRevision = proposedRevision
+        case .absent, .missingRevision, .malformed, .rollbackRejected:
+            break
+        }
+        if let outcome = Self.diagnosticOutcome(startup.configurationOutcome) {
+            logVendorTransitionLocked(outcome, proposedRevision: proposedRevision, cachedRevision: cached.revision)
+        }
+        // Refresh at once: re-reads a missing baseline and the shared file.
+        lastAttempt = .distantPast
+        lock.unlock()
+        if startup.policy != previous, startup.policy.revision > 0 { persist(startup.policy) }
+        return startup
+    }
+
+    private static func diagnosticOutcome(
+        _ outcome: DesktopProviderPolicySelection.ConfigurationOutcome
+    ) -> VendorPolicyDiagnosticOutcome? {
+        switch outcome {
+        case .absent: nil
+        case .missingRevision: .missingRevision
+        case .malformed: .malformedRejected
+        case .olderPublisherRejected: .olderPublisherRejected
+        case .rollbackRejected: .rollbackRejected
+        case .accepted: .accepted
+        }
     }
 
     func current(
@@ -1084,50 +1471,38 @@ final class ResilientDesktopPolicyLoader: @unchecked Sendable {
         //
         // Tamper resistance still belongs on the shared file, which is
         // user-writable; `scheduleRefresh` keeps the strict evaluator there.
-        // Rollback is still refused by the monotonic revision check.
+        // Rollback and older publishers are still refused
+        // (`DesktopProviderPolicySelection.applyingConfiguration`).
         if let proposedRevision = DesktopPolicyConfigurationTransport.revision(
             from: vendorConfiguration
         ), proposedRevision != ingestedVendorRevision {
-            if let proposed = DesktopPolicyConfigurationTransport.policy(from: vendorConfiguration),
-               !DesktopPublisherBuildFloor.accepts(proposed: proposed.publisherBuild, floor: cached.publisherBuild) {
+            let outcome = DesktopProviderPolicySelection.applyingConfiguration(
+                vendorConfiguration,
+                over: cached,
+                at: now
+            )
+            switch outcome {
+            case .olderPublisherRejected:
                 // An older kept copy of the app: its gates may be weaker.
                 // Latched, so the filter does not re-decode it on every flow;
                 // the next publish carries a new revision.
                 ingestedVendorRevision = proposedRevision
-                logVendorTransitionLocked(
-                    .olderPublisherRejected,
-                    proposedRevision: proposedRevision,
-                    cachedRevision: cached.revision
-                )
-            } else if proposedRevision < cached.revision {
-                logVendorTransitionLocked(
-                    .rollbackRejected,
-                    proposedRevision: proposedRevision,
-                    cachedRevision: cached.revision
-                )
-            } else if let proposed = DesktopPolicyConfigurationTransport.policy(
-                from: vendorConfiguration
-            ), proposed.revision == proposedRevision {
+            case let .accepted(merged):
                 // Latched only on acceptance, so a proposal rejected for a
                 // transient reason is retried rather than skipped forever.
+                // A running session outlives the policy that started it: the
+                // merge carries sessions forward, holds Retreat rules under
+                // clock tamper and bounds pauses.
                 ingestedVendorRevision = proposedRevision
-                // A running session outlives the policy that started it. The app
-                // republishes on every refresh, so without this a commitment would
-                // end at the next routine save rather than at the time promised.
-                let merged = proposed
-                    .carryingForwardSessions(from: cached, at: now)
-                    .carryingForwardRetreatRulesUnderClockTamper(from: cached, at: now)
-                    .boundingPauses(from: cached, at: now)
                 cached = merged
-                logVendorTransitionLocked(
-                    .accepted,
-                    proposedRevision: proposedRevision,
-                    cachedRevision: cached.revision
-                )
+                source = .providerConfiguration
                 persist(merged)
-            } else {
+            case .absent, .missingRevision, .malformed, .rollbackRejected:
+                break
+            }
+            if let diagnostic = Self.diagnosticOutcome(outcome) {
                 logVendorTransitionLocked(
-                    .malformedRejected,
+                    diagnostic,
                     proposedRevision: proposedRevision,
                     cachedRevision: cached.revision
                 )
@@ -1155,9 +1530,12 @@ final class ResilientDesktopPolicyLoader: @unchecked Sendable {
 
     /// Reads the shared file and Keychain off the network path and folds the
     /// result in only if it is same-or-stronger. A refresh that fails leaves
-    /// the last accepted snapshot untouched.
+    /// the last accepted snapshot untouched. While nothing is enforced it also
+    /// re-reads the provider's own baseline, in case that store was not yet
+    /// readable when the loader was created.
     private func scheduleRefresh(minimumRevision: UInt64) {
         refreshQueue.async { [self] in
+            let baseline = minimumRevision == 0 ? acceptedStore.load() : nil
             let loaded: DesktopEnforcementPolicy?
             let source: String
             do {
@@ -1175,27 +1553,33 @@ final class ResilientDesktopPolicyLoader: @unchecked Sendable {
             let now = Date()
             lock.lock()
             isRefreshing = false
-            if let loaded, loaded.revision >= cached.revision,
-               DesktopPublisherBuildFloor.accepts(proposed: loaded.publisherBuild, floor: cached.publisherBuild),
-               DesktopPolicyRestrictionEvaluator.canReplace(existing: cached, with: loaded, at: now) {
-                let loaded = loaded
-                    .carryingForwardSessions(from: cached, at: now)
-                    .boundingPauses(from: cached, at: now)
-                let changed = loaded != cached
-                cached = loaded
+            if let baseline, baseline.revision > cached.revision {
+                cached = baseline
+                self.source = .providerBaseline
+                logSharedTransitionLocked(
+                    "baseline-recovered",
+                    loadedRevision: baseline.revision,
+                    cachedRevision: cached.revision
+                )
+            }
+            if let loaded,
+               let accepted = DesktopProviderPolicySelection.applyingSharedFile(loaded, over: cached, at: now) {
+                let changed = accepted != cached
+                cached = accepted
+                if changed { self.source = .sharedFile }
                 logSharedTransitionLocked(
                     changed ? "\(source)-accepted" : "\(source)-unchanged",
-                    loadedRevision: loaded.revision,
+                    loadedRevision: accepted.revision,
                     cachedRevision: cached.revision
                 )
                 lock.unlock()
                 if changed {
                     do {
-                        try acceptedStore.save(loaded)
+                        try acceptedStore.save(accepted)
                     } catch {
                         let error = error as NSError
                         logger.error(
-                            "policy_baseline_persist_failed revision=\(loaded.revision, privacy: .public) error_domain=\(error.domain, privacy: .public) error_code=\(error.code, privacy: .public) description=\(error.localizedDescription, privacy: .private)"
+                            "policy_baseline_persist_failed revision=\(accepted.revision, privacy: .public) error_domain=\(error.domain, privacy: .public) error_code=\(error.code, privacy: .public) description=\(error.localizedDescription, privacy: .private)"
                         )
                     }
                 }

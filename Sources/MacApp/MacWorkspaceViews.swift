@@ -137,7 +137,7 @@ struct MacDashboardEnforcementGap: Equatable {
         // Hostname blocking is in force while only IP retry protection is incomplete.
         case .enforcing, .idle, .limited:
             return nil
-        case .notReporting, .stale, .behind, .applying:
+        case .notReporting, .stale, .behind, .noPolicy, .applying:
             return MacDashboardEnforcementGap(
                 headline: "Check the web filter",
                 detail: FilterEnforcementSummary.description(for: health),
