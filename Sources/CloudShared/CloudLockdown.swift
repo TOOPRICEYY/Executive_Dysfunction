@@ -65,19 +65,63 @@ private struct UbiquitousLockdownTransport: LockdownCloudTransport {
 final class ICloudLockdownStore {
     static let sessionPrefix = "holdfast.lockdown.session.v1."
     static let cancellationPrefix = "holdfast.lockdown.cancel.v1."
-    private static let cacheKey = "lockdown.cloud-replica.v1"
+    static let cacheKey = "lockdown.cloud-replica.v1"
     private let cloud: any LockdownCloudTransport
-    private let defaults: UserDefaults
+    private let ledger: any KeyValueLedger
+    /// Where an older build kept the replica. On the Mac that is the app's
+    /// ordinary preferences plist, which the person can edit while the app is
+    /// quit, so only its sessions (which can only make things stricter) are
+    /// carried over; a cancellation found there is never trusted.
+    private let legacyDefaults: UserDefaults?
     private(set) var pendingMessage: String?
 
     init(defaults: UserDefaults = .standard, cloud: (any LockdownCloudTransport)? = nil) {
-        self.defaults = defaults
+        self.ledger = defaults
+        self.legacyDefaults = nil
+        self.cloud = cloud ?? UbiquitousLockdownTransport()
+    }
+
+    /// The Mac keeps its replica in the protected ledger: a cancellation is
+    /// accepted only when this device wrote it through
+    /// `recordAuthorizedCancellation` or it arrived from iCloud.
+    init(ledger: any KeyValueLedger, legacyDefaults: UserDefaults?, cloud: (any LockdownCloudTransport)? = nil) {
+        self.ledger = ledger
+        self.legacyDefaults = (legacyDefaults as AnyObject?) === (ledger as AnyObject) ? nil : legacyDefaults
         self.cloud = cloud ?? UbiquitousLockdownTransport()
     }
 
     func load() throws -> CloudLockdownReplica {
-        guard let data = defaults.data(forKey: Self.cacheKey) else { return CloudLockdownReplica() }
+        migrateLegacyReplicaIfNeeded()
+        guard let data = ledger.data(forKey: Self.cacheKey) else { return CloudLockdownReplica() }
         return try JSONDecoder().decode(CloudLockdownReplica.self, from: data)
+    }
+
+    /// One-time move out of the old plist location. Sessions come across;
+    /// cancellations do not, because a genuine one was flushed to iCloud when
+    /// it was recorded and comes back from there. One that exists only in the
+    /// plist is recorded as tampering.
+    private func migrateLegacyReplicaIfNeeded() {
+        guard let legacyDefaults, let data = legacyDefaults.data(forKey: Self.cacheKey) else { return }
+        legacyDefaults.removeObject(forKey: Self.cacheKey)
+        guard let legacy = try? JSONDecoder().decode(CloudLockdownReplica.self, from: data) else { return }
+        var replica = ledger.data(forKey: Self.cacheKey)
+            .flatMap { try? JSONDecoder().decode(CloudLockdownReplica.self, from: $0) } ?? CloudLockdownReplica()
+        for (id, session) in legacy.sessions where replica.sessions[id] == nil {
+            replica.sessions[id] = session
+        }
+        let cloudCancellations = Set(cloud.values.keys.filter { $0.hasPrefix(Self.cancellationPrefix) })
+        let untrusted = legacy.cancellations.keys.filter {
+            replica.cancellations[$0] == nil && !cloudCancellations.contains(Self.cancellationPrefix + $0.uuidString)
+        }
+        if !untrusted.isEmpty {
+            TamperJournal.shared.record(
+                .localStateEdited,
+                detail: "lockdown-cancellation-ignored count=\(untrusted.count) source=preferences-plist"
+            )
+        }
+        if let encoded = try? JSONEncoder().encode(replica) {
+            ledger.set(encoded, forKey: Self.cacheKey)
+        }
     }
 
     @discardableResult
@@ -119,7 +163,7 @@ final class ICloudLockdownStore {
     }
 
     private func persist(_ replica: CloudLockdownReplica) throws {
-        defaults.set(try JSONEncoder().encode(replica), forKey: Self.cacheKey)
+        ledger.set(try JSONEncoder().encode(replica), forKey: Self.cacheKey)
     }
 
     private func flush(_ replica: CloudLockdownReplica, at now: Date) throws {

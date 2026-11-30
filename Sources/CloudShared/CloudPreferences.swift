@@ -10,6 +10,10 @@ struct CloudPreferencesDocument: Codable, Equatable {
     var baseline = CloudBaseline()
     var retreats: [CloudRetreat] = []
     var timeWindowTemplates: [CloudTimeWindowTemplate] = []
+    /// The iPhone's app-wide change protection, which an "App default" group
+    /// inherits. Optional and omitted when absent, so a document without it
+    /// encodes exactly as before and means "no app-wide protection".
+    var appDefaultPolicy: CloudAppDefaultPolicy? = nil
 
     init(
         schemaVersion: Int = 2,
@@ -19,7 +23,8 @@ struct CloudPreferencesDocument: Codable, Equatable {
         activityGroupTombstones: [CloudActivityGroupTombstone] = [],
         baseline: CloudBaseline = CloudBaseline(),
         retreats: [CloudRetreat] = [],
-        timeWindowTemplates: [CloudTimeWindowTemplate] = []
+        timeWindowTemplates: [CloudTimeWindowTemplate] = [],
+        appDefaultPolicy: CloudAppDefaultPolicy? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.rules = rules
@@ -29,11 +34,12 @@ struct CloudPreferencesDocument: Codable, Equatable {
         self.baseline = baseline
         self.retreats = retreats
         self.timeWindowTemplates = timeWindowTemplates
+        self.appDefaultPolicy = appDefaultPolicy
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, rules, tombstones, activityGroups, activityGroupTombstones
-        case baseline, retreats, timeWindowTemplates
+        case baseline, retreats, timeWindowTemplates, appDefaultPolicy
     }
 
     init(from decoder: Decoder) throws {
@@ -52,6 +58,14 @@ struct CloudPreferencesDocument: Codable, Equatable {
             [CloudTimeWindowTemplate].self,
             forKey: .timeWindowTemplates
         ) ?? []
+        // An unreadable value must not fail the whole document; it reads as
+        // absent, and each device then keeps its last known value.
+        appDefaultPolicy = try? values.decodeIfPresent(CloudAppDefaultPolicy.self, forKey: .appDefaultPolicy)
+    }
+
+    /// What an "App default" group inherits when it compiles here.
+    var effectiveAppDefault: CloudRuleLockdownPreference {
+        appDefaultPolicy?.effectivePolicy ?? CloudAppDefaultPolicy.unprotected
     }
 
     mutating func merge(rule: CloudRulePreference) {
@@ -94,25 +108,124 @@ struct CloudPreferencesDocument: Codable, Equatable {
         rebuildLegacyRuleProjection()
     }
 
-    mutating func rebuildLegacyRuleProjection(at date: Date = Date()) {
+    mutating func rebuildLegacyRuleProjection(at date: Date = CloudTrustedTime.now()) {
         reconcileRetreatLifecycles(at: date)
         rules = compiledRules(at: date)
         schemaVersion = max(2, schemaVersion)
     }
 
-    mutating func reconcileRetreatLifecycles(at date: Date = Date()) {
+    mutating func reconcileRetreatLifecycles(at date: Date = CloudTrustedTime.now()) {
         for index in retreats.indices {
             retreats[index].reconcile(at: date)
         }
     }
 
-    func compiledRules(at date: Date = Date()) -> [CloudRulePreference] {
-        let groupsByID = Dictionary(
+    /// `appDefault` is what an "App default" group (or linked Activity Group)
+    /// inherits; nil uses this document's synced `effectiveAppDefault`. A
+    /// container policy (Baseline, Retreat) is resolved exactly as before, so
+    /// a group with an explicit policy compiles to the same rule either way.
+    func compiledRules(
+        at date: Date = CloudTrustedTime.now(),
+        appDefault: CloudRuleLockdownPreference? = nil
+    ) -> [CloudRulePreference] {
+        let groupsByID = activityGroupsByID
+        let inherited = appDefault ?? effectiveAppDefault
+        return ruleContexts(at: date).compactMap { blockingGroup, containerPolicy in
+            compiledRule(
+                from: blockingGroup,
+                containerPolicy: containerPolicy,
+                groupsByID: groupsByID,
+                appDefault: inherited
+            )
+        }
+    }
+
+    /// IDs of the compiled rules whose lock comes, at least in part, from
+    /// "App default" (the group's own policy or, for a group still linked to
+    /// Activity Groups, one of theirs).
+    func appDefaultInheritingRuleIDs(at date: Date = CloudTrustedTime.now()) -> Set<UUID> {
+        let groupsByID = activityGroupsByID
+        var ids: Set<UUID> = []
+        for (group, _) in ruleContexts(at: date) {
+            let linked = group.targets == nil ? group.activityGroupIDs.compactMap { groupsByID[$0]?.modificationPolicy } : []
+            if ([group.modificationPolicy] + linked).contains(where: { $0.severity == "appDefault" }) {
+                ids.insert(group.id)
+            }
+        }
+        return ids
+    }
+
+    /// The iPhone's projection. Explicit locks compile as `compiledRules`
+    /// always did; a rule whose only lock is "App default" keeps severity
+    /// "appDefault", so the iPhone resolves it live against its own app-wide
+    /// setting (and its own unlock), and a rule that mixes "App default" with
+    /// an explicit lock carries the stricter of the two under `localAppDefault`.
+    func compiledRulesResolvingAppDefaultLive(
+        at date: Date = CloudTrustedTime.now(),
+        localAppDefault: CloudRuleLockdownPreference
+    ) -> [CloudRulePreference] {
+        let explicit = compiledRules(at: date, appDefault: CloudAppDefaultPolicy.unprotected)
+        let inheriting = appDefaultInheritingRuleIDs(at: date)
+        guard !inheriting.isEmpty else { return explicit }
+        let resolved = Dictionary(
+            compiledRules(at: date, appDefault: localAppDefault).map { ($0.id, $0.lockdown) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return explicit.map { rule in
+            guard inheriting.contains(rule.id) else { return rule }
+            var value = rule
+            if rule.lockdown.severity == "none" {
+                value.lockdown.severity = "appDefault"
+            } else if let lockdown = resolved[rule.id] {
+                value.lockdown = lockdown
+            }
+            return value
+        }
+    }
+
+    /// Rule IDs that only Retreats past their planned end ever held, judged
+    /// at `trustedNow` (never wall time a user can move forward). Their copies
+    /// leaving the compiled rules is the Retreat ending as planned, not a
+    /// weakening, so a lock on them must not refuse the change.
+    ///
+    /// The later of the existing and proposed planned end counts, so a remote
+    /// edit that shortens a Retreat cannot use this. An ID also held by the
+    /// Baseline or by any Retreat still live in either document is never
+    /// released.
+    static func ruleIDsReleasedByFinishedRetreats(
+        current: CloudPreferencesDocument,
+        proposed: CloudPreferencesDocument,
+        trustedNow: Date
+    ) -> Set<UUID> {
+        let all = current.retreats + proposed.retreats
+        var latestEnd: [UUID: Date] = [:]
+        for retreat in all { latestEnd[retreat.id] = max(latestEnd[retreat.id] ?? retreat.plannedEnd, retreat.plannedEnd) }
+        var released: Set<UUID> = []
+        var stillHeld = Set(proposed.baseline.blockingGroups.map(\.id))
+        for retreat in all {
+            let ids = retreat.versions.flatMap { $0.blockingGroups.map(\.id) }
+            let plannedEnd = latestEnd[retreat.id] ?? retreat.plannedEnd
+            if plannedEnd <= trustedNow, retreat.state == .active || retreat.state == .completed {
+                released.formUnion(ids)
+            } else if retreat.isActive(at: trustedNow) {
+                // Running now in either document: its copies still enforce.
+                // A draft or a Retreat not yet started enforces nothing.
+                stillHeld.formUnion(retreat.currentVersion?.blockingGroups.map(\.id) ?? [])
+            }
+        }
+        return released.subtracting(stillHeld)
+    }
+
+    private var activityGroupsByID: [UUID: CloudActivityGroup] {
+        Dictionary(
             activityGroups.map { ($0.id, $0) },
             uniquingKeysWith: { current, candidate in
                 current.modifiedAt >= candidate.modifiedAt ? current : candidate
             }
         )
+    }
+
+    private func ruleContexts(at date: Date) -> [(CloudBlockingGroup, CloudRuleLockdownPreference)] {
         var contexts = baseline.blockingGroups.map { ($0, baseline.modificationPolicy) }
         for retreat in retreats {
             guard retreat.isActive(at: date), let version = retreat.currentVersion else { continue }
@@ -123,21 +236,14 @@ struct CloudPreferencesDocument: Codable, Equatable {
                 ]))
             })
         }
-
-        return contexts.compactMap { blockingGroup, containerPolicy in
-            compiledRule(
-                from: blockingGroup,
-                containerPolicy: containerPolicy,
-                groupsByID: groupsByID
-            )
-        }
+        return contexts
     }
 
     /// The dashboard presents every enabled Blocking Group that participates
     /// in the baseline or a currently active Retreat. Its schedule controls
     /// when enforcement applies; it does not control whether the group is
     /// visible on the dashboard.
-    func dashboardBlockingRules(at date: Date = Date()) -> [CloudRulePreference] {
+    func dashboardBlockingRules(at date: Date = CloudTrustedTime.now()) -> [CloudRulePreference] {
         compiledRules(at: date)
             .filter(\.isEnabled)
             .sorted {
@@ -148,7 +254,7 @@ struct CloudPreferencesDocument: Codable, Equatable {
     /// Baseline groups are shown without a boundary. Scheduled and active
     /// Retreat groups are clipped to their planned run, which makes the
     /// dashboard calendar match the period when they can actually enforce.
-    func dashboardCalendarRules(at date: Date = Date()) -> [BlockStatusCalendarRule] {
+    func dashboardCalendarRules(at date: Date = CloudTrustedTime.now()) -> [BlockStatusCalendarRule] {
         let groupsByID = Dictionary(activityGroups.map { ($0.id, $0) }, uniquingKeysWith: {
             current, candidate in current.modifiedAt >= candidate.modifiedAt ? current : candidate
         })
@@ -158,7 +264,8 @@ struct CloudPreferencesDocument: Codable, Equatable {
             guard let rule = compiledRule(
                 from: group,
                 containerPolicy: baseline.modificationPolicy,
-                groupsByID: groupsByID
+                groupsByID: groupsByID,
+                appDefault: effectiveAppDefault
             ), rule.isEnabled else { continue }
             entries.append(BlockStatusCalendarRule(rule: rule))
         }
@@ -175,7 +282,8 @@ struct CloudPreferencesDocument: Codable, Equatable {
                 guard let rule = compiledRule(
                     from: group,
                     containerPolicy: policy,
-                    groupsByID: groupsByID
+                    groupsByID: groupsByID,
+                    appDefault: effectiveAppDefault
                 ), rule.isEnabled else { continue }
                 entries.append(BlockStatusCalendarRule(rule: rule, enforcementInterval: interval))
             }
@@ -229,8 +337,12 @@ struct CloudPreferencesDocument: Codable, Equatable {
 private func compiledRule(
     from blockingGroup: CloudBlockingGroup,
     containerPolicy: CloudRuleLockdownPreference,
-    groupsByID: [UUID: CloudActivityGroup]
+    groupsByID: [UUID: CloudActivityGroup],
+    appDefault: CloudRuleLockdownPreference
 ) -> CloudRulePreference? {
+    // The container resolves "App default" to no lock, as it always has; only
+    // the group's own policy (and its linked Activity Groups') inherit.
+    let containerPolicy = containerPolicy.resolvingAppDefault(to: CloudAppDefaultPolicy.unprotected)
     if let targets = blockingGroup.targets {
         return CloudRulePreference(
             id: blockingGroup.id, modifiedAt: blockingGroup.modifiedAt, name: blockingGroup.name,
@@ -242,14 +354,15 @@ private func compiledRule(
             macApplicationIdentifiers: targets.macApplicationIdentifiers,
             windowsExecutablePaths: targets.windowsExecutablePaths,
             windowsPublisherRules: targets.windowsPublisherRules,
-            lockdown: .restrictiveMaximum([containerPolicy, blockingGroup.modificationPolicy]),
+            lockdown: .restrictiveMaximum([containerPolicy, blockingGroup.modificationPolicy], appDefault: appDefault),
             deviceLocalSelectionCount: targets.deviceLocalSelectionCount)
     }
     let linkedGroups = blockingGroup.activityGroupIDs.compactMap { groupsByID[$0] }
     guard !linkedGroups.isEmpty else { return nil }
     let effectivePolicy = CloudRuleLockdownPreference.restrictiveMaximum(
         [containerPolicy, blockingGroup.modificationPolicy]
-            + linkedGroups.map(\.modificationPolicy)
+            + linkedGroups.map(\.modificationPolicy),
+        appDefault: appDefault
     )
     return CloudRulePreference(
         id: blockingGroup.id,
@@ -845,7 +958,7 @@ struct CloudRetreat: Codable, Equatable, Identifiable {
         runs.append(CloudRetreatRun(versionNumber: currentVersionNumber, actualStart: date))
     }
 
-    mutating func reconcile(at date: Date = Date()) {
+    mutating func reconcile(at date: Date = CloudTrustedTime.now()) {
         guard state == .scheduled || state == .active else { return }
 
         if state == .scheduled, date >= plannedStart {
@@ -980,8 +1093,8 @@ enum CloudRetreatEarlyEndGate {
         if !lockIsSameOrStricter(old: before, new: after, appDefault: appDefault) { return true }
         // The interval did not shrink, so the old start lies inside both runs.
         let date = existing.plannedStart
-        let old = CloudPreferencesDocument(activityGroups: activityGroups, retreats: [existing]).compiledRules(at: date)
-        let new = CloudPreferencesDocument(activityGroups: activityGroups, retreats: [proposed]).compiledRules(at: date)
+        let old = CloudPreferencesDocument(activityGroups: activityGroups, retreats: [existing]).compiledRules(at: date, appDefault: appDefault)
+        let new = CloudPreferencesDocument(activityGroups: activityGroups, retreats: [proposed]).compiledRules(at: date, appDefault: appDefault)
         let newByID = Dictionary(new.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for rule in old {
             guard let replacement = newByID[rule.id],
@@ -1119,6 +1232,24 @@ struct CloudRuleLockdownPreference: Codable, Equatable {
 }
 
 extension CloudRuleLockdownPreference {
+    /// "App default" takes its edit lock from `appDefault`; every other
+    /// policy is returned unchanged.
+    func resolvingAppDefault(to appDefault: CloudRuleLockdownPreference) -> CloudRuleLockdownPreference {
+        guard severity == "appDefault" else { return self }
+        var value = appDefault
+        // A stored app default is never itself "appDefault".
+        if value.severity == "appDefault" { value.severity = "none" }
+        // App default selects the edit-lock policy; these controls are
+        // explicitly configured on the group and must not vanish.
+        value.allowsTimeExtensions = allowsTimeExtensions
+        value.maximumTimeExtensionHours = maximumTimeExtensionHours
+        value.temporaryAllowanceResetDays = temporaryAllowanceResetDays
+        value.temporaryAccessPassageWordCount = temporaryAccessPassageWordCount
+        value.maximumTemporaryAccessMinutes = maximumTemporaryAccessMinutes
+        value.temporaryAccessWaitMinutes = temporaryAccessWaitMinutes
+        return value
+    }
+
     private enum CodingKeys: String, CodingKey {
         case severity, unlockDelayDays, passageWordCount
         case confirmationWindowHours, editWindowHours
@@ -1150,19 +1281,7 @@ extension CloudRuleLockdownPreference {
         _ policies: [CloudRuleLockdownPreference],
         appDefault: CloudRuleLockdownPreference = CloudRuleLockdownPreference(severity: "none")
     ) -> CloudRuleLockdownPreference {
-        let resolved = policies.map { policy in
-            guard policy.severity == "appDefault" else { return policy }
-            var value = appDefault
-            // App default selects the edit-lock policy; these controls are
-            // explicitly configured on the group and must not vanish.
-            value.allowsTimeExtensions = policy.allowsTimeExtensions
-            value.maximumTimeExtensionHours = policy.maximumTimeExtensionHours
-            value.temporaryAllowanceResetDays = policy.temporaryAllowanceResetDays
-            value.temporaryAccessPassageWordCount = policy.temporaryAccessPassageWordCount
-            value.maximumTemporaryAccessMinutes = policy.maximumTemporaryAccessMinutes
-            value.temporaryAccessWaitMinutes = policy.temporaryAccessWaitMinutes
-            return value
-        }
+        let resolved = policies.map { $0.resolvingAppDefault(to: appDefault) }
         let enabled = resolved.filter { $0.severity != "none" }
         // A group's edit-lock severity and its temporary-access permission are
         // independent. An unlocked group may still require escalating passages
@@ -1279,6 +1398,11 @@ final class ICloudPreferencesStore {
     static let maximumDocumentBytes = 900_000
 
     private let store: NSUbiquitousKeyValueStore
+    /// Applied to every document this store loads or saves, so the synced
+    /// app default can never be lost to a device that dropped it. The iPhone
+    /// installs one that publishes its own setting; the Mac one that keeps
+    /// the last value it saw. See `CloudAppDefaultPolicy.resolve`.
+    var appDefaultResolver: ((CloudAppDefaultPolicy?) -> CloudAppDefaultPolicy?)?
 
     init(store: NSUbiquitousKeyValueStore = .default) {
         self.store = store
@@ -1296,6 +1420,7 @@ final class ICloudPreferencesStore {
         guard var document = try? JSONDecoder().decode(CloudPreferencesDocument.self, from: data) else {
             throw ICloudPreferencesError.corruptDocument
         }
+        if let appDefaultResolver { document.appDefaultPolicy = appDefaultResolver(document.appDefaultPolicy) }
         document.migrateLegacyRulesIfNeeded()
         document.reconcileRetreatLifecycles()
         document.migrateBlockingGroupOwnership()
@@ -1304,6 +1429,7 @@ final class ICloudPreferencesStore {
 
     func save(_ document: CloudPreferencesDocument) throws {
         var document = document
+        if let appDefaultResolver { document.appDefaultPolicy = appDefaultResolver(document.appDefaultPolicy) }
         document.migrateLegacyRulesIfNeeded()
         document.migrateBlockingGroupOwnership()
         document.rebuildLegacyRuleProjection()
@@ -1315,6 +1441,17 @@ final class ICloudPreferencesStore {
         store.synchronize()
     }
 
+    /// Writes the resolved app default into the stored document when it
+    /// differs (this device changed its setting, or an older build dropped
+    /// the value). Never creates a document and never touches anything else
+    /// beyond what every save normalizes.
+    func publishAppDefaultPolicyIfNeeded() throws {
+        guard let appDefaultResolver, let data = store.data(forKey: Self.documentKey),
+              let document = try? JSONDecoder().decode(CloudPreferencesDocument.self, from: data),
+              appDefaultResolver(document.appDefaultPolicy) != document.appDefaultPolicy else { return }
+        try save(document)
+    }
+
     func merge(
         rules: [CloudRulePreference] = [],
         tombstones: [CloudRuleTombstone] = []
@@ -1324,5 +1461,112 @@ final class ICloudPreferencesStore {
         tombstones.forEach { document.merge(tombstone: $0) }
         try save(document)
         return document
+    }
+}
+
+/// The iPhone's app-wide change protection, published in the synced document
+/// so the Mac (and every other device) can resolve an "App default" group to
+/// a real lock rather than to none.
+///
+/// Absent means no device has published one: "App default" then means no
+/// lock, exactly as in documents written before this field. Only a device
+/// with its own app-wide setting (the iPhone) publishes; the Mac only reads.
+struct CloudAppDefaultPolicy: Codable, Equatable {
+    var policy: CloudRuleLockdownPreference
+    /// The installation that published `policy`. Only that installation may
+    /// replace it with a looser value; any other may only match or exceed it.
+    var publisherID: UUID
+    var modifiedAt: Date
+
+    static let unprotected = CloudRuleLockdownPreference(severity: "none")
+
+    var effectivePolicy: CloudRuleLockdownPreference {
+        policy.severity == "appDefault" ? Self.unprotected : policy
+    }
+
+    /// Whether `candidate` is at least as strict as `existing` in every
+    /// dimension of the edit lock.
+    static func isSameOrStricter(_ candidate: CloudRuleLockdownPreference, than existing: CloudRuleLockdownPreference) -> Bool {
+        CloudRuleLockdownPreference.restrictiveMaximum([candidate, existing])
+            == CloudRuleLockdownPreference.restrictiveMaximum([candidate])
+    }
+
+    /// The value a device should carry in the document it loads or saves.
+    ///
+    /// - `incoming`: the value in the document as read (nil when absent, for
+    ///   example because an older build re-saved the document without it).
+    /// - `lastKnown`: the last value this device resolved. Absence never
+    ///   erases it, so an older device cannot loosen the default silently.
+    /// - `local`: this device's own setting and installation ID, or nil on a
+    ///   device that has none (the Mac).
+    static func resolve(
+        incoming: CloudAppDefaultPolicy?,
+        lastKnown: CloudAppDefaultPolicy?,
+        local: (policy: CloudRuleLockdownPreference, installationID: UUID)?,
+        at date: Date = Date()
+    ) -> CloudAppDefaultPolicy? {
+        let base = incoming ?? lastKnown
+        guard let local else { return base }
+        let mine = CloudAppDefaultPolicy(policy: local.policy, publisherID: local.installationID, modifiedAt: date)
+        guard let base else {
+            // Nothing published yet and nothing to protect: keep the document
+            // byte-identical to one written before this field existed.
+            return local.policy.severity == "none" ? nil : mine
+        }
+        if base.effectivePolicy == local.policy {
+            return base.publisherID == local.installationID ? base
+                : CloudAppDefaultPolicy(policy: base.policy, publisherID: local.installationID, modifiedAt: base.modifiedAt)
+        }
+        // The publisher may change its own value, loosening included: its own
+        // app-wide unlock already gated that change. Another device may only
+        // raise it.
+        if base.publisherID == local.installationID || isSameOrStricter(local.policy, than: base.effectivePolicy) {
+            return mine
+        }
+        return base
+    }
+}
+
+/// Keeps each device's last resolved app default, so a document that arrives
+/// without one (re-saved by an older build) cannot loosen it.
+enum CloudAppDefaultRetention {
+    static let lastKnownKey = "holdfast.app-default-policy.last-known.v1"
+    static let installationIDKey = "holdfast.app-default-policy.installation-id.v1"
+
+    static func lastKnown(in defaults: any KeyValueLedger) -> CloudAppDefaultPolicy? {
+        defaults.data(forKey: lastKnownKey).flatMap { try? JSONDecoder().decode(CloudAppDefaultPolicy.self, from: $0) }
+    }
+
+    /// A stable ID for this installation, created on first use.
+    static func installationID(in defaults: any KeyValueLedger) -> UUID {
+        if let plain = defaults as? UserDefaults,
+           let text = plain.string(forKey: installationIDKey), let id = UUID(uuidString: text) { return id }
+        if let data = defaults.data(forKey: installationIDKey),
+           let id = UUID(uuidString: String(decoding: data, as: UTF8.self)) { return id }
+        let id = UUID()
+        if let plain = defaults as? UserDefaults { plain.set(id.uuidString, forKey: installationIDKey) }
+        else { defaults.set(Data(id.uuidString.utf8), forKey: installationIDKey) }
+        return id
+    }
+
+    /// The store hook. `local` returns this device's own app-wide setting, or
+    /// is nil on a device without one. The Mac (which has no setting of its
+    /// own and relies on the last value it saw) passes its protected ledger,
+    /// so editing the preferences plist cannot loosen "App default" groups.
+    static func resolver(
+        defaults: any KeyValueLedger,
+        local: (() -> CloudRuleLockdownPreference)? = nil
+    ) -> (CloudAppDefaultPolicy?) -> CloudAppDefaultPolicy? {
+        { incoming in
+            let resolved = CloudAppDefaultPolicy.resolve(
+                incoming: incoming,
+                lastKnown: lastKnown(in: defaults),
+                local: local.map { ($0(), installationID(in: defaults)) }
+            )
+            if let resolved, let data = try? JSONEncoder().encode(resolved) {
+                defaults.set(data, forKey: lastKnownKey)
+            }
+            return resolved
+        }
     }
 }

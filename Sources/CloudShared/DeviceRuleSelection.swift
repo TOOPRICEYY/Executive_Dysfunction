@@ -15,14 +15,16 @@ import Foundation
 ///
 /// Rules:
 /// - Adding a group to this device is always allowed; it only strengthens.
-/// - Removing one weakens protection, so the host must first have the
-///   app-wide settings unlock or that group's own change unlock (see
-///   `DeviceRuleRemovalGate`).
-/// - Until setup is answered, everything is enforced and the first answer may
-///   leave groups off without an unlock. That is the one-time setup question.
+/// - Removing one weakens protection, so the host must first have that
+///   group's own change unlock (see `DeviceRuleRemovalGate`). The app-wide
+///   settings unlock alone is never enough: a group's lock is its own.
+/// - Until setup is answered, everything is enforced. The setup answer can
+///   leave off only groups whose lock is "none" or already unlocked; a locked
+///   group stays on whatever the answer says.
 /// - Groups this device has never seen are added automatically when
-///   `addsNewGroups` is on (the default), otherwise they arrive switched off
-///   for this device and can be added from Settings.
+///   `addsNewGroups` is on (the default), otherwise unlocked ones arrive
+///   switched off for this device and can be added from Settings. A locked
+///   group always arrives on.
 struct DeviceRuleSelection: Codable, Equatable {
     static let ledgerKey = "device.rule-selection.v1"
 
@@ -47,13 +49,14 @@ struct DeviceRuleSelection: Codable, Equatable {
 
     /// Records groups seen for the first time. Returns true when the record
     /// changed. New groups follow `addsNewGroups`, except before setup, when
-    /// everything is enforced until the person answers.
+    /// everything is enforced until the person answers, and except a group
+    /// `removable` refuses (a locked one), which is always enforced.
     @discardableResult
-    mutating func observe(_ ids: some Sequence<UUID>) -> Bool {
+    mutating func observe(_ ids: some Sequence<UUID>, removable: (UUID) -> Bool) -> Bool {
         var changed = false
         for id in ids where !known.contains(id) {
             known.insert(id)
-            if setupComplete && !addsNewGroups { excluded.insert(id) }
+            if setupComplete && !addsNewGroups && removable(id) { excluded.insert(id) }
             changed = true
         }
         return changed
@@ -78,17 +81,30 @@ struct DeviceRuleSelection: Codable, Equatable {
         excluded.insert(id)
     }
 
-    /// The one-time setup answer: `included` from `available` stay on, the
-    /// rest are left off. Only valid before setup is complete.
-    mutating func completeSetup(available: some Sequence<UUID>, included: Set<UUID>, addsNewGroups: Bool) -> Bool {
-        guard !setupComplete else { return false }
+    /// The one-time setup answer: `included` from `available` stay on, and
+    /// of the rest only those `removable` allows (lock "none" or unlocked) are
+    /// left off; a locked group stays on. Returns the ids actually left off,
+    /// or nil when setup was already complete.
+    mutating func completeSetup(
+        available: some Sequence<UUID>,
+        included: Set<UUID>,
+        addsNewGroups: Bool,
+        removable: (UUID) -> Bool
+    ) -> Set<UUID>? {
+        guard !setupComplete else { return nil }
+        var leftOff: Set<UUID> = []
         for id in available {
             known.insert(id)
-            if included.contains(id) { excluded.remove(id) } else { excluded.insert(id) }
+            if included.contains(id) || !removable(id) {
+                excluded.remove(id)
+            } else {
+                excluded.insert(id)
+                leftOff.insert(id)
+            }
         }
         self.addsNewGroups = addsNewGroups
         setupComplete = true
-        return true
+        return leftOff
     }
 
     /// A device that was already enforcing everything before this feature
@@ -99,15 +115,23 @@ struct DeviceRuleSelection: Codable, Equatable {
 }
 
 /// Removal is the only weakening this feature offers, so it is the only gated
-/// step. Either unlock is enough: the app-wide settings unlock (which covers
-/// every group), or the group's own change unlock. A group with no change
-/// protection is, like any other edit to it, already unlocked.
+/// step. Only the group's own state decides: its lock is "none", or its own
+/// change unlock is complete. The app-wide settings unlock (or the app-wide
+/// lock being off) never removes a locked group on its own. A group the host
+/// cannot resolve counts as locked.
 enum DeviceRuleRemovalGate {
-    static func canRemove(appSettingsUnlocked: Bool, groupUnlocked: Bool) -> Bool {
-        appSettingsUnlocked || groupUnlocked
+    static func canRemove(groupUnlocked: Bool) -> Bool {
+        groupUnlocked
     }
 
-    static let refusal = "Removing a group from this device weakens protection. Complete the app-wide settings unlock, or this group's own unlock, first."
+    static let refusal = "Removing a group from this device weakens protection. Complete this group's own unlock first."
+
+    /// Explains a setup answer that asked to leave locked groups off.
+    static func keptLockedMessage(names: [String], device: String) -> String? {
+        guard !names.isEmpty else { return nil }
+        let list = names.sorted().joined(separator: ", ")
+        return "\(list) \(names.count == 1 ? "stays" : "stay") on this \(device) because \(names.count == 1 ? "it is" : "they are") locked. Unlock \(names.count == 1 ? "it" : "each one") first, then remove \(names.count == 1 ? "it" : "them") in Settings."
+    }
 }
 
 /// Persistence on any `KeyValueLedger`.

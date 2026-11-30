@@ -4,6 +4,39 @@ import Foundation
 struct DesktopRuleEditUnlock: Codable {
     var policy: DesktopLockdownPolicy
     var process: UnlockProcess
+    /// Seeds this request's passage. Fresh for every unlock request and kept
+    /// for its life, so a checkpoint asks for the same passage the request
+    /// started with. Nil for records written before it existed, which keep
+    /// the old group-ID seed until they end.
+    var passageSeed: UUID? = nil
+
+    init(policy: DesktopLockdownPolicy, process: UnlockProcess, passageSeed: UUID? = nil) {
+        self.policy = policy
+        self.process = process
+        self.passageSeed = passageSeed
+    }
+
+    /// The seed for the passage `ruleID` asks for now. A live request (waiting,
+    /// at a checkpoint, or open) keeps its own seed; otherwise the next
+    /// request gets a new random one, held in `pending` until it starts.
+    static func passageSeed(
+        ruleID: UUID,
+        unlock: DesktopRuleEditUnlock?,
+        phase: UnlockPhase,
+        pending: inout [UUID: UUID],
+        makeSeed: () -> UUID = UUID.init
+    ) -> UUID {
+        switch phase {
+        case .waiting, .confirmationDue, .unlocked:
+            if let unlock { return unlock.passageSeed ?? ruleID }
+        case .idle, .cancelled:
+            break
+        }
+        if let seed = pending[ruleID] { return seed }
+        let seed = makeSeed()
+        pending[ruleID] = seed
+        return seed
+    }
 
     static func configuration(_ policy: DesktopLockdownPolicy) -> LockdownConfiguration {
         var config = LockdownConfiguration()

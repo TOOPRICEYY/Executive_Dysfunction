@@ -436,9 +436,12 @@ final class BlockPageRendererTests: XCTestCase {
         let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
         XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
 
-        let replacement = temporaryPause(rule: rule, duration: 3_600, at: now.addingTimeInterval(10))
+        var replacement = temporaryPause(rule: rule, duration: 3_600, at: now.addingTimeInterval(10))
         try store.grant(replacement, at: now.addingTimeInterval(10), ruleName: "News", intent: .eDulgance)
+        // Granted while the first was open: the same session (finding 9).
+        replacement.sessionStartedAt = first.grantedAt
         XCTAssertEqual(try store.activePauses(at: now.addingTimeInterval(10)), [replacement])
+        XCTAssertEqual(store.openSessionStart(for: rule.id, at: now.addingTimeInterval(10)), first.grantedAt)
         XCTAssertTrue(try store.activePauses(at: replacement.expiresAt).isEmpty)
         try store.pruneExpired(at: replacement.expiresAt)
         XCTAssertTrue(try store.activePauses(at: replacement.expiresAt).isEmpty)

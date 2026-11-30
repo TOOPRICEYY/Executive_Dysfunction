@@ -3,8 +3,9 @@
 #include <ntstrsafe.h>
 #include "../include/guard_protocol.h"
 
-// Only SYSTEM and local Administrators can replace policy. The service further
-// restricts its own control pipe to SYSTEM and the installing administrator.
+// Only SYSTEM and local Administrators can open this device to replace policy.
+// (The user-mode service's workspace pipe is a different boundary: it also
+// grants interactive users read/write, and the service authorizes each request.)
 static const WCHAR kDeviceSddl[] = L"D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 static const GUID kDeviceClass =
     {0x22db7253, 0x66bb, 0x4cb1, {0x93, 0x4f, 0x2e, 0xa5, 0x1f, 0x55, 0x83, 0x61}};
@@ -14,6 +15,10 @@ static ED_GUARD_POLICY gPolicy;
 static PDEVICE_OBJECT gDeviceObject;
 static UNICODE_STRING gSymbolicLink;
 
+// TODO (unbuilt prototype): CreateInfo->ImageFileName is an NT path such as
+// "\??\C:\Apps\app.exe", while policy rules hold DOS paths ("C:\Apps\app.exe"),
+// so as written this comparison never matches. Normalize one side (for example
+// strip the "\??\" prefix, or convert rules to NT form) before using the driver.
 static BOOLEAN PathEqualsInsensitive(PCUNICODE_STRING image, const WCHAR *configured)
 {
     UNICODE_STRING expected;

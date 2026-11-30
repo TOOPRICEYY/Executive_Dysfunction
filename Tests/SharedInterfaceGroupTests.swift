@@ -134,6 +134,136 @@ final class SharedInterfaceGroupTests: XCTestCase {
         dto.temporaryPolicy.maximumMinutes = 481
         XCTAssertThrowsError(try dto.merging(into: original))
     }
+    /// One stored value outside the contract's range made the shared screens
+    /// reject the whole snapshot. It is now shown clamped, and sending the
+    /// shown value back unchanged keeps the stored one: displaying a lock can
+    /// never change it.
+    func testOutOfRangeStoredValuesAreShownClampedAndKeptOnAnEcho() throws {
+        var original = group()
+        original.modificationPolicy.passageWordCount = 500
+        original.modificationPolicy.unlockDelayDays = 400
+        original.modificationPolicy.temporaryAllowanceResetDays = 0
+        let dto = SharedInterfaceGroup(original)
+        XCTAssertEqual(dto.changePolicy.words, 300)
+        XCTAssertEqual(dto.changePolicy.delayDays, 365)
+        XCTAssertEqual(dto.temporaryPolicy.resetDays, 1)
+        let echoed = try dto.merging(into: original).modificationPolicy
+        XCTAssertEqual(echoed.passageWordCount, 500)
+        XCTAssertEqual(echoed.unlockDelayDays, 400)
+        XCTAssertEqual(echoed.temporaryAllowanceResetDays, 0)
+        var edited = dto
+        edited.changePolicy.words = 250
+        XCTAssertEqual(try edited.merging(into: original).modificationPolicy.passageWordCount, 250)
+        XCTAssertEqual(SharedInterfaceGroup.keepingStored(40, stored: 40, range: 20...300), 40)
+        XCTAssertEqual(SharedInterfaceGroup.keepingStored(300, stored: nil, range: 20...300), 300)
+    }
+
+    /// The shared access dialog offers exactly these minutes, so they must be
+    /// what the handler accepts: the model's list, less what the timing rule
+    /// refuses, and a reason when nothing is left.
+    func testTemporaryOfferIsWhatTheHostAccepts() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let all = TemporaryAccessDuration.allCases
+        let free = SharedInterfaceTemporaryOffer.accepted(base: all, existing: nil, waitMinutes: 0, lockdownUntil: nil, now: now)
+        XCTAssertEqual(free.minutes, [1, 5, 10, 30, 60])
+        XCTAssertNil(free.reason)
+
+        // Live access ending in 5 minutes, with a 10-minute wait: any new grant
+        // would leave a gap, which the handler refuses.
+        let live = RuleTimeAllowance(ruleID: UUID(), expiresAt: now.addingTimeInterval(300), totalMinutesGranted: 10,
+                                     grantCount: 1, restoreUsageShield: false)
+        let gap = SharedInterfaceTemporaryOffer.accepted(base: all, existing: live, waitMinutes: 10, lockdownUntil: nil, now: now)
+        XCTAssertEqual(gap.minutes, [])
+        XCTAssertTrue(gap.reason?.hasPrefix("Access is already scheduled.") ?? false, gap.reason ?? "")
+
+        let held = SharedInterfaceTemporaryOffer.accepted(base: [], existing: nil, waitMinutes: 0,
+                                                         lockdownUntil: now.addingTimeInterval(3_600), now: now)
+        XCTAssertEqual(held.minutes, [])
+        XCTAssertTrue(held.reason?.hasPrefix("A lockdown holds this group") ?? false)
+
+        let spent = SharedInterfaceTemporaryOffer.accepted(base: [], existing: live, waitMinutes: 0, lockdownUntil: nil, now: now)
+        XCTAssertTrue(spent.reason?.contains("maximum is used up") ?? false)
+        XCTAssertNil(SharedInterfaceTemporaryOffer.accepted(base: [], existing: nil, waitMinutes: 0, lockdownUntil: nil, now: now).reason)
+    }
+    /// Regression: a passage that matched was consumed before its action ran,
+    /// so an action that failed for a fixable reason left a dialog that could
+    /// never succeed.
+    @MainActor
+    func testMatchedPassageSurvivesAFixableFailureButNotAnEndingOne() async throws {
+        let store = SharedInterfaceChallengeStore()
+        var fixed = false, runs = 0
+        let issued = store.issue(passage: "keep the promise", revision: "r1") { _ in
+            runs += 1
+            if !fixed { throw SharedInterfaceError("The filter is not ready yet.") }
+        }
+        do {
+            try await store.submit(id: issued.id, typed: "Keep  the promise", revision: "r1")
+            XCTFail("The action failed, so the submission must fail")
+        } catch let error as SharedInterfaceError { XCTAssertFalse(error.endsChallenge) }
+        XCTAssertTrue(store.isOpen(issued.id), "A fixable failure must not spend the passage")
+        fixed = true
+        try await store.submit(id: issued.id, typed: "keep the promise", revision: "r1")
+        XCTAssertEqual(runs, 2)
+        XCTAssertFalse(store.isOpen(issued.id), "Success spends the passage")
+
+        let ending = store.issue(passage: "keep the promise", revision: "r1") { _ in
+            throw SharedInterfaceError("The unlock lapsed. Request a new passage.", endsChallenge: true)
+        }
+        do {
+            try await store.submit(id: ending.id, typed: "keep the promise", revision: "r1")
+            XCTFail("The action failed")
+        } catch let error as SharedInterfaceError { XCTAssertTrue(error.endsChallenge) }
+        XCTAssertFalse(store.isOpen(ending.id))
+    }
+
+    @MainActor
+    func testExpiredOrInvalidatedPassageEndsAndNeverRunsItsAction() async {
+        let store = SharedInterfaceChallengeStore()
+        var ran = false
+        let now = Date()
+        let issued = store.issue(passage: "keep the promise", revision: "r1", now: now) { _ in ran = true }
+        do {
+            try await store.submit(id: issued.id, typed: "keep the promise", revision: "r2", now: now)
+            XCTFail("Settings changed since the passage was shown")
+        } catch let error as SharedInterfaceError { XCTAssertTrue(error.endsChallenge) } catch { XCTFail("\(error)") }
+        let late = store.issue(passage: "keep the promise", revision: "r1", now: now) { _ in ran = true }
+        do {
+            try await store.submit(id: late.id, typed: "keep the promise", revision: "r1", now: now.addingTimeInterval(31 * 60))
+            XCTFail("The passage expired")
+        } catch let error as SharedInterfaceError { XCTAssertTrue(error.endsChallenge) } catch { XCTFail("\(error)") }
+        XCTAssertFalse(ran)
+        // The flag reaches the reply envelope through NSError.
+        XCTAssertEqual((SharedInterfaceError("x", endsChallenge: true) as NSError).userInfo[SharedInterfaceError.challengeEndedKey] as? Bool, true)
+        XCTAssertNil((SharedInterfaceError("x") as NSError).userInfo[SharedInterfaceError.challengeEndedKey])
+        XCTAssertEqual((SharedInterfaceError("x") as NSError).localizedDescription, "x")
+    }
+
+    /// The Mac's Network Extension removal compares the passage exactly; the
+    /// challenge must too, or a loosely typed passage passes the first check
+    /// and is then refused by the gate.
+    @MainActor
+    func testStrictPassageMustBeTypedExactly() async throws {
+        let passage = "I understand, and I choose this."
+        XCTAssertFalse(SharedInterfaceChallengeStore.matches("i understand, and i choose this.", passage: passage, strict: true))
+        XCTAssertFalse(SharedInterfaceChallengeStore.matches("I understand,  and I choose this.", passage: passage, strict: true))
+        XCTAssertTrue(SharedInterfaceChallengeStore.matches(passage, passage: passage, strict: true))
+        XCTAssertTrue(SharedInterfaceChallengeStore.matches("i understand, and i choose this.", passage: passage, strict: false))
+        let store = SharedInterfaceChallengeStore()
+        var ran = false
+        let issued = store.issue(passage: passage, revision: "r1", strict: true) { _ in ran = true }
+        do {
+            try await store.submit(id: issued.id, typed: passage.lowercased(), revision: "r1")
+            XCTFail("A strict passage typed in lower case must not match")
+        } catch let error as SharedInterfaceError { XCTAssertFalse(error.endsChallenge) }
+        XCTAssertFalse(ran)
+        XCTAssertTrue(store.isOpen(issued.id), "A mismatch never spends the passage")
+        #if os(macOS)
+        let challenge = DesktopNetworkExtensionRemovalGate.makeChallenge()
+        let required = challenge.requiredPassage
+        XCTAssertTrue(SharedInterfaceChallengeStore.matches(required, passage: required, strict: false))
+        XCTAssertEqual(DesktopNetworkExtensionRemovalGate.validate(typedPassage: "anchor", challenge: challenge), .passageMismatch)
+        #endif
+    }
     /// Regression: the shared screen sends dates in whole seconds, so a
     /// running retreat's `Date()`-precise end came back a fraction earlier and
     /// a plain rename was refused as shortening it.

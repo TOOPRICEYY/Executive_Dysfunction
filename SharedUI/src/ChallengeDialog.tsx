@@ -1,15 +1,19 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { Challenge } from "./contract.ts";
-import { Modal } from "./components.tsx";
-import { passageDiff } from "./passage-diff.ts";
+import { CancelButton, Modal } from "./components.tsx";
+import { passageDiff, type DiffToken } from "./passage-diff.ts";
+
+const words = (text: string) => text.trim().split(/\s+/).filter(Boolean);
 
 // Render one manageable page at a time, including very long backoff passages.
 // This prevents direct selection/copy, not screenshots or determined automation.
-function Passage({ passage }: { passage: string }) {
+// Memoised: typing in the dialog must not redraw a passage of up to 38,400 words.
+const Passage = memo(function Passage({ passage }: { passage: string }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [page, setPage] = useState(0);
-  const words = passage.split(/\s+/);
-  const pages = Math.ceil(words.length / 80);
+  const all = useMemo(() => passage.split(/\s+/), [passage]);
+  const pages = Math.ceil(all.length / 80);
+  const shown = all.slice(page * 80, (page + 1) * 80);
   useEffect(() => {
     const element = canvas.current;
     if (!element) return;
@@ -21,7 +25,7 @@ function Passage({ passage }: { passage: string }) {
       context.font = "16px ui-monospace, monospace";
       const lines: string[] = [];
       let line = "";
-      for (const word of words.slice(page * 80, (page + 1) * 80)) {
+      for (const word of shown) {
         if (context.measureText(`${line} ${word}`).width > width - 32 && line) {
           lines.push(line);
           line = word;
@@ -47,7 +51,7 @@ function Passage({ passage }: { passage: string }) {
       <canvas
         ref={canvas}
         role="img"
-        aria-label={`Confirmation passage, page ${page + 1}: ${words.slice(page * 80, (page + 1) * 80).join(" ")}`}
+        aria-label={`Confirmation passage, page ${page + 1}: ${shown.join(" ")}`}
       />
       {pages > 1 && (
         <div className="actions">
@@ -72,55 +76,141 @@ function Passage({ passage }: { passage: string }) {
       )}
     </div>
   );
+});
+/** Built once per check, not on every keystroke. */
+const Comparison = memo(function Comparison({
+  tokens,
+  spacingOnly,
+}: {
+  tokens: DiffToken[];
+  spacingOnly: boolean;
+}) {
+  const count = (kind: DiffToken["kind"]) =>
+    tokens.filter((t) => t.kind === kind).length;
+  return (
+    <section aria-label="Passage comparison" className="passage-comparison">
+      <p>Correct · Incorrect · Struck = missing</p>
+      <div
+        className="passage-diff"
+        role="status"
+        aria-label={`${count("matched")} correct words, ${count("incorrect")} incorrect words, ${count("missing")} missing words`}
+      >
+        {tokens.map((token, i) => (
+          <span key={i} className={`diff-${token.kind}`}>
+            {token.text}{" "}
+          </span>
+        ))}
+      </div>
+      {spacingOnly && (
+        <p role="status">
+          Every word matches. Check the spacing: one space between words, and
+          nothing before or after.
+        </p>
+      )}
+      <small>
+        Comparison is from your last check. After editing, check again.
+      </small>
+    </section>
+  );
+});
+/** True once `expiresAt` has passed; re-renders the dialog once, not every second. */
+function useExpired(expiresAt: string): boolean {
+  const [expired, setExpired] = useState(
+    () => Date.now() >= Date.parse(expiresAt),
+  );
+  useEffect(() => {
+    const left = Date.parse(expiresAt) - Date.now();
+    setExpired(left <= 0);
+    if (left <= 0) return;
+    const timer = setTimeout(
+      () => setExpired(true),
+      Math.min(left, 2 ** 31 - 1),
+    );
+    return () => clearTimeout(timer);
+  }, [expiresAt]);
+  return expired;
 }
 export function ChallengeDialog({
   challenge,
   busy,
   error,
+  ended = false,
   onClose,
   onSubmit,
+  onRequestNew,
 }: {
   challenge: Challenge;
   busy: boolean;
   error: string;
+  /** The host said this passage can no longer be used. */
+  ended?: boolean;
   onClose(): void;
   onSubmit(typed: string): Promise<void>;
+  /** Asks the host again with the command that issued this passage. */
+  onRequestNew?: () => void;
 }) {
   const [typed, setTyped] = useState("");
-  const [comparison, setComparison] = useState<ReturnType<
-    typeof passageDiff
-  > | null>(null);
+  const [comparison, setComparison] = useState<{
+    tokens: DiffToken[];
+    spacingOnly: boolean;
+  } | null>(null);
   useEffect(() => {
     setTyped("");
     setComparison(null);
   }, [challenge.id]);
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-  const expired = now >= Date.parse(challenge.expiresAt);
+  const expired = useExpired(challenge.expiresAt);
+  const strict = challenge.strict === true;
+  const length = useMemo(
+    () => words(challenge.passage).length,
+    [challenge.passage],
+  );
+  const over = expired || ended;
   return (
-    <Modal title={challenge.title} onClose={onClose} busy={busy} wide>
+    <Modal
+      title={challenge.title}
+      onClose={onClose}
+      busy={busy}
+      wide
+      // A typed passage is real work; a used-up one is not worth keeping.
+      dirty={!!typed.trim() && !over}
+      discard="Discard the passage you have typed?"
+    >
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          void onSubmit(typed);
+          if (!over) void onSubmit(typed);
         }}
       >
         <div className="dialog-content">
           <p>{challenge.detail}</p>
-          {error && (
-            <div role="alert" className="banner error">
-              {error}
+          {over ? (
+            <div role="alert" className="banner error" data-challenge-over>
+              {expired
+                ? "This passage expired, so it can no longer be used."
+                : error || "This passage can no longer be used."}{" "}
+              {onRequestNew
+                ? "Request a new passage to try again."
+                : "Close this and start again."}
+              {onRequestNew && (
+                <button
+                  type="button"
+                  className="link"
+                  disabled={busy}
+                  onClick={onRequestNew}
+                >
+                  Request a new passage
+                </button>
+              )}
             </div>
+          ) : (
+            error && (
+              <div role="alert" className="banner error">
+                {error}
+              </div>
+            )
           )}
           <Passage passage={challenge.passage} />
-          <small>
-            Confirmation passage:{" "}
-            {challenge.passage.trim().split(/\s+/).filter(Boolean).length}{" "}
-            words.
-          </small>
+          <small>Confirmation passage: {length} words.</small>
           <label>
             Type the confirmation passage
             <textarea
@@ -130,6 +220,7 @@ export function ChallengeDialog({
               spellCheck={false}
               autoCapitalize="none"
               value={typed}
+              disabled={over}
               onChange={(e) => setTyped(e.target.value)}
               onPaste={(e) => e.preventDefault()}
               onDrop={(e) => e.preventDefault()}
@@ -138,51 +229,38 @@ export function ChallengeDialog({
           <button
             type="button"
             disabled={busy || !typed.trim()}
-            onClick={() => setComparison(passageDiff(typed, challenge.passage))}
+            onClick={() => {
+              const tokens = passageDiff(typed, challenge.passage, strict);
+              setComparison({
+                tokens,
+                spacingOnly:
+                  strict &&
+                  tokens.every((t) => t.kind === "matched") &&
+                  typed !== challenge.passage,
+              });
+            }}
           >
             {comparison ? "Check again" : "Check passage"}
           </button>
           {comparison && (
-            <section
-              aria-label="Passage comparison"
-              className="passage-comparison"
-            >
-              <p>Correct · Incorrect · Struck = missing</p>
-              <div
-                className="passage-diff"
-                role="status"
-                aria-label={`${comparison.filter((t) => t.kind === "matched").length} correct words, ${comparison.filter((t) => t.kind === "incorrect").length} incorrect words, ${comparison.filter((t) => t.kind === "missing").length} missing words`}
-              >
-                {comparison.map((token, i) => (
-                  <span key={i} className={`diff-${token.kind}`}>
-                    {token.text}{" "}
-                  </span>
-                ))}
-              </div>
-              <small>
-                Comparison is from your last check. After editing, check again.
-              </small>
-            </section>
+            <Comparison
+              tokens={comparison.tokens}
+              spacingOnly={comparison.spacingOnly}
+            />
           )}
-          {expired ? (
-            <p role="status">
-              This passage expired. Close it and request a new one.
-            </p>
-          ) : (
-            <small>
-              Case and extra whitespace do not matter. Paste and drag-and-drop
-              are disabled. Your device verifies this passage.
+          {!over && (
+            <small data-passage-rule>
+              {strict
+                ? "Type it exactly as shown: capitals, punctuation and single spaces all count."
+                : "Case and extra whitespace do not matter."}{" "}
+              Paste and drag-and-drop are disabled. Your device verifies this
+              passage.
             </small>
           )}
         </div>
         <div className="dialog-actions">
-          <button type="button" disabled={busy} onClick={onClose}>
-            Cancel
-          </button>
-          <button
-            className="primary"
-            disabled={busy || expired || !typed.trim()}
-          >
+          <CancelButton disabled={busy} />
+          <button className="primary" disabled={busy || over || !typed.trim()}>
             Confirm passage
           </button>
         </div>

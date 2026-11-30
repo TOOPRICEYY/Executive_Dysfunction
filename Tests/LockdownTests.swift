@@ -867,4 +867,47 @@ extension LockdownTests {
         XCTAssertEqual(cloud.lockdown.effectiveTemporaryAccessWaitMinutes, 15)
         XCTAssertEqual(CloudRuleBridge.applying(cloud, to: nil).lockdownPolicy.effectiveTemporaryAccessWaitMinutes, 15)
     }
+
+    // Audit round 1, finding 2: an "App default" group synced through the
+    // document reaches this iPhone as a native rule that inherits the app-wide
+    // protection, instead of collapsing to an unlocked "none".
+    func testAppDefaultGroupFromTheDocumentIsLockedByTheAppWideProtection() throws {
+        var group = CloudBlockingGroup(name: "Inherits", isEnabled: true)
+        group.targets = CloudBlockingTargets(domains: [CloudDomainPreference(domain: "news.example", category: "news", source: "user")])
+        group.modificationPolicy = CloudRuleLockdownPreference(severity: "appDefault")
+        let document = CloudPreferencesDocument(baseline: CloudBaseline(blockingGroups: [group]))
+        var appLock = LockdownConfiguration()
+        appLock.isEnabled = true
+        appLock.unlockDelayDays = 3
+        let cloud = try XCTUnwrap(document.compiledRulesResolvingAppDefaultLive(localAppDefault: AppModel.cloudPolicy(for: appLock)).first)
+        let rule = CloudRuleBridge.applying(cloud, to: nil)
+        XCTAssertEqual(rule.lockdownPolicy.severity, .appDefault)
+        XCTAssertTrue(rule.lockdownPolicy.configuration(appDefault: appLock).isEnabled)
+        XCTAssertEqual(rule.lockdownPolicy.configuration(appDefault: appLock).unlockDelayDays, 3)
+        // With no app-wide protection the same group stays freely editable.
+        XCTAssertFalse(rule.lockdownPolicy.configuration(appDefault: LockdownConfiguration()).isEnabled)
+    }
+
+    // Audit round 1, finding 5: clearing Screen Time restrictions is a
+    // confirmation only while nothing holds.
+    func testScreenTimeResetNeedsThePassageOrTheUnlockWhileAnythingHolds() {
+        typealias Gate = ScreenTimeResetGate
+        XCTAssertEqual(Gate.requirement(for: []), .confirmation)
+        let passageLock = Gate.Hold(name: "News", passageWordCount: 60, hasWait: false, isUnlocked: false)
+        let lockdown = Gate.Hold(name: "A lockdown", passageWordCount: 80, hasWait: false, isUnlocked: false)
+        // The strictest passage of everything that holds.
+        XCTAssertEqual(Gate.requirement(for: [passageLock, lockdown]), .passage(wordCount: 80))
+        // A lock with a waiting period is never skipped by a bare passage.
+        let waiting = Gate.Hold(name: "App-wide change protection", passageWordCount: 40, hasWait: true, isUnlocked: false)
+        guard case .unlockFirst = Gate.requirement(for: [passageLock, waiting]) else {
+            return XCTFail("A waiting lock must be unlocked first")
+        }
+        // Once that lock is in its unlocked phase it no longer holds.
+        var unlocked = waiting; unlocked.isUnlocked = true
+        XCTAssertEqual(Gate.requirement(for: [unlocked]), .confirmation)
+        XCTAssertEqual(Gate.requirement(for: [unlocked, passageLock]), .passage(wordCount: 60))
+        let event = Gate.bypassEvent(at: Date(timeIntervalSince1970: 1_000), whileLocked: true)
+        XCTAssertTrue(event.isValid)
+        XCTAssertEqual(event.source, .emergencyDisable)
+    }
 }

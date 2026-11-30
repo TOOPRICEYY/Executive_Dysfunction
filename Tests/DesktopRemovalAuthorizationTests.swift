@@ -310,4 +310,235 @@ final class DesktopRemovalAuthorizationTests: XCTestCase {
         store.clear()
         XCTAssertNil(store.load())
     }
+
+    // Audit round 1, finding 8: each group-unlock request gets its own
+    // passage, stable for the life of that request.
+    func testGroupUnlockPassageIsFreshPerRequestAndStableWithinOne() throws {
+        let ruleID = UUID()
+        let policy = DesktopLockdownPolicy(severity: "repeatedConfirmations", unlockDelayDays: 2, passageWordCount: 40,
+            confirmationWindowHours: 24, editWindowHours: 24, allowsTimeExtensions: false, maximumTimeExtensionHours: 1)
+        var pending: [UUID: UUID] = [:]
+        let first = DesktopRuleEditUnlock.passageSeed(ruleID: ruleID, unlock: nil, phase: .idle, pending: &pending)
+        XCTAssertNotEqual(first, ruleID, "The passage is no longer the group's fixed one")
+        // Asking again before starting shows the same passage.
+        XCTAssertEqual(DesktopRuleEditUnlock.passageSeed(ruleID: ruleID, unlock: nil, phase: .idle, pending: &pending), first)
+        // The request starts and keeps that seed through its checkpoints.
+        let started = DesktopRuleEditUnlock(policy: policy, process: UnlockProcess(startedAt: Date()),
+            passageSeed: try XCTUnwrap(pending.removeValue(forKey: ruleID)))
+        XCTAssertEqual(DesktopRuleEditUnlock.passageSeed(ruleID: ruleID, unlock: started,
+            phase: .confirmationDue(unlocksAt: Date(), deadline: Date(), checkpoint: 1, total: 2), pending: &pending), first)
+        // Once it ends, the next request has a different passage.
+        let next = DesktopRuleEditUnlock.passageSeed(ruleID: ruleID, unlock: started, phase: .idle, pending: &pending)
+        XCTAssertNotEqual(next, first)
+        XCTAssertNotEqual(DesktopRemovalGate.passage(wordCount: 40, seed: next), DesktopRemovalGate.passage(wordCount: 40, seed: first))
+        // A record from before seeds existed keeps its old passage until it ends.
+        let legacy = DesktopRuleEditUnlock(policy: policy, process: UnlockProcess(startedAt: Date()))
+        XCTAssertEqual(DesktopRuleEditUnlock.passageSeed(ruleID: ruleID, unlock: legacy,
+            phase: .waiting(unlocksAt: Date(), nextConfirmationAt: nil), pending: &pending), ruleID)
+        let decoded = try JSONDecoder().decode(DesktopRuleEditUnlock.self, from: JSONEncoder().encode(legacy))
+        XCTAssertNil(decoded.passageSeed)
+    }
+
+    // MARK: - Audit round 2: findings 4, 5 and 6
+
+    private func lock(_ severity: String, delay: Int = 0, words: Int = 50, window: Int = 4) -> DesktopLockdownPolicy {
+        DesktopLockdownPolicy(severity: severity, unlockDelayDays: delay, passageWordCount: words,
+                              confirmationWindowHours: 24, editWindowHours: window,
+                              allowsTimeExtensions: false, maximumTimeExtensionHours: 0)
+    }
+
+    private func gateState(locked: Bool, unhealthy: Bool = false, removal: DesktopEnforcementActionGate.RemovalRequest = .none)
+        -> DesktopEnforcementActionGate.State {
+        DesktopEnforcementActionGate.State(phase: .other, isBlockingDisabled: false, hasDeliveryError: false,
+            activationSafetyRequiresRestart: false, isResettingEnforcement: false, isRemoving: false,
+            filterHasBeenEnabledBefore: true, isLocked: locked, filterUnhealthy: unhealthy, removalRequest: removal)
+    }
+
+    func testHoldCountsLockedRulesActiveSessionsAndRunningRetreats() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var locked = policy(severity: "passageOnly", delayDays: 0, passageWords: 30)
+        XCTAssertTrue(DesktopCommitmentHold.current(policy: locked, runningRetreats: [], at: now).isLocked)
+        locked.lockdownSessions = [DesktopLockdownSession(id: UUID(), ruleIDs: [], startedAt: now, endsAt: now.addingTimeInterval(60),
+                                                          lockdown: lock("none", words: 90), earlyExitPassage: "")]
+        let withSession = DesktopCommitmentHold.current(policy: locked, runningRetreats: [], at: now)
+        XCTAssertEqual(withSession.strictestPassageWordCount, 90)
+        let retreat = CloudRetreatChangePolicy(requiresAuthorization: true, unlockDelayDays: 5, repeatConfirmations: false,
+                                               passageWordCount: 120, confirmationWindowHours: 24, editWindowHours: 1)
+        let unlocked = policy(severity: "none")
+        let withRetreat = DesktopCommitmentHold.current(policy: unlocked, runningRetreats: [retreat], at: now)
+        XCTAssertTrue(withRetreat.isLocked)
+        XCTAssertFalse(DesktopCommitmentHold.current(policy: unlocked, runningRetreats: [], at: now).isLocked)
+    }
+
+    /// Finding 4: while something holds and the filter is healthy, only the
+    /// delayed request is offered; the immediate path returns when the filter
+    /// is unhealthy, and is unchanged with nothing locked.
+    func testRemovalIsDelayedWhileLockedUnlessTheFilterIsUnhealthy() {
+        let free = gateState(locked: false)
+        XCTAssertTrue(DesktopEnforcementActionGate.offers(.removeNetworkExtension, in: free))
+        XCTAssertFalse(DesktopEnforcementActionGate.offers(.requestRemoval, in: free))
+        let held = gateState(locked: true)
+        XCTAssertFalse(DesktopEnforcementActionGate.offers(.removeNetworkExtension, in: held))
+        XCTAssertTrue(DesktopEnforcementActionGate.offers(.requestRemoval, in: held))
+        let broken = gateState(locked: true, unhealthy: true)
+        XCTAssertTrue(DesktopEnforcementActionGate.offers(.removeNetworkExtension, in: broken))
+        let waiting = gateState(locked: true, removal: .waiting)
+        XCTAssertFalse(DesktopEnforcementActionGate.offers(.requestRemoval, in: waiting))
+        XCTAssertFalse(DesktopEnforcementActionGate.offers(.completeRemoval, in: waiting))
+        XCTAssertTrue(DesktopEnforcementActionGate.offers(.cancelRemovalRequest, in: waiting))
+        XCTAssertTrue(DesktopEnforcementActionGate.offers(.completeRemoval, in: gateState(locked: true, removal: .ready)))
+    }
+
+    func testRemovalTermsAreAtLeastAsStrictAsEveryHold() {
+        XCTAssertEqual(DesktopRemovalGate.terms(for: .none), .unlocked)
+        let retreat = CloudRetreatChangePolicy(requiresAuthorization: true, unlockDelayDays: 5, repeatConfirmations: false,
+                                               passageWordCount: 200, confirmationWindowHours: 24, editWindowHours: 1)
+        let hold = DesktopCommitmentHold(lockedRules: [lock("delayed", delay: 2, words: 50, window: 6)],
+                                         sessions: [lock("passageOnly", words: 20, window: 3)], retreats: [retreat])
+        let terms = DesktopRemovalGate.terms(for: hold)
+        XCTAssertEqual(terms.delaySeconds, 5 * 86_400)
+        XCTAssertEqual(terms.passageWordCount, 200)
+        XCTAssertEqual(terms.confirmationWindowSeconds, 3_600)
+        // A passage-only lock still waits a day and never asks for fewer
+        // words than the immediate path.
+        let light = DesktopRemovalGate.terms(for: DesktopCommitmentHold(lockedRules: [lock("passageOnly", words: 10)]))
+        XCTAssertEqual(light.delaySeconds, 86_400)
+        XCTAssertEqual(light.passageWordCount, 80)
+    }
+
+    /// Finding 5 (owner decision): the time box is 10 minutes.
+    func testTimeBoxedPauseIsTenMinutes() {
+        XCTAssertEqual(DesktopBlockingDisableGate.timeBoxedPause, 10 * 60)
+    }
+
+    /// Owner decision: whenever anything holds (a passage-only lock too), the
+    /// passage disable is the 10-minute pause; persistent only with nothing.
+    func testPassageDisableIsAPauseWheneverAnythingHolds() {
+        XCTAssertEqual(DesktopBlockingDisableGate.mode(for: .none), .persistent)
+        XCTAssertEqual(DesktopBlockingDisableGate.mode(for: DesktopCommitmentHold(lockedRules: [lock("passageOnly")])),
+                       .timeBoxed(10 * 60))
+        let passageOnly = DesktopCommitmentHold(lockedRules: [lock("passageOnly", words: 70)])
+        XCTAssertEqual(DesktopBlockingDisableGate.makeChallenge(for: policy(severity: "none"), hold: passageOnly, priorUses: 1)
+                        .requiredPassage.split(separator: " ").count, 140)
+        XCTAssertEqual(DesktopBlockingDisableGate.mode(for: DesktopCommitmentHold(lockedRules: [lock("delayed", delay: 1)])),
+                       .timeBoxed(10 * 60))
+        XCTAssertEqual(DesktopBlockingDisableGate.mode(for: DesktopCommitmentHold(lockedRules: [lock("repeatedConfirmations")])),
+                       .timeBoxed(10 * 60))
+        XCTAssertEqual(DesktopBlockingDisableGate.mode(for: DesktopCommitmentHold(sessions: [lock("none")])), .timeBoxed(10 * 60))
+        let held = DesktopCommitmentHold(lockedRules: [lock("delayed", delay: 1)])
+        let title = DesktopBlockingDisableGate.explanation(for: .timeBoxed(600), hold: held, at: Date()).title
+        XCTAssertEqual(title, "Pause web blocking for 10 minutes")
+    }
+
+    /// The passage considers sessions and Retreats, and doubles with each use
+    /// in a rolling 24 hours, kept in a ledger rather than the plist.
+    func testPausePassageIsTheStrictestAndDoublesWithRepeatedUse() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let unlocked = policy(severity: "none")
+        let hold = DesktopCommitmentHold(sessions: [lock("none", words: 60)])
+        let first = DesktopBlockingDisableGate.makeChallenge(for: unlocked, hold: hold, priorUses: 0, at: now)
+        XCTAssertEqual(first.requiredPassage.split(separator: " ").count, 60)
+        XCTAssertEqual(first.mode, .timeBoxed(600))
+        let third = DesktopBlockingDisableGate.makeChallenge(for: unlocked, hold: hold, priorUses: 2, at: now)
+        XCTAssertEqual(third.requiredPassage.split(separator: " ").count, 240)
+        // Nothing holding: no growth, persistent, the default length.
+        let plain = DesktopBlockingDisableGate.makeChallenge(for: unlocked, hold: .none, priorUses: 5, at: now)
+        XCTAssertEqual(plain.mode, .persistent)
+        XCTAssertEqual(plain.requiredPassage.split(separator: " ").count, 40)
+        XCTAssertEqual(DesktopDisablePassageGrowth.wordCount(base: 300, priorUses: 40), TemporaryAllowanceBackoff.maximumWords)
+
+        let ledger = InMemoryKeyValueLedger()
+        XCTAssertEqual(DesktopDisablePassageGrowth.priorUses(ledger: ledger, at: now), 0)
+        DesktopDisablePassageGrowth.recordUse(ledger: ledger, at: now)
+        DesktopDisablePassageGrowth.recordUse(ledger: ledger, at: now.addingTimeInterval(20 * 3_600))
+        // Rolling: 23 hours after the first use, 3 after the second, both count.
+        XCTAssertEqual(DesktopDisablePassageGrowth.priorUses(ledger: ledger, at: now.addingTimeInterval(23 * 3_600)), 2)
+        // 24 hours after the last use, it decays back.
+        XCTAssertEqual(DesktopDisablePassageGrowth.priorUses(ledger: ledger, at: now.addingTimeInterval(44 * 3_600 + 1)), 0)
+    }
+
+    /// Finding 6: only the ledger keeps the filter off at launch.
+    func testPlistDisabledFlagAloneIsIgnoredAfterMigration() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let clock = SystemClockReading(bootIdentifier: "boot-a", continuousUptime: 100)
+        let forged = DesktopDisableIntentGate.resolveLaunch(intent: nil, plistSaysDisabled: true, alreadyMigrated: true, at: now, clock: clock)
+        XCTAssertFalse(forged.disabled)
+        XCTAssertTrue(forged.ignoredPlistFlag)
+        // The first launch of this build carries an older build's off state
+        // over once, so an upgrade never re-enables a filter turned off for
+        // connectivity.
+        let upgrade = DesktopDisableIntentGate.resolveLaunch(intent: nil, plistSaysDisabled: true, alreadyMigrated: false, at: now, clock: clock)
+        XCTAssertTrue(upgrade.disabled)
+        XCTAssertEqual(upgrade.intent?.kind, .persistent)
+        let kept = DesktopDisableIntentGate.resolveLaunch(intent: .persistent(source: "passage-disable", at: now, clock: clock),
+                                                          plistSaysDisabled: false, alreadyMigrated: true, at: now, clock: clock)
+        XCTAssertTrue(kept.disabled)
+    }
+
+    func testPauseReArmsOnTimeAndClockChangesCannotHoldItOpen() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let boot = SystemClockReading(bootIdentifier: "boot-a", continuousUptime: 1_000)
+        let pause = DesktopDisableIntent.timeBoxed(600, source: "passage-disable", at: start, clock: boot)
+        XCTAssertFalse(DesktopDisableIntentGate.isExpired(pause, at: start.addingTimeInterval(599),
+            clock: SystemClockReading(bootIdentifier: "boot-a", continuousUptime: 1_599)))
+        // Clock moved back an hour: the continuous clock still says 10 minutes.
+        XCTAssertTrue(DesktopDisableIntentGate.isExpired(pause, at: start.addingTimeInterval(-3_000),
+            clock: SystemClockReading(bootIdentifier: "boot-a", continuousUptime: 1_600)))
+        // New boot, wall clock behind the start: re-arm at once.
+        XCTAssertTrue(DesktopDisableIntentGate.isExpired(pause, at: start.addingTimeInterval(-3_600),
+            clock: SystemClockReading(bootIdentifier: "boot-b", continuousUptime: 5)))
+        // App quit through the end: the next launch re-arms immediately.
+        let launch = DesktopDisableIntentGate.resolveLaunch(intent: pause, plistSaysDisabled: true, alreadyMigrated: true,
+            at: start.addingTimeInterval(3_600), clock: SystemClockReading(bootIdentifier: "boot-b", continuousUptime: 5))
+        XCTAssertFalse(launch.disabled)
+        XCTAssertTrue(launch.rearmNow)
+        XCTAssertNil(launch.intent)
+        XCTAssertFalse(DesktopDisableIntentGate.isExpired(.persistent(source: "x", at: start, clock: boot),
+            at: start.addingTimeInterval(1e7), clock: boot))
+    }
+
+    func testAPersistentOffIsNeverShortenedAndSafetyNeverExtendsAPause() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let clock = SystemClockReading(bootIdentifier: "b", continuousUptime: 1)
+        let off = DesktopDisableIntent.persistent(source: "passage-disable", at: now, clock: clock)
+        let pause = DesktopDisableIntent.timeBoxed(600, source: "launch-argument", at: now, clock: clock)
+        XCTAssertEqual(DesktopDisableIntentGate.combine(existing: off, new: pause, overridesPause: false), off)
+        XCTAssertEqual(DesktopDisableIntentGate.combine(existing: pause, new: off, overridesPause: false), pause)
+        XCTAssertEqual(DesktopDisableIntentGate.combine(existing: nil, new: pause, overridesPause: false), pause)
+    }
+
+    func testActivationLatchWrittenOutsideTheControllerIsRecognised() {
+        let record = MacFilterActivationSafetyRecord(bootSessionIdentifier: "boot-a", estimatedBootTime: Date(timeIntervalSince1970: 1),
+                                                     triggeredAt: Date(timeIntervalSince1970: 1_800_000_000.25), reason: "activation-failed")
+        let ledger = InMemoryKeyValueLedger()
+        XCTAssertTrue(DesktopActivationLatchMirror.isForeign(record, ledger: ledger))
+        DesktopActivationLatchMirror.save(record, to: ledger)
+        XCTAssertFalse(DesktopActivationLatchMirror.isForeign(record, ledger: ledger))
+        var edited = record
+        edited.bootSessionIdentifier = "boot-b"
+        XCTAssertTrue(DesktopActivationLatchMirror.isForeign(edited, ledger: ledger))
+    }
+
+    // MARK: - Audit round 2, finding 12
+
+    func testPublisherBuildFloorRefusesOnlyOlderBuilds() throws {
+        XCTAssertTrue(DesktopPublisherBuildFloor.accepts(proposed: nil, floor: nil))
+        XCTAssertTrue(DesktopPublisherBuildFloor.accepts(proposed: 110, floor: nil))
+        XCTAssertTrue(DesktopPublisherBuildFloor.accepts(proposed: 120, floor: 120))
+        XCTAssertTrue(DesktopPublisherBuildFloor.accepts(proposed: 121, floor: 120))
+        XCTAssertFalse(DesktopPublisherBuildFloor.accepts(proposed: 119, floor: 120))
+        XCTAssertFalse(DesktopPublisherBuildFloor.accepts(proposed: nil, floor: 120))
+        // The field is optional: a policy from an older build still decodes,
+        // and the floor survives the round trip the filter's baseline makes.
+        var policy = policy()
+        policy.publisherBuild = 120
+        let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .millisecondsSince1970
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .millisecondsSince1970
+        XCTAssertEqual(try decoder.decode(DesktopEnforcementPolicy.self, from: encoder.encode(policy)).publisherBuild, 120)
+        policy.publisherBuild = nil
+        XCTAssertNil(try decoder.decode(DesktopEnforcementPolicy.self, from: encoder.encode(policy)).publisherBuild)
+        // Not content: an app update alone does not restart the provider.
+        var rebuilt = policy; rebuilt.publisherBuild = 121
+        XCTAssertTrue(rebuilt.hasSameContent(as: policy))
+    }
 }

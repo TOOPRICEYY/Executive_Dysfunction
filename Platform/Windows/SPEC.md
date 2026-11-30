@@ -1,25 +1,70 @@
 # Holdfast for Windows — development specification
 
-Status: specification only. No source in this repository implements it yet.
-Date: 2026-10-02.
+Status: experimental, implemented in this directory. Not a production
+installer and not a complete Windows edition. See `README.md` for build,
+install, test and recovery steps and for **Known limitations**.
 
-## 1. Scope
+## 1. What exists
 
-This document specifies the parts of a Windows edition that do not themselves
-block anything:
+- `core/` — portable C++20 (no Win32): the binary policy format and validator
+  (`Policy`), and the workspace rules (`Workspace`): Blocking Groups, schedules,
+  change locks (passage, delay, daily checkpoints), temporary access with its
+  wait, backoff and session maximum, bypass history, and the snapshot the
+  shared UI renders. Built and tested on any host by CMake/ctest.
+- `service/` — `HoldfastService.exe`, a SYSTEM service. It blocks the network
+  traffic of selected executables with per-application Windows Filtering
+  Platform filters in a dynamic session (released when the process exits), and
+  serves the workspace over a named pipe.
+- `ui/` — `HoldfastUI.exe`, a WebView2 host for the shared React bundle in
+  `/SharedUI`. It has no rules of its own: every change is a pipe request the
+  service authorizes.
+- `tools/HoldfastCtl.exe` — administrator tool for the older binary policy
+  file (`policy.bin`) and `status.json`.
+- `driver/` — an unbuilt kernel-driver prototype, not packaged or installed.
 
-- the desktop app (window, dashboard, editors, dialogs, tray icon);
-- a portable core library that reproduces the Apple apps' schedule, status and
-  lock rules exactly;
-- sync of rules with the Mac through an iCloud Drive file;
-- the boundary where an enforcement component plugs in.
+Not implemented: website or category filtering, usage budgets, retreats,
+all-device lockdowns, and any settings sync with Apple devices. A CloudKit
+development sign-in and record round trip exist as standalone test harnesses
+only; they never read or write groups.
 
-**Out of scope.** The enforcement component itself — whatever actually blocks
-websites or programs, and anything that protects it — is not specified here.
-The app must work, and must say so honestly, when no enforcer is present.
+## 2. Workspace pipe
 
-## 2. Architecture
+`\\.\pipe\Holdfast.Workspace.v1`, message mode, local clients only, one
+instance (the service refuses a name another process already holds and keeps
+retrying). DACL: SYSTEM and Administrators full, Interactive Users read/write.
+Any interactive user can send requests, so the service treats every request as
+untrusted; the UI also checks that the pipe server is the running service.
 
-```
-Platform/Windows/
-  core/        HoldfastCore   portable C++20 static library,
+Request: `{"version":1,"id":"<36 characters>","command":{"type":…}}`, at most
+512 KiB and at most 16 levels of nesting. Reply: `{"version":1,"id":…,"ok":bool,
+"result"|"error":…}`. Commands: `snapshot`, `saveGroup`, `deleteGroup`,
+`setEnforcement`, `requestTemporaryAccess`, `cancelTemporaryAccess`,
+`requestGroupUnlock`, `submitChallenge`. Loosening a lock, turning enforcement
+off, temporary access and unlock steps return a typed-passage challenge first;
+only `submitChallenge` with the exact passage, before it expires and before any
+other saved change, applies them.
+
+## 3. State on disk
+
+`%ProgramData%\Holdfast` (SYSTEM/Administrators full control, Users read):
+`workspace.json` (atomic replace), `workspace.json.bak` (the last good copy,
+used if `workspace.json` cannot be loaded), `policy.bin`, `status.json`,
+`enforcement.log` (rotated at 1 MiB). The workspace file is capped at 4 MiB;
+bypass history is trimmed oldest-first to about 1 MiB.
+
+## 4. Rules the host enforces
+
+- A save that loosens a group (fewer targets, shorter windows, weaker lock,
+  more or easier temporary access, shorter wait) needs the group unlocked.
+- Temporary access: 10, 30 or 60 minutes within the group's session maximum
+  (10–480). The passage doubles with each grant in a live session, and with
+  `resetDays` grows with each grant in that period. With `waitMinutes`
+  (0–1440) access opens only after the wait; blocking continues until then
+  and a pending grant can be cancelled without a passage. The snapshot lists
+  the durations accepted right now in `temporaryPolicy.durations`.
+- Turning enforcement off needs a passage of at least 80 words, and at least
+  the longest change passage among enabled groups, and is recorded in bypass
+  history.
+- A group is reported as blocking only while the service has confirmed its
+  filters are installed; otherwise it is reported as not confirmed
+  (`unsupported`).

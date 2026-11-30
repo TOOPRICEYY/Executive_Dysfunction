@@ -39,6 +39,16 @@ enum TemporaryAllowanceBackoff {
         defaults.set(try? JSONEncoder().encode(histories), forKey: defaultsKey)
     }
 
+    /// A rolling record: each use restarts the window, so the count decays
+    /// back to zero only after `resetDays` with no use at all. Used by the
+    /// Mac's passage disable (see `DesktopDisablePassageGrowth`).
+    static func recordRollingUse(for id: UUID, resetDays: Int, at now: Date, defaults: any KeyValueLedger) {
+        var histories = load(defaults: defaults)
+        let count = histories[id]?.count(at: now, resetDays: resetDays) ?? 0
+        histories[id] = History(startedAt: max(now, histories[id]?.startedAt ?? now), grants: count + 1)
+        defaults.set(try? JSONEncoder().encode(histories), forKey: defaultsKey)
+    }
+
     private static func load(defaults: any KeyValueLedger) -> [UUID: History] {
         guard let data = defaults.data(forKey: defaultsKey),
               let values = try? JSONDecoder().decode([UUID: History].self, from: data) else { return [:] }

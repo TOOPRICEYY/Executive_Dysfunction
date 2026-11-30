@@ -1,5 +1,6 @@
 #include "Workspace.h"
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 using namespace holdfast;
@@ -115,6 +116,114 @@ void WaitTests() {
         Check(Blocked(f.w, t + 1200), "zero wait pause ends");
     }
 }
+std::string Deep(size_t depth) { return std::string(depth, '[') + std::string(depth, ']'); }
+Json Parse(const std::string& text) { return ParseBounded(text.data(), text.data() + text.size()); }
+int Words(const Json& challenge) {
+    std::istringstream input(challenge.at("passage").get<std::string>()); std::string word; int count = 0;
+    while (input >> word) ++count;
+    return count;
+}
+void DepthTests() {
+    // A deeply nested extra key is refused by the parser, before anything copies or dumps it.
+    const auto save = "{\"version\":1,\"command\":{\"type\":\"saveGroup\",\"revision\":\"2\",\"group\":" + Group().dump() + ",\"extra\":" + Deep(200000) + "}}";
+    Reject([&]{ Parse(save); }, "deeply nested saveGroup rejected");
+    const auto access = "{\"version\":1,\"command\":{\"type\":\"requestTemporaryAccess\",\"groupID\":\"test\",\"minutes\":10,\"reason\":\"conscious\",\"reflection\":\"Read one intentional article\",\"extra\":" + Deep(200000) + "}}";
+    Reject([&]{ Parse(access); }, "deeply nested requestTemporaryAccess rejected");
+    Check(Parse(Deep(MaxJsonDepth + 1)).is_array(), "nesting at the limit accepted");
+    Reject([&]{ Parse(Deep(MaxJsonDepth + 2)); }, "nesting past the limit rejected");
+    Check(Parse(save.substr(0, save.find(",\"extra\"")) + "}}").at("command").at("type") == "saveGroup", "ordinary request parses");
+    // Extra fields that do parse are never stored: groups and passages are rebuilt field by field.
+    int64_t t = 3000000; Fixture f(0, t);
+    auto g = WaitGroup(0); g["extra"] = Parse(Deep(8)); g["schedule"]["extra"] = 1; g["schedule"]["slots"][0]["extra"] = 1;
+    g["changePolicy"]["extra"] = true; g["temporaryPolicy"]["extra"] = "x";
+    Run(f.w, {{"type", "saveGroup"}, {"group", g}}, t);
+    Check(f.disk.dump().find("extra") == std::string::npos && f.disk.at("groups").size() == 1, "extra group fields dropped");
+    auto c = Run(f.w, {{"type", "requestTemporaryAccess"}, {"groupID", "test"}, {"minutes", 10}, {"reason", "conscious"}, {"extra", Parse(Deep(8))}}, t).at("challenge");
+    Submit(f.w, c, t);
+    Check(f.disk.dump().find("extra") == std::string::npos && f.disk.at("history").size() == 1, "extra request fields not kept with the passage");
+    auto badSlot = Group(); badSlot["schedule"]["slots"][0]["weekdays"] = Json::array({Json::array({1})});
+    Reject([&]{ Run(f.w, {{"type", "saveGroup"}, {"group", badSlot}}, t); }, "nested weekday rejected");
+}
+void HistoryTests() {
+    // Old, large history is trimmed by size on the next commit, so saving never gets stuck at the file limit.
+    Json doc = Workspace::Empty();
+    for (int i = 0; i < 3000; ++i) doc["history"].push_back({{"id", std::to_string(i)}, {"groupID", "test"}, {"groupName", "Test apps"},
+        {"startedAt", ISOTime(0)}, {"endsAt", ISOTime(60)}, {"reason", "conscious"}, {"reflection", std::string(1000, 'x')}});
+    Json disk; Workspace w(doc, [&](const Json& value){ disk = value; });
+    Run(w, {{"type", "saveGroup"}, {"group", Group()}}, 4000000);
+    const auto& history = disk.at("history");
+    Check(history.dump().size() <= 1024 * 1024 + 1 && history.size() > 500 && history.size() < 3000, "history trimmed by serialized size");
+    Check(history.back().at("id") == "2999" && w.Snapshot(4000000, 2, 600).at("bypasses").size() == history.size(), "newest history kept and snapshot bounded");
+}
+void DisableTests() {
+    // Global disable: at least 80 words, at least the strictest enabled group, and recorded in history.
+    int64_t t = 7000000; Fixture f(0, t);
+    Check(Words(Run(f.w, {{"type", "setEnforcement"}, {"enabled", false}}, t).at("challenge")) == 80, "disable needs at least 80 words");
+    auto strict = WaitGroup(0); strict["changePolicy"]["words"] = 150;
+    Run(f.w, {{"type", "saveGroup"}, {"group", strict}}, t);
+    auto off = Group(); off["id"] = "off"; off["enabled"] = false; off["changePolicy"]["words"] = 300;
+    Run(f.w, {{"type", "saveGroup"}, {"group", off}}, t);
+    auto c = Run(f.w, {{"type", "setEnforcement"}, {"enabled", false}}, t).at("challenge");
+    Check(Words(c) == 150, "disable uses the strictest enabled group's passage");
+    Check(f.disk.at("enabled") == true && f.disk.at("history").empty(), "requesting the disable changes nothing");
+    Submit(f.w, c, t);
+    const auto& entry = f.disk.at("history")[0];
+    Check(f.disk.at("enabled") == false && f.disk.at("history").size() == 1 && entry.at("reason") == "unspecified"
+        && entry.at("startedAt").get<std::string>() == ISOTime(t) && entry.at("endsAt").get<std::string>() == ISOTime(t + 60), "disable recorded in bypass history");
+}
+void ContractTests() {
+    // Snapshot durations: only what the host would grant now.
+    int64_t t = 5000000;
+    {
+        Fixture f(0, t);
+        Check(Snap(f.w, t).at("temporaryPolicy").at("durations") == Json::array({10, 30, 60}), "durations within the maximum");
+        Submit(f.w, Request(f.w, 10, t), t);
+        Check(Snap(f.w, t).at("temporaryPolicy").at("durations") == Json::array({10, 30}), "durations within the remaining session budget");
+        Check(Snap(f.w, t + 600).at("temporaryPolicy").at("durations") == Json::array({10, 30, 60}), "full budget after the grant ends");
+    }
+    {
+        Fixture f(30, t); Submit(f.w, Request(f.w, 10, t), t);                // opens t+1800, until t+2400
+        Check(Snap(f.w, t).at("temporaryPolicy").at("durations") == Json::array({10, 30}), "stacking allowed while the wait fits");
+        Check(Snap(f.w, t + 700).at("temporaryPolicy").at("durations").empty(), "no durations when the wait would leave a gap");
+    }
+    {
+        Json sink; Workspace w(Workspace::Empty(), [&](const Json& value){ sink = value; });
+        auto g = Group(); g["temporaryPolicy"]["allowed"] = false; g["temporaryPolicy"]["maximumMinutes"] = 20;
+        Run(w, {{"type", "saveGroup"}, {"group", g}}, t);
+        Check(Snap(w, t).at("temporaryPolicy").at("durations").empty(), "no durations when temporary access is not allowed");
+        g["temporaryPolicy"]["allowed"] = true; g["id"] = "small"; Run(w, {{"type", "saveGroup"}, {"group", g}}, t);
+        Check(w.Snapshot(t, 2, 600).at("groups")[1].at("temporaryPolicy").at("durations") == Json::array({10}), "durations within a small maximum");
+    }
+    // Passage lock: idle, then unlocked for 24 hours.
+    {
+        Fixture f(0, t);
+        Check(Snap(f.w, t).at("unlock").at("phase") == "idle" && !Snap(f.w, t).at("unlock").contains("at"), "passage lock starts idle");
+        auto c = Run(f.w, {{"type", "requestGroupUnlock"}, {"groupID", "test"}}, t).at("challenge");
+        Submit(f.w, c, t);
+        Check(Snap(f.w, t).at("unlock").at("phase") == "unlocked" && Snap(f.w, t).at("unlock").at("at").get<std::string>() == ISOTime(t + 86400), "passage unlock window reported");
+        Check(Snap(f.w, t + 86400).at("unlock").at("phase") == "idle" && Snap(f.w, t + 86400).at("canEdit") == false, "window closes after a day");
+    }
+}
+void CheckpointTests() {
+    int64_t t = 6000000; Json disk; Workspace w(Workspace::Empty(), [&](const Json& value){ disk = value; });
+    auto g = Group(); g["changePolicy"] = {{"kind", "checkpoints"}, {"words", 20}, {"delayDays", 1}};
+    Run(w, {{"type", "saveGroup"}, {"group", g}}, t);
+    auto unlock = [&](int64_t now){ Submit(w, Run(w, {{"type", "requestGroupUnlock"}, {"groupID", "test"}}, now).at("challenge"), now); };
+    Check(Snap(w, t).at("unlock").at("phase") == "idle", "checkpoint lock starts idle");
+    unlock(t);
+    Check(Snap(w, t).at("unlock").at("phase") == "waiting" && Snap(w, t).at("unlock").at("at").get<std::string>() == ISOTime(t + 86400), "checkpoint waits a day");
+    Check(Snap(w, t + 86400).at("unlock").at("phase") == "confirmationDue"
+        && Snap(w, t + 86400).at("unlock").at("at").get<std::string>() == ISOTime(t + 2 * 86400), "checkpoint due with its deadline");
+    unlock(t + 86400);
+    Check(Snap(w, t + 86400).at("unlock").at("phase") == "unlocked" && Snap(w, t + 86400).at("canEdit") == true, "last checkpoint opens the edit window");
+    // After the edit window closes, a new request starts over instead of failing for a day.
+    const int64_t late = t + 2 * 86400 + 100;
+    Check(Snap(w, late).at("unlock").at("phase") == "idle" && Snap(w, late).at("canEdit") == false, "closed window reports idle");
+    unlock(late);
+    Check(disk.at("unlocks").at("test").at("started") == late && disk.at("unlocks").at("test").at("confirmations") == 0, "closed window restarts the unlock");
+    Check(Snap(w, late).at("unlock").at("phase") == "waiting", "restarted unlock waits again");
+    Check(Snap(w, late + 2 * 86400 + 1).at("unlock").at("phase") == "cancelled" && Snap(w, late + 2 * 86400 + 1).at("canEdit") == false, "missed checkpoint lapses");
+}
 int main() {
     try {
         int64_t now = 1000000; Json disk = Workspace::Empty(); bool failSave = false;
@@ -175,8 +284,13 @@ int main() {
         run({{"type","submitChallenge"},{"challengeID",disable.at("id")},{"typed",disable.at("passage")}});
         Check(workspace.ActiveApplications(now,2,600).empty(), "verified emergency disable works");
         Workspace restored(disk, [](auto&){});
-        Check(restored.document().at("groups").size()==2 && restored.document().at("history").size()==1, "restart restores config and history");
+        Check(restored.document().at("groups").size()==2 && restored.document().at("history").size()==2, "restart restores config and history, including the disable");
         WaitTests();
+        DepthTests();
+        HistoryTests();
+        DisableTests();
+        ContractTests();
+        CheckpointTests();
         std::cout << checks << " workspace checks passed\n";
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

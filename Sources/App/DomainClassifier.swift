@@ -2,21 +2,6 @@ import Foundation
 import FoundationModels
 
 struct DomainClassifier {
-    static func normalizedDomains(from text: String) -> [String] {
-        let candidates = text
-            .components(separatedBy: CharacterSet.whitespacesAndNewlines.union(.init(charactersIn: ",;")))
-            .filter { !$0.isEmpty }
-
-        var seen = Set<String>()
-        return candidates.compactMap { candidate in
-            let input = candidate.contains("://") ? candidate : "https://\(candidate)"
-            guard let host = URL(string: input)?.host?.lowercased() else { return nil }
-            let normalized = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-            guard normalized.contains("."), seen.insert(normalized).inserted else { return nil }
-            return normalized
-        }
-    }
-
     static func classify(_ domains: [String]) async -> [ClassifiedDomain] {
         guard !domains.isEmpty else { return [] }
         if #available(iOS 26.0, *), let aiResults = await classifyWithAppleIntelligence(domains) {

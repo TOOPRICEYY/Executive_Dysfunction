@@ -411,16 +411,6 @@ struct IOSDashboardView: View {
         }
     }
 
-    private func blockingGroupStatuses(_ group: CloudBlockingGroup) -> [IOSObjectStatus] {
-        [
-            IOSObjectStatus(
-                icon: model.lockdownExpirations[group.id] != nil ? "lock.shield" : (group.isEnabled ? "bolt.fill" : "pause.fill"),
-                label: model.lockdownExpirations[group.id] != nil ? "LOCKDOWN" : (group.isEnabled ? "ENABLED" : "DISABLED")
-            ),
-            lockStatus(group.modificationPolicy)
-        ]
-    }
-
     private func lockStatus(_ policy: CloudRuleLockdownPreference) -> IOSObjectStatus {
         switch policy.severity {
         case "none":

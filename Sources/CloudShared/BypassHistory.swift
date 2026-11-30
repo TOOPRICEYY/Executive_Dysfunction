@@ -61,17 +61,28 @@ struct BypassEvent: Codable, Equatable, Identifiable, Sendable {
     static let allWebBlocksGroupID = UUID(uuidString: "00000000-0000-0000-0000-00000000E0E0")!
 
     /// The emergency disable has no planned end, so the record marks the moment
-    /// with a nominal one-minute span; it is a count, not a duration.
-    static func emergencyDisable(at now: Date, recoveryWarningLive: Bool, id: UUID = UUID()) -> BypassEvent {
-        BypassEvent(
+    /// with a nominal one-minute span; it is a count, not a duration. A
+    /// time-boxed disable (it re-arms on its own) records its real span.
+    /// `label` replaces the default description. Every variant keeps the
+    /// `.emergencyDisable` source and the synthetic group, so older builds
+    /// still decode the history.
+    static func emergencyDisable(
+        at now: Date,
+        recoveryWarningLive: Bool,
+        minutes: Int = 1,
+        label: String? = nil,
+        id: UUID = UUID()
+    ) -> BypassEvent {
+        let span = max(1, min(480, minutes))
+        return BypassEvent(
             id: id,
             groupID: allWebBlocksGroupID,
-            groupName: recoveryWarningLive
+            groupName: label ?? (recoveryWarningLive
                 ? "All web blocks (disabled during a filter warning)"
-                : "All web blocks (disabled while healthy)",
+                : "All web blocks (disabled while healthy)"),
             grantedAt: now,
-            expiresAt: now.addingTimeInterval(60),
-            grantedMinutes: 1,
+            expiresAt: now.addingTimeInterval(TimeInterval(span) * 60),
+            grantedMinutes: span,
             source: .emergencyDisable
         )
     }

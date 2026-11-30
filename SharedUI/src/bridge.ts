@@ -1,5 +1,5 @@
 import {
-  isSnapshot,
+  readSnapshot,
   isChallenge,
   protocolVersion,
   type Adapter,
@@ -9,6 +9,36 @@ import {
   type RequestEnvelope,
 } from "./contract.ts";
 
+/**
+ * How long a command may take before the UI gives up waiting. Some wait on a
+ * person in a system sheet (an app picker, a save panel, the Screen Time
+ * prompt): timing those out after 15 seconds dropped the real result while
+ * the sheet was still open. Others do slow on-device work.
+ */
+export function timeoutFor(type: Command["type"], base: number): number {
+  switch (type) {
+    case "pickApplications":
+    case "setEnforcement":
+    case "exportDiagnostics":
+    case "exportDebugTrace":
+    case "resetScreenTime":
+      return Math.max(base, 600_000);
+    case "classifyWebsites":
+    case "submitChallenge":
+      return Math.max(base, 120_000);
+    default:
+      return base;
+  }
+}
+/** A refusal from the host, with what it said about an open passage. */
+export class BridgeError extends Error {
+  /** The passage being submitted can no longer be used. */
+  readonly challengeEnded: boolean;
+  constructor(message: string, challengeEnded = false) {
+    super(message);
+    this.challengeEnded = challengeEnded;
+  }
+}
 /** Transport is injected, never inferred from an arbitrary page URL. */
 export interface Transport {
   post(request: RequestEnvelope): void;
@@ -35,23 +65,29 @@ export function createBridge(transport: Transport, timeout = 15_000): Adapter {
     pending.delete(reply.id);
     if (reply.ok !== true) {
       call.reject(
-        new Error(
+        new BridgeError(
           typeof reply.error === "string"
             ? reply.error
             : "The device rejected this request.",
+          reply.challengeEnded === true,
         ),
       );
       return;
     }
     const result = reply.result;
+    const read =
+      result && typeof result === "object" && result.snapshot !== undefined
+        ? readSnapshot(result.snapshot)
+        : undefined;
     if (
       !result ||
       typeof result !== "object" ||
-      (result.snapshot !== undefined && !isSnapshot(result.snapshot)) ||
+      read === null ||
       (result.challenge !== undefined && !isChallenge(result.challenge)) ||
       (result.applications !== undefined &&
         (!Array.isArray(result.applications) ||
           result.applications.some((v) => typeof v !== "string"))) ||
+      (result.replaces !== undefined && typeof result.replaces !== "boolean") ||
       (result.message !== undefined && typeof result.message !== "string") ||
       (result.applicationSummary !== undefined &&
         typeof result.applicationSummary !== "string") ||
@@ -65,7 +101,15 @@ export function createBridge(transport: Transport, timeout = 15_000): Adapter {
       );
       return;
     }
-    call.resolve(result);
+    call.resolve(
+      read
+        ? {
+            ...result,
+            snapshot: read.snapshot,
+            ...(read.dropped.length ? { droppedGroups: read.dropped } : {}),
+          }
+        : result,
+    );
   });
   return {
     send(command: Command) {
@@ -83,9 +127,7 @@ export function createBridge(transport: Transport, timeout = 15_000): Adapter {
               ),
             );
           },
-          command.type === "pickApplications"
-            ? Math.max(timeout, 600_000)
-            : timeout,
+          timeoutFor(command.type, timeout),
         );
         pending.set(id, { resolve, reject, timer });
         try {

@@ -20,13 +20,22 @@ remote website, analytics or CDN is needed in the packaged app.
   passage unlocks, timed exceptions/backoff, intent/reflection history, and
   explicit enforcement control. The renderer cannot write policy files or
   authorize itself. Actual WFP acknowledgements drive displayed status.
-- Apple app targets now bundle the same interface and connect it to the existing
-  MacAppModel/AppModel. Native-only budgets, categories, other-platform targets,
-  inherited policy fields, and opaque Screen Time tokens survive ordinary edits.
-  iOS selections are staged by a native-only token until a policy-checked save.
-- Apple retreat creation, lockdown configuration, diagnostics and advanced
-  settings still open existing native views. Those advanced screens have **not**
-  all been migrated into React. The native fallback remains available.
+- Apple app targets bundle the same interface and connect it to the existing
+  MacAppModel/AppModel. Other-platform targets, inherited policy fields and
+  opaque Screen Time tokens survive ordinary edits. iOS selections are staged by
+  a native-only token until a policy-checked save.
+- On Apple hosts, retreats (`RetreatDialog`), lockdown (`LockdownDialog`),
+  diagnostics (`DiagnosticsDialog`) and settings (`Settings`) are React screens
+  too. Only OS-owned surfaces (pickers, open/save panels, the share sheet, the
+  Screen Time prompt) are native. The older SwiftUI views open only with the
+  Mac `--native-ui` flag or as the fallback when the bundle is missing.
+- Temporary access can have a per-group wait (`temporaryPolicy.waitMinutes`,
+  0–1440). After the passage is accepted the group stays blocking with
+  `now.state` `"waiting"` and `accessOpensAt` set, until the wait ends;
+  `cancelTemporaryAccess` drops the pending grant without a passage. Every host
+  (Apple and Windows) treats a lower wait as a weakening that needs the group's unlock.
+  The Windows host also lists the durations it accepts right now in
+  `temporaryPolicy.durations` and reports each group's `unlock` progress.
 - Windows website/category filtering, usage budgets, retreats, all-device
   lockdown and Apple sync remain **unsupported**. No local-only lockdown is
   substituted for the user's all-device commitment.
@@ -102,9 +111,7 @@ all those checks are implemented. Unsupported features remain visibly disabled.
 The contract is a view model, not a replacement cloud-document format. Preserve
 unknown/native-only fields in adapters; never round-trip a reduced UI projection
 as a full configuration. Do not replace iCloud with an invented incompatible
-Windows file and call it synced. Usage budgets, website categories, full
-retreat/version editing and advanced platform settings still require additional
-shared views before the native fallback can be retired.
+Windows file and call it synced.
 
 ## Build / test / preview
 
@@ -181,7 +188,8 @@ store. The real Xcode targets include this same wrapper and the adapters in
 `Sources/PresentationShared/SharedInterface*.swift`. Build `SharedUI/dist` before
 Xcode; a build phase copies that exact bundle into both apps. The project change
 is additive and preserves existing project edits. On Mac, `--native-ui` opens
-the prior UI; advanced native controls remain reachable from the shared screen.
+the prior SwiftUI interface; otherwise the native views appear only when the
+bundle is missing.
 
 ## Native boundary safeguards
 

@@ -13,7 +13,7 @@ settings:
     DEVELOPMENT_TEAM: 7GXNZJMGPD
     CODE_SIGN_STYLE: Automatic
     TARGETED_DEVICE_FAMILY: "1,2"
-    CURRENT_PROJECT_VERSION: 114
+    CURRENT_PROJECT_VERSION: 117
     MARKETING_VERSION: 0.1.0
 
 schemes:
@@ -372,7 +372,6 @@ targets:
           - SharedInterfaceSession.swift
           - SharedInterfaceScreen.swift
       - path: Sources/MacApp/MacWorkspaceViews.swift
-      - path: Sources/MacApp/MacBlockStatusTimeline.swift
       - path: Sources/MacApp/MacBlockingTargetsEditor.swift
       - path: Sources/MacApp/MacConfirmationPassageView.swift
       - path: Sources/MacApp/MacPassageInput.swift
@@ -396,7 +395,7 @@ targets:
       - path: Tests/MacFilterSameBootResetSafetyTests.swift
       - path: Tests/MacEnforcementSafetyPersistenceTests.swift
       - path: Tests/HoldfastIconVariantTests.swift
-      - path: Tests/BlockStatusCalendarLayoutTests.swift
+      - path: Tests/BlockStatusCalendarRuleTests.swift
       - path: Tests/ActivityMonitorCapacityPlanTests.swift
       - path: Sources/Shared/ActivityMonitorCapacityPlan.swift
       - path: Tests/AllowanceSchedulePainterTests.swift

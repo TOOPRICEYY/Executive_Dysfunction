@@ -325,3 +325,33 @@ struct HoldfastDiagnosticReport: Codable, Equatable, Sendable {
         return lines
     }
 }
+
+/// How this device decides what time it is, for the diagnostics report.
+enum TrustedTimeDiagnostics {
+    /// Plain words for when trusted time is held behind the wall clock.
+    static func sentence(awaitingNetwork: Bool, secondsBehind: TimeInterval) -> String? {
+        guard secondsBehind > TrustedClock.tolerance else { return nil }
+        let minutes = Int((secondsBehind / 60).rounded())
+        if awaitingNetwork {
+            return "After a restart this device's clock is \(minutes) minute(s) ahead of the time Holdfast can prove. Until network time confirms the clock, Holdfast uses the earlier time, so waits, Retreats and lockdowns end later than the times shown, never earlier."
+        }
+        return "This device's clock disagrees with the time Holdfast can prove by \(minutes) minute(s). Holdfast uses the earlier time, so waits, Retreats and lockdowns end later than the times shown, never earlier."
+    }
+
+    static func section(guard clock: ClockTamperGuard = .shared, now: Date = Date()) -> HoldfastDiagnosticSection {
+        let boot = clock.bootIdentifier
+        var rows = [
+            HoldfastDiagnosticRow("boot id", boot.isEmpty ? "(empty: not readable here; every launch is judged as a possible restart)" : boot),
+            HoldfastDiagnosticRow("trusted time behind wall (s)", Int(clock.secondsBehindWall)),
+            HoldfastDiagnosticRow("awaiting network time", clock.isAwaitingNetworkConfirmation)
+        ]
+        if let text = sentence(awaitingNetwork: clock.isAwaitingNetworkConfirmation, secondsBehind: clock.secondsBehindWall) {
+            rows.append(HoldfastDiagnosticRow("note", text))
+        }
+        return HoldfastDiagnosticSection(
+            title: "Trusted time",
+            explanation: "Commitments end by trusted time: the wall clock when it can be checked, otherwise a lower bound kept across restarts.",
+            rows: rows
+        )
+    }
+}

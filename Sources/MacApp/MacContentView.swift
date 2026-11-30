@@ -578,7 +578,9 @@ private struct MacEnforcementBanner: View {
     let enforcementHealth: FilterEnforcementSummary.Health
     let install: () -> Void
     @ObservedObject var model: MacAppModel
-    @State private var isShowingRemoval = false
+    /// Which removal passage the sheet asks for: the immediate path's, or a
+    /// delayed request's once its wait has run.
+    @State private var removalSheet: MacRemovalSheet.Kind?
     @State private var blockingDisableChallenge: DesktopBlockingDisableChallenge?
 
     var body: some View {
@@ -700,12 +702,12 @@ private struct MacEnforcementBanner: View {
                             }
                             if controller.deliveryError != nil {
                                 Button("Retry Disable") {
-                                    model.disableDesktopBlockingImmediately()
+                                    model.retryDesktopDisable()
                                 }
                             }
                         } else if controller.deliveryError != nil {
                             Button("Retry Disable") {
-                                model.disableDesktopBlockingImmediately()
+                                model.retryDesktopDisable()
                             }
                             .buttonStyle(.borderedProminent)
                         } else {
@@ -736,25 +738,39 @@ private struct MacEnforcementBanner: View {
                         Button("Open System Settings") {
                             model.openNetworkExtensionSettings()
                         }
-                        Button("Cancel Enable", role: .destructive) {
-                            model.disableDesktopBlockingImmediately()
-                        }
+                        cancelEnableButton
                     } else if controller.status == .activating {
                         ProgressView("Enabling web enforcement safely…")
                             .controlSize(.small)
-                        Button("Cancel Enable", role: .destructive) {
-                            model.disableDesktopBlockingImmediately()
-                        }
+                        cancelEnableButton
                     } else {
                         Button("Install Web Enforcement", action: install)
                             .buttonStyle(.borderedProminent)
                     }
 
-                    if controller.status != .notInstalled,
-                       !controller.isResettingEnforcement {
+                    // The same gate the shared screens use: immediate removal
+                    // only with nothing locked or a filter that is unhealthy;
+                    // otherwise the delayed request.
+                    let gate = model.enforcementActionState
+                    if DesktopEnforcementActionGate.offers(.removeNetworkExtension, in: gate) {
                         Button("Remove Network Extension…", role: .destructive) {
-                            isShowingRemoval = true
+                            removalSheet = .immediate(model.makeNetworkExtensionRemovalChallenge())
                         }
+                    }
+                    if DesktopEnforcementActionGate.offers(.requestRemoval, in: gate) {
+                        Button("Request Network Extension Removal…", role: .destructive) {
+                            model.beginDesktopEnforcementRemoval()
+                        }
+                        .help("Something is locked, so removal waits. Filtering continues during the wait.")
+                    }
+                    if DesktopEnforcementActionGate.offers(.completeRemoval, in: gate),
+                       case let .ready(_, passage) = controller.removalState {
+                        Button("Complete Removal…", role: .destructive) {
+                            removalSheet = .delayed(passage)
+                        }
+                    }
+                    if DesktopEnforcementActionGate.offers(.cancelRemovalRequest, in: gate) {
+                        Button("Cancel Removal Request") { model.cancelDesktopEnforcementRemoval() }
                     }
                 }
             }
@@ -765,12 +781,26 @@ private struct MacEnforcementBanner: View {
         .background(MacBrutalPalette.surface)
         .overlay { Rectangle().stroke(MacBrutalPalette.rule, lineWidth: 1) }
         .overlay(alignment: .top) { Rectangle().fill(statusColor).frame(height: 7) }
-        .sheet(isPresented: $isShowingRemoval) {
-            MacRemovalSheet(model: model)
+        .sheet(item: $removalSheet) { kind in
+            MacRemovalSheet(model: model, kind: kind)
         }
         .sheet(item: $blockingDisableChallenge) { challenge in
             MacBlockingDisableSheet(challenge: challenge, model: model)
         }
+    }
+
+    /// Free only while a first activation has never run; a re-activation of a
+    /// filter that already enforced here opens the disable passage instead.
+    private var cancelEnableButton: some View {
+        let needsPassage = DesktopEnforcementActionGate.cancelEnable(in: controller.actionGateState) == .requiresPassage
+        return Button(needsPassage ? "Cancel Enable With Passage…" : "Cancel Enable", role: .destructive) {
+            if case let .needsPassage(challenge) = model.cancelDesktopEnable() {
+                blockingDisableChallenge = challenge
+            }
+        }
+        .help(needsPassage
+            ? "The web filter has been on before, so turning it off needs the confirmation passage"
+            : "Backs out of the first enable; nothing is being blocked yet")
     }
 
     private var statusIcon: String {
@@ -805,9 +835,10 @@ private struct MacBlockingDisableSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Disable web blocking")
+            let text = DesktopBlockingDisableGate.explanation(for: challenge.mode, hold: model.commitmentHold(), at: challenge.issuedAt)
+            Text(text.title)
                 .font(.title3.weight(.semibold))
-            Text("This pauses every web filter until you manually enable web enforcement again.")
+            Text(text.detail)
                 .font(.callout)
             Text("Type this passage exactly. You have 30 minutes; it becomes invalid if filter settings change.")
                 .font(.caption)
@@ -1105,12 +1136,29 @@ struct MacLockdownSessionSheet: View {
     }
 }
 
-/// An always-available extension-removal escape hatch. It does not inherit a
-/// rule's time delay because an unhealthy Network Extension must never trap the
-/// machine; the fixed eighty-word acknowledgement keeps removal deliberate.
+/// Removal's passage sheet. `.immediate` is offered only with nothing locked
+/// or an unhealthy filter (a broken filter must never trap the machine);
+/// `.delayed` finishes a request whose wait has run.
 private struct MacRemovalSheet: View {
+    enum Kind: Identifiable {
+        case immediate(DesktopNetworkExtensionRemovalChallenge)
+        case delayed(String)
+        var id: String {
+            switch self {
+            case let .immediate(challenge): challenge.id.uuidString
+            case let .delayed(passage): "delayed-\(passage.hashValue)"
+            }
+        }
+        var passage: String {
+            switch self {
+            case let .immediate(challenge): challenge.requiredPassage
+            case let .delayed(passage): passage
+            }
+        }
+    }
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var model: MacAppModel
+    let kind: Kind
     @State private var typedPassage = ""
     @State private var didFailPassage = false
 
@@ -1132,11 +1180,11 @@ private struct MacRemovalSheet: View {
             Text("macOS may ask for an administrator password or approval. Removal may require restarting this Mac before it finishes.")
                 .font(.callout)
 
-            Text("Type this \(DesktopNetworkExtensionRemovalGate.requiredWordCount)-word passage exactly, including capitalization and punctuation:")
+            Text("Type this \(kind.passage.split(separator: " ").count)-word passage:")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            MacConfirmationPassageView(passage: DesktopNetworkExtensionRemovalGate.requiredPassage, height: 190)
+            MacConfirmationPassageView(passage: kind.passage, height: 190)
 
             MacPassageInput(text: $typedPassage)
                 .frame(height: 140)
@@ -1146,11 +1194,11 @@ private struct MacRemovalSheet: View {
                     didFailPassage = false
                 }
 
-            PassageCheckView(typed: typedPassage, passage: DesktopNetworkExtensionRemovalGate.requiredPassage, exactMatch: true)
+            PassageCheckView(typed: typedPassage, passage: kind.passage)
 
             if didFailPassage {
                 Label(
-                    "That does not match the displayed passage exactly. The extension was not removed.",
+                    "That does not match the displayed passage, or it is no longer accepted. The extension was not removed.",
                     systemImage: "xmark.circle.fill"
                 )
                 .font(.caption)
@@ -1164,9 +1212,15 @@ private struct MacRemovalSheet: View {
                     .keyboardShortcut(.cancelAction)
                     .buttonStyle(MacBrutalButtonStyle())
                 Button("Remove Network Extension", role: .destructive) {
-                    let validation = model.removeDesktopNetworkExtension(passage: typedPassage)
-                    didFailPassage = validation != .authorized
-                    if validation == .authorized { dismiss() }
+                    let removed: Bool
+                    switch kind {
+                    case let .immediate(challenge):
+                        removed = model.removeDesktopNetworkExtension(challenge: challenge, passage: typedPassage) == .authorized
+                    case .delayed:
+                        removed = model.completeDesktopEnforcementRemoval(passage: typedPassage)
+                    }
+                    didFailPassage = !removed
+                    if removed { dismiss() }
                 }
                 .buttonStyle(MacBrutalButtonStyle(.danger))
                 .disabled(typedPassage.isEmpty)

@@ -1,27 +1,28 @@
 import type React from "react";
-import { useMemo, useRef, useState } from "react";
-import { LockKey, LockOpen } from "@phosphor-icons/react";
+import { useState } from "react";
+import { LockCard, lockState, Section } from "./EditorParts.tsx";
 import type { Group, Reply, Slot } from "./contract.ts";
-import {
-  clock,
-  days,
-  daySegments,
-  policyName,
-  policyWarning,
-} from "./presentation.ts";
-import { Modal, NumberField } from "./components.tsx";
+import { websiteCategories, type DomainCategory } from "./contract.ts";
+import { accessOffer, policyName, policyWarning } from "./presentation.ts";
+import { CancelButton, Modal, NumberField } from "./components.tsx";
 import {
   categoryLabels,
-  groupDetailsProblem,
+  groupEditorIssue,
+  temporaryMaximumRange,
   withGroupDetails,
+  type EditorSection,
+  type EditorIssue,
 } from "./controls.ts";
-import { websiteCategories, type DomainCategory } from "./contract.ts";
-import { duration } from "./view-format.ts";
 import {
   accessTimingDescription,
-  temporaryPassageDescription,
+  minutesText,
+  offeredDurations,
   waitMinutes,
 } from "./temporary-passage.ts";
+import { invert, mergeRanges, weeklyMinutes } from "./schedule.ts";
+import { SchedulePainter } from "./SchedulePainter.tsx";
+import { ScheduleRanges } from "./ScheduleRanges.tsx";
+import { useCompact } from "./hooks.ts";
 
 export function newGroup(): Group {
   return {
@@ -45,307 +46,13 @@ export function newGroup(): Group {
   };
 }
 
-const STEP = 30;
-const ROWS = 1440 / STEP;
-const key = (weekday: number, row: number) => `${weekday}:${row}`;
-/** Painted cells for display. A cell is painted when its midpoint is covered. */
-function cellsFrom(slots: Slot[]): Set<string> {
-  const cells = new Set<string>();
-  for (const d of days) {
-    for (const [s, e] of daySegments(slots, d.id)) {
-      for (let r = 0; r < ROWS; r++) {
-        const mid = r * STEP + STEP / 2;
-        if (mid >= s && mid < e) cells.add(key(d.id, r));
-      }
-    }
-  }
-  return cells;
-}
-/** Contiguous runs per day, then identical runs share one window across weekdays. */
-function slotsFrom(cells: Set<string>): Slot[] {
-  const runs = new Map<string, number[]>();
-  for (const d of days) {
-    let start = -1;
-    for (let r = 0; r <= ROWS; r++) {
-      const on = r < ROWS && cells.has(key(d.id, r));
-      if (on && start < 0) start = r;
-      if (!on && start >= 0) {
-        const id = `${start * STEP}-${r * STEP}`;
-        runs.set(id, [...(runs.get(id) ?? []), d.id]);
-        start = -1;
-      }
-    }
-  }
-  return [...runs.entries()].map(([id, weekdays]) => {
-    const [s, e] = id.split("-").map(Number);
-    return {
-      id: crypto.randomUUID(),
-      weekdays,
-      startMinutes: s,
-      endMinutes: e,
-    };
-  });
-}
-/** Exact (minute-precision) complement, so switching meaning never rounds. */
-function invert(slots: Slot[]): Slot[] {
-  const out: Slot[] = [];
-  for (const d of days) {
-    const segs = daySegments(slots, d.id).sort((a, b) => a[0] - b[0]);
-    let cursor = 0;
-    for (const [s, e] of segs) {
-      if (s > cursor)
-        out.push({
-          id: crypto.randomUUID(),
-          weekdays: [d.id],
-          startMinutes: cursor,
-          endMinutes: s,
-        });
-      cursor = Math.max(cursor, e);
-    }
-    if (cursor < 1440)
-      out.push({
-        id: crypto.randomUUID(),
-        weekdays: [d.id],
-        startMinutes: cursor,
-        endMinutes: 1440,
-      });
-  }
-  return out;
-}
-function weeklyMinutes(slots: Slot[]): number {
-  return days.reduce(
-    (sum, d) =>
-      sum + daySegments(slots, d.id).reduce((n, [s, e]) => n + e - s, 0),
-    0,
-  );
-}
-const hour = (m: number) => {
-  const h = Math.floor(m / 60) % 24;
-  return `${h % 12 === 0 ? 12 : h % 12} ${h < 12 ? "AM" : "PM"}`;
+const sectionTitles: Record<EditorSection, string> = {
+  what: "What it blocks",
+  when: "When",
+  lock: "Lock",
+  access: "Temporary access",
 };
-
-function SchedulePainter({
-  slots,
-  mode,
-  onChange,
-  onMode,
-}: {
-  slots: Slot[];
-  mode: "block" | "allow";
-  onChange(slots: Slot[]): void;
-  onMode(mode: "block" | "allow"): void;
-}) {
-  const cells = useMemo(() => cellsFrom(slots), [slots]);
-  const paint = useRef<{ value: boolean; cells: Set<string> } | null>(null);
-  const exact = slots.some(
-    (s) => s.startMinutes % STEP !== 0 || s.endMinutes % STEP !== 0,
-  );
-  const meaning = mode === "allow" ? "Allowed" : "Blocked";
-  const other = mode === "allow" ? "Blocked" : "Allowed";
-  const apply = (id: string | undefined) => {
-    const p = paint.current;
-    if (!p || !id) return;
-    if (p.value) p.cells.add(id);
-    else p.cells.delete(id);
-    onChange(slotsFrom(p.cells));
-  };
-  const cellAt = (x: number, y: number) =>
-    (document.elementFromPoint(x, y) as HTMLElement | null)?.dataset?.cell;
-  return (
-    <div className="painter">
-      <div className="painter-head">
-        <div className="segmented" role="group" aria-label="Painted cells mean">
-          <button
-            type="button"
-            aria-pressed={mode === "allow"}
-            onClick={() => onMode("allow")}
-          >
-            Allowed
-          </button>
-          <button
-            type="button"
-            aria-pressed={mode === "block"}
-            onClick={() => onMode("block")}
-          >
-            Disallowed
-          </button>
-        </div>
-        <span className="key">
-          <i className="on" /> {meaning}
-        </span>
-        <span className="key">
-          <i /> {other}
-        </span>
-      </div>
-      <div
-        className="painter-grid"
-        role="grid"
-        aria-label={`Weekly schedule. Painted cells are ${meaning.toLowerCase()}.`}
-        onContextMenu={(e) => e.preventDefault()}
-        onPointerDown={(e) => {
-          const id = (e.target as HTMLElement).dataset.cell;
-          if (!id) return;
-          e.preventDefault();
-          paint.current = {
-            value: e.button === 2 ? false : !cells.has(id),
-            cells: new Set(cells),
-          };
-          apply(id);
-        }}
-        onPointerMove={(e) => {
-          if (paint.current) apply(cellAt(e.clientX, e.clientY));
-        }}
-        onPointerUp={() => (paint.current = null)}
-        onPointerCancel={() => (paint.current = null)}
-        onPointerLeave={() => (paint.current = null)}
-      >
-        <span className="corner" />
-        {days.map((d) => (
-          <span key={d.id} className="day-head" role="columnheader">
-            {d.name}
-          </span>
-        ))}
-        {Array.from({ length: ROWS }, (_, r) => (
-          <Row key={r} r={r} cells={cells} />
-        ))}
-      </div>
-      <p className="painter-help">
-        Drag to paint {meaning.toLowerCase()} time · drag from a painted cell,
-        or right-drag, to erase · 30-minute steps
-      </p>
-      {exact && (
-        <p className="painter-help warn">
-          Some windows use exact minutes. Painting rounds them to 30-minute
-          steps; use Exact times below to keep them.
-        </p>
-      )}
-      <div className="actions">
-        <button
-          type="button"
-          onClick={() => {
-            const next = new Set(cells);
-            for (const d of days)
-              for (let r = 36; r < 44; r++) next.add(key(d.id, r));
-            onChange(slotsFrom(next));
-          }}
-        >
-          Paint evenings
-        </button>
-        <button type="button" className="danger" onClick={() => onChange([])}>
-          Clear all
-        </button>
-      </div>
-    </div>
-  );
-}
-function Row({ r, cells }: { r: number; cells: Set<string> }) {
-  return (
-    <>
-      <span className="time-label">{r % 4 === 0 ? hour(r * STEP) : ""}</span>
-      {days.map((d) => {
-        const id = key(d.id, r);
-        return (
-          <span
-            key={id}
-            data-cell={id}
-            className={`cell${cells.has(id) ? " on" : ""}${r % 2 === 0 ? " hour" : ""}`}
-            role="gridcell"
-            aria-selected={cells.has(id)}
-            aria-label={`${d.name} ${clock(r * STEP)}`}
-          />
-        );
-      })}
-    </>
-  );
-}
-
-function LockCard({
-  group,
-  busy,
-  canSave,
-  onUnlock,
-  onCancelUnlock,
-}: {
-  group: Group;
-  busy: boolean;
-  canSave: boolean;
-  onUnlock(): void;
-  /** Re-locks: abandons an unlock in progress or closes the edit window. */
-  onCancelUnlock?: () => void;
-}) {
-  const kind = group.changePolicy.kind;
-  const phase = group.unlock?.phase ?? (group.canEdit ? "unlocked" : "idle");
-  const unlocked = kind === "none" || phase === "unlocked" || group.canEdit;
-  const at = group.unlock?.at;
-  const title =
-    kind === "none"
-      ? "Not locked"
-      : unlocked
-        ? at
-          ? `Unlocked until ${duration(at)}`
-          : "Unlocked"
-        : phase === "waiting"
-          ? `Unlocking · opens ${at ? new Date(at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "later"}`
-          : phase === "confirmationDue"
-            ? "Unlock needs today's confirmation"
-            : phase === "cancelled"
-              ? "Unlock request lapsed"
-              : "Locked";
-  const detail =
-    kind === "none"
-      ? "Any change saves immediately."
-      : unlocked
-        ? "You can loosen this group now. The lock returns when the window closes."
-        : `Stricter changes (more sites, longer hours, a stronger lock) save right away. Loosening it needs: ${policyName(kind).toLowerCase()}.`;
-  const Icon = unlocked ? LockOpen : LockKey;
-  return (
-    <div className="lock-card">
-      <Icon size={20} weight="bold" aria-hidden="true" />
-      <div>
-        <strong>{title}</strong>
-        <p>{detail}</p>
-      </div>
-      {!unlocked && (
-        <button type="button" disabled={busy || !canSave} onClick={onUnlock}>
-          {phase === "idle" || phase === "cancelled"
-            ? "Start unlock…"
-            : "Continue unlock…"}
-        </button>
-      )}
-      {onCancelUnlock &&
-        kind !== "none" &&
-        ["waiting", "confirmationDue", "unlocked"].includes(
-          group.unlock?.phase ?? "",
-        ) && (
-          <button type="button" disabled={busy} onClick={onCancelUnlock}>
-            {group.unlock?.phase === "unlocked"
-              ? "Re-lock now"
-              : "Abandon unlock"}
-          </button>
-        )}
-    </div>
-  );
-}
-
-function Section({
-  title,
-  subtitle,
-  children,
-}: {
-  title: string;
-  subtitle: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <section className="editor-section">
-      <header>
-        <h3>{title}</h3>
-        <p>{subtitle}</p>
-      </header>
-      {children}
-    </section>
-  );
-}
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 export function GroupEditor({
   group,
@@ -360,16 +67,15 @@ export function GroupEditor({
   onPick,
   onUnlock,
   onDelete,
-  onAccess,
-  onResume,
   onCancelUnlock,
+  onAccess,
   onClassify,
   details = false,
   otherTargets = false,
   websiteSupport,
 }: {
   group: Group;
-  /** Latest host state for this group (status, pause, unlock), separate from the draft. */
+  /** Latest host state for this group (status, unlock), separate from the draft. */
   live?: Group;
   isNew: boolean;
   canSave: boolean;
@@ -381,9 +87,12 @@ export function GroupEditor({
   onPick(): Promise<Reply | null>;
   onUnlock(): void;
   onDelete?: () => Promise<void>;
-  onAccess?: () => void;
-  onResume?: () => void;
   onCancelUnlock?: () => void;
+  /**
+   * Opens the access dialog. Offered here only while the group is not
+   * blocking (asking ahead of a block); a blocking group's row offers it.
+   */
+  onAccess?: () => void;
   /** Classifies websites on the device; nothing is saved until the group is. */
   onClassify?: (domains: string[]) => Promise<DomainCategory[] | null>;
   /** The host takes mode, categories, budgets and lock windows (`groupDetails`). */
@@ -392,10 +101,17 @@ export function GroupEditor({
   otherTargets?: boolean;
   websiteSupport: boolean;
 }) {
+  const compact = useCompact();
   const [draft, setDraft] = useState(() =>
     details ? withGroupDetails(group, otherTargets) : group,
   );
-  const detailsProblem = details ? groupDetailsProblem(draft) : "";
+  // Raw text while typing; turned into lists only when saved.
+  const [domains, setDomains] = useState(group.domains.join("\n"));
+  const [identifiers, setIdentifiers] = useState(() => ({
+    apps: "",
+    paths: group.otherTargets?.windowsPaths.join("\n") ?? "",
+    publishers: group.otherTargets?.windowsPublishers.join("\n") ?? "",
+  }));
   const domainList = () => [
     ...new Set(domains.split(/[\s,]+/).filter(Boolean)),
   ];
@@ -407,38 +123,612 @@ export function GroupEditor({
         .filter(Boolean),
     ),
   ];
-  // Raw text while typing; turned into lists only when saved.
-  const [identifiers, setIdentifiers] = useState(() => ({
-    apps: "",
-    paths: group.otherTargets?.windowsPaths.join("\n") ?? "",
-    publishers: group.otherTargets?.windowsPublishers.join("\n") ?? "",
-  }));
+  /** A time range's form is open and not yet applied. */
+  const [rangeOpen, setRangeOpen] = useState(false);
+  const issue: EditorIssue | null = rangeOpen
+    ? {
+        section: "when",
+        message: "Finish the time range you are editing: Done or Cancel.",
+      }
+    : groupEditorIssue(draft, details);
   const current = live ?? group;
-  const [domains, setDomains] = useState(group.domains.join("\n"));
+  const lockGroup = { ...current, canEdit: current.canEdit || group.canEdit };
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [open, setOpen] = useState<Set<EditorSection>>(
+    () => new Set(isNew ? ["what"] : []),
+  );
+  const toggle = (s: EditorSection, force?: boolean) =>
+    setOpen((old) => {
+      const next = new Set(old);
+      if (force ?? !next.has(s)) next.add(s);
+      else next.delete(s);
+      return next;
+    });
   const patch = (value: Partial<Group>) =>
     setDraft((d) => ({ ...d, ...value }));
   const setSlots = (slots: Slot[]) =>
     patch({ schedule: { ...draft.schedule, slots } });
+  const temporary = (value: Partial<Group["temporaryPolicy"]>) =>
+    patch({ temporaryPolicy: { ...draft.temporaryPolicy, ...value } });
+  const changePolicy = (value: Partial<Group["changePolicy"]>) =>
+    patch({ changePolicy: { ...draft.changePolicy, ...value } });
   const warning = policyWarning(draft);
-  const slotPatch = (id: string, value: Partial<Slot>) =>
-    setSlots(
-      draft.schedule.slots.map((s) => (s.id === id ? { ...s, ...value } : s)),
-    );
-  const minutes = weeklyMinutes(draft.schedule.slots);
-  const windows = draft.schedule.slots.length;
+  // Ask before discarding only when something was really changed.
+  const [opened] = useState(() =>
+    JSON.stringify({ draft, domains, identifiers }),
+  );
+  const dirty = JSON.stringify({ draft, domains, identifiers }) !== opened;
+  const blocked = weeklyMinutes(draft.schedule.slots);
+  const blockedHours =
+    Math.round(
+      ((draft.schedule.mode === "allow" ? 7 * 1440 - blocked : blocked) / 60) *
+        10,
+    ) / 10;
+  const ranges = mergeRanges(draft.schedule.slots).length;
+  const t = draft.temporaryPolicy;
+  const summaries: Record<EditorSection, string> = {
+    what: [
+      draft.enabled ? "" : "Off",
+      plural(domainList().length, "website"),
+      draft.applicationSummary ?? plural(draft.applications.length, "app"),
+    ]
+      .filter(Boolean)
+      .join(" · "),
+    when: `${plural(ranges, draft.schedule.mode === "allow" ? "allowed range" : "range")} · blocks ${blockedHours} h a week`,
+    lock: isNew
+      ? policyName(draft.changePolicy.kind)
+      : `${lockState(lockGroup).title} · ${policyName(draft.changePolicy.kind)}`,
+    access: t.allowed
+      ? [
+          `Up to ${minutesText(t.maximumMinutes)}`,
+          waitMinutes(t) ? `${minutesText(waitMinutes(t))} wait` : "",
+          `${t.words}-word passage`,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "Off",
+  };
+  const section = (id: EditorSection, children: React.ReactNode) => (
+    <Section
+      title={sectionTitles[id]}
+      summary={summaries[id]}
+      collapsible={compact}
+      open={open.has(id)}
+      onToggle={() => toggle(id)}
+    >
+      {children}
+    </Section>
+  );
+  const readOnly = !canSave || busy;
+
+  const what = (
+    <fieldset disabled={readOnly}>
+      <label>
+        Name
+        <input
+          maxLength={120}
+          value={draft.name}
+          placeholder="Blocking Group name"
+          onChange={(e) => patch({ name: e.target.value })}
+        />
+      </label>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={draft.enabled}
+          onChange={(e) => patch({ enabled: e.target.checked })}
+        />
+        <span>
+          On
+          <small>
+            While off it blocks nothing by itself. A Retreat or Lockdown can
+            still hold it.
+          </small>
+        </span>
+      </label>
+      {details && (
+        <label>
+          Blocks
+          <select
+            value={draft.mode}
+            onChange={(e) => patch({ mode: e.target.value as Group["mode"] })}
+          >
+            <option value="block">The apps and websites below</option>
+            <option value="allowOnly">
+              Everything except the apps and websites below
+            </option>
+          </select>
+        </label>
+      )}
+      <label>
+        Website domains
+        <textarea
+          disabled={!websiteSupport}
+          rows={4}
+          value={domains}
+          onChange={(e) => setDomains(e.target.value)}
+          placeholder="example.com"
+          spellCheck={false}
+          autoCapitalize="none"
+        />
+        <small>
+          {websiteSupport
+            ? "One per line. Your device checks each one when you save."
+            : "This device cannot block websites yet. Applications below are blocked."}
+        </small>
+      </label>
+      {details && websiteSupport && (
+        <fieldset className="category-grid">
+          <legend>Website categories</legend>
+          <small>
+            A website is blocked only while its category is on. Sites you add
+            count as Other until they are classified.
+          </small>
+          {websiteCategories.map((c) => (
+            <label className="check" key={c}>
+              <input
+                type="checkbox"
+                checked={draft.categories?.includes(c) ?? false}
+                onChange={(e) =>
+                  patch({
+                    categories: e.target.checked
+                      ? [...(draft.categories ?? []), c]
+                      : (draft.categories ?? []).filter((v) => v !== c),
+                  })
+                }
+              />
+              {categoryLabels[c]}
+            </label>
+          ))}
+          {onClassify && (
+            <button
+              type="button"
+              disabled={busy || !domainList().length}
+              onClick={async () => {
+                const found = await onClassify(domainList());
+                if (found)
+                  patch({
+                    domainCategories: found,
+                    categories: [
+                      ...new Set([
+                        ...(draft.categories ?? []),
+                        ...found.map((f) => f.category),
+                      ]),
+                    ],
+                  });
+              }}
+            >
+              Classify websites automatically
+            </button>
+          )}
+        </fieldset>
+      )}
+      <div className="list-row">
+        <span>
+          {draft.applicationSummary ??
+            plural(draft.applications.length, "application")}
+        </span>
+        {canPick && (
+          <button
+            type="button"
+            onClick={async () => {
+              const reply = await onPick();
+              if (reply?.applications)
+                patch({
+                  // A picker that opened on the current selection (iPhone)
+                  // returns the whole list; one that shows only what was
+                  // just chosen (Mac, Windows) adds to it.
+                  applications: reply.replaces
+                    ? reply.applications
+                    : [
+                        ...new Set([
+                          ...draft.applications,
+                          ...reply.applications,
+                        ]),
+                      ],
+                  applicationSummary: reply.applicationSummary,
+                  selectionToken: reply.selectionToken,
+                });
+            }}
+          >
+            Choose applications
+          </button>
+        )}
+      </div>
+      {draft.applications.map((a) => (
+        <div className="list-row" key={a}>
+          <p className="path">{a}</p>
+          <button
+            type="button"
+            aria-label={`Remove ${a}`}
+            onClick={() =>
+              patch({
+                applications: draft.applications.filter((v) => v !== a),
+              })
+            }
+          >
+            Remove
+          </button>
+        </div>
+      ))}
+      {details && draft.otherTargets && (
+        <details className="exact-times">
+          <summary>Identifiers & other platforms</summary>
+          {(
+            [
+              ["apps", "Add Mac bundle identifiers"],
+              ["paths", "Windows executable paths"],
+              ["publishers", "Windows publisher rules"],
+            ] as const
+          ).map(([key, label]) => (
+            <label key={key}>
+              {label}
+              <textarea
+                rows={3}
+                spellCheck={false}
+                autoCapitalize="none"
+                value={identifiers[key]}
+                onChange={(e) =>
+                  setIdentifiers((v) => ({ ...v, [key]: e.target.value }))
+                }
+              />
+            </label>
+          ))}
+          <small>One per line. Each device enforces only its own kind.</small>
+        </details>
+      )}
+    </fieldset>
+  );
+
+  const ranges_ = (
+    <ScheduleRanges
+      slots={draft.schedule.slots}
+      mode={draft.schedule.mode}
+      disabled={readOnly}
+      onChange={setSlots}
+      onEditing={setRangeOpen}
+    />
+  );
+  const when = (
+    <fieldset disabled={readOnly}>
+      <div className="segmented" role="group" aria-label="The schedule lists">
+        {(
+          [
+            ["block", "Blocked times"],
+            ["allow", "Allowed times"],
+          ] as const
+        ).map(([mode, label]) => (
+          <button
+            key={mode}
+            type="button"
+            aria-pressed={draft.schedule.mode === mode}
+            disabled={rangeOpen}
+            onClick={() =>
+              mode !== draft.schedule.mode &&
+              // The exact complement, so switching never rounds.
+              patch({ schedule: { mode, slots: invert(draft.schedule.slots) } })
+            }
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {compact ? (
+        ranges_
+      ) : (
+        <>
+          <SchedulePainter
+            slots={draft.schedule.slots}
+            mode={draft.schedule.mode}
+            onChange={setSlots}
+          />
+          <details className="exact-times">
+            <summary>Exact times · {plural(ranges, "range")}</summary>
+            {ranges_}
+          </details>
+        </>
+      )}
+      <small>
+        Times are this device’s local time. Lockdowns override allowed times.
+      </small>
+      {details && (
+        <fieldset className="limits">
+          <legend>Usage limits</legend>
+          <small>
+            Outside its blocked times, this group can also block once a daily or
+            weekly amount of use is spent.
+          </small>
+          {(
+            [
+              ["dailyMinutes", "Daily limit", 1440, 30],
+              ["weeklyMinutes", "Weekly limit", 10080, 300],
+            ] as const
+          ).map(([key, label, max, initial]) => {
+            const value = draft.budget?.[key] ?? null;
+            return (
+              <div key={key}>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={value !== null}
+                    onChange={(e) =>
+                      patch({
+                        budget: {
+                          ...draft.budget,
+                          [key]: e.target.checked ? initial : null,
+                        },
+                      })
+                    }
+                  />
+                  {label}
+                </label>
+                {value !== null && (
+                  <NumberField
+                    free
+                    label={`${label} (minutes)`}
+                    value={value}
+                    min={1}
+                    max={max}
+                    onChange={(n) =>
+                      patch({ budget: { ...draft.budget, [key]: n } })
+                    }
+                  />
+                )}
+              </div>
+            );
+          })}
+        </fieldset>
+      )}
+    </fieldset>
+  );
+
+  const lock = (
+    <>
+      {!isNew && (
+        <LockCard
+          group={lockGroup}
+          busy={busy}
+          canSave={canSave}
+          onUnlock={onUnlock}
+          onCancelUnlock={onCancelUnlock}
+        />
+      )}
+      <fieldset disabled={readOnly}>
+        <label>
+          What unlocking takes
+          <select
+            value={draft.changePolicy.kind}
+            onChange={(e) => {
+              const kind = e.target.value as Group["changePolicy"]["kind"];
+              changePolicy({
+                kind,
+                // A wait of 0 days is not a wait: start from one.
+                delayDays:
+                  (kind === "delay" || kind === "checkpoints") &&
+                  !(draft.changePolicy.delayDays >= 1)
+                    ? 1
+                    : draft.changePolicy.delayDays,
+              });
+            }}
+          >
+            {group.changePolicy.kind === "inherited" && (
+              <option value="inherited">{policyName("inherited")}</option>
+            )}
+            <option value="none">{policyName("none")}</option>
+            <option value="passage">{policyName("passage")}</option>
+            <option value="delay">{policyName("delay")}</option>
+            <option value="checkpoints">{policyName("checkpoints")}</option>
+          </select>
+          <small>
+            The lock covers loosening this group, turning it off and deleting
+            it. Stricter changes never need it.
+          </small>
+        </label>
+        {["delay", "checkpoints"].includes(draft.changePolicy.kind) && (
+          <NumberField
+            free
+            label="Unlock wait (days)"
+            value={draft.changePolicy.delayDays}
+            min={1}
+            max={365}
+            onChange={(delayDays) => changePolicy({ delayDays })}
+          />
+        )}
+        {draft.changePolicy.kind !== "none" && (
+          <NumberField
+            free
+            label="Unlock passage (words)"
+            value={draft.changePolicy.words}
+            min={20}
+            max={300}
+            onChange={(words) => changePolicy({ words })}
+          />
+        )}
+        {details &&
+          !["none", "inherited"].includes(draft.changePolicy.kind) && (
+            <NumberField
+              free
+              label="Stays unlocked for (hours)"
+              value={draft.changePolicy.editWindowHours ?? 24}
+              min={1}
+              max={72}
+              onChange={(editWindowHours) => changePolicy({ editWindowHours })}
+            />
+          )}
+        {details && draft.changePolicy.kind === "checkpoints" && (
+          <NumberField
+            free
+            label="Checkpoint window (hours)"
+            value={draft.changePolicy.confirmationWindowHours ?? 24}
+            min={1}
+            max={48}
+            onChange={(confirmationWindowHours) =>
+              changePolicy({ confirmationWindowHours })
+            }
+          />
+        )}
+      </fieldset>
+      {onDelete && (
+        <div className="delete-row">
+          {confirmDelete ? (
+            <>
+              <span>Delete this group for good?</span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setConfirmDelete(false)}
+              >
+                Keep it
+              </button>
+              <button
+                type="button"
+                className="danger"
+                disabled={busy || !canSave}
+                onClick={() => void onDelete()}
+              >
+                Confirm delete
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="danger"
+              disabled={busy || !canSave}
+              onClick={() => setConfirmDelete(true)}
+            >
+              Delete group
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
+
+  const ahead =
+    !isNew &&
+    !!onAccess &&
+    current.enabled &&
+    current.temporaryPolicy.allowed &&
+    !accessOffer(current);
+  const access = (
+    <>
+      {ahead && (
+        <div className="list-row access-ahead" data-access-ahead>
+          <span>
+            {offeredDurations(current.temporaryPolicy).length
+              ? "Not blocking right now. You can still ask ahead of the next block."
+              : `No temporary access right now.${current.temporaryPolicy.unavailableReason ? ` ${current.temporaryPolicy.unavailableReason}` : ""}`}
+          </span>
+          <button
+            type="button"
+            disabled={busy || !offeredDurations(current.temporaryPolicy).length}
+            onClick={onAccess}
+          >
+            Temporary access…
+          </button>
+        </div>
+      )}
+      <fieldset disabled={readOnly}>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={t.allowed}
+            onChange={(e) => temporary({ allowed: e.target.checked })}
+          />
+          <span>
+            Allow temporary access
+            <small>
+              A short, timed break from this group, after a typed passage.
+              Blocking resumes on its own. It never unlocks the group.
+            </small>
+          </span>
+        </label>
+        {t.allowed && (
+          <>
+            <NumberField
+              free
+              label="Maximum temporary access (minutes)"
+              value={t.maximumMinutes}
+              min={temporaryMaximumRange.min}
+              max={temporaryMaximumRange.max}
+              hint={
+                Number.isInteger(t.maximumMinutes) && t.maximumMinutes >= 60
+                  ? minutesText(t.maximumMinutes)
+                  : undefined
+              }
+              onChange={(maximumMinutes) => temporary({ maximumMinutes })}
+            />
+            <NumberField
+              free
+              label="Wait before access opens (minutes)"
+              value={t.waitMinutes ?? 0}
+              min={0}
+              max={1440}
+              onChange={(minutes) => temporary({ waitMinutes: minutes })}
+            />
+            <small className="field-note" data-wait-note>
+              {waitMinutes(t)
+                ? accessTimingDescription(t)
+                : "No wait: access opens as soon as the passage is accepted. 0 means no wait."}
+              {!current.canEdit &&
+                " A longer wait can be saved now; a shorter one needs this group unlocked first."}
+            </small>
+            <NumberField
+              free
+              label="Access passage (words)"
+              value={t.words}
+              min={20}
+              max={300}
+              onChange={(words) => temporary({ words })}
+            />
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={t.resetDays !== null}
+                onChange={(e) =>
+                  temporary({ resetDays: e.target.checked ? 7 : null })
+                }
+              />
+              Make the passage longer with each use
+            </label>
+            {t.resetDays !== null && (
+              <>
+                <NumberField
+                  free
+                  label="Back to the base length after (days)"
+                  value={t.resetDays}
+                  min={1}
+                  max={365}
+                  onChange={(resetDays) => temporary({ resetDays })}
+                />
+                <small>
+                  Each use adds the base length again (1×, 2×, 3×…) until this
+                  many days pass. Your device works out the current length.
+                </small>
+              </>
+            )}
+          </>
+        )}
+        {warning && <div className="banner warning">{warning}</div>}
+      </fieldset>
+    </>
+  );
+
   return (
     <Modal
-      title={isNew ? "New blocking group" : "Edit blocking group"}
+      title={isNew ? "New Blocking Group" : "Edit Blocking Group"}
       onClose={onClose}
       busy={busy}
       wide
+      dirty={dirty}
+      discard="Discard your changes to this group?"
     >
       <form
         className="editor"
+        noValidate
         onSubmit={(e) => {
           e.preventDefault();
-          if (detailsProblem) return;
+          if (issue) return;
           void onSave({
             ...draft,
             name: draft.name.trim(),
@@ -461,10 +751,6 @@ export function GroupEditor({
         }}
       >
         <div className="dialog-content">
-          <p className="editor-intro">
-            Choose what to block, when to allow access, and how changes are
-            protected.
-          </p>
           {error && (
             <div className="banner error" role="alert">
               {error}
@@ -472,674 +758,33 @@ export function GroupEditor({
           )}
           {!canSave && (
             <div className="banner">
-              Read-only: this host has not connected group editing.
+              This device cannot change groups. You can look, but not save.
             </div>
           )}
-          {!isNew && (
-            <LockCard
-              group={{ ...current, canEdit: current.canEdit || group.canEdit }}
-              busy={busy}
-              canSave={canSave}
-              onUnlock={onUnlock}
-              onCancelUnlock={onCancelUnlock}
-            />
-          )}
-
-          <fieldset disabled={!canSave || busy}>
-            <Section
-              title="Identity & behavior"
-              subtitle="Name this group and choose whether it is on."
-            >
-              <label>
-                Name
-                <input
-                  required
-                  maxLength={120}
-                  value={draft.name}
-                  placeholder="Blocking group name"
-                  onChange={(e) => patch({ name: e.target.value })}
-                />
-              </label>
-              <label className="check">
-                <input
-                  type="checkbox"
-                  checked={draft.enabled}
-                  onChange={(e) => patch({ enabled: e.target.checked })}
-                />
-                Enabled
-              </label>
-              {details && (
-                <label>
-                  Enforcement
-                  <select
-                    value={draft.mode}
-                    onChange={(e) =>
-                      patch({ mode: e.target.value as Group["mode"] })
-                    }
-                  >
-                    <option value="block">Block selected apps & sites</option>
-                    <option value="allowOnly">
-                      Allow only selected apps & sites
-                    </option>
-                  </select>
-                  {draft.mode === "allowOnly" && (
-                    <small>
-                      While this group blocks, everything except its targets is
-                      blocked.
-                    </small>
-                  )}
-                </label>
-              )}
-            </Section>
-          </fieldset>
-
-          <fieldset disabled={!canSave || busy}>
-            <Section
-              title="Websites & applications"
-              subtitle="What this group blocks on this device."
-            >
-              <label>
-                Website domains
-                <textarea
-                  disabled={!websiteSupport}
-                  rows={4}
-                  value={domains}
-                  onChange={(e) => setDomains(e.target.value)}
-                  placeholder="example.com"
-                  spellCheck={false}
-                  autoCapitalize="none"
-                />
-                <small>
-                  {websiteSupport
-                    ? "One domain per line. Your device validates supported targets before saving."
-                    : "Website filtering is not available in this backend yet. Application blocking is available below."}
-                </small>
-              </label>
-              {details && websiteSupport && (
-                <fieldset className="category-grid">
-                  <legend>Website categories</legend>
-                  <small>
-                    A website is blocked only while its category is on. Sites
-                    you add are filed under Other until classified.
-                  </small>
-                  {websiteCategories.map((c) => (
-                    <label className="check" key={c}>
-                      <input
-                        type="checkbox"
-                        checked={draft.categories?.includes(c) ?? false}
-                        onChange={(e) =>
-                          patch({
-                            categories: e.target.checked
-                              ? [...(draft.categories ?? []), c]
-                              : (draft.categories ?? []).filter((v) => v !== c),
-                          })
-                        }
-                      />
-                      {categoryLabels[c]}
-                    </label>
-                  ))}
-                  {onClassify && (
-                    <button
-                      type="button"
-                      disabled={busy || !domainList().length}
-                      onClick={async () => {
-                        const found = await onClassify(domainList());
-                        if (found)
-                          patch({
-                            domainCategories: found,
-                            categories: [
-                              ...new Set([
-                                ...(draft.categories ?? []),
-                                ...found.map((f) => f.category),
-                              ]),
-                            ],
-                          });
-                      }}
-                    >
-                      Classify websites automatically
-                    </button>
-                  )}
-                </fieldset>
-              )}
-              {details && draft.otherTargets && (
-                <details className="exact-times">
-                  <summary>Identifiers & other platforms</summary>
-                  {(
-                    [
-                      ["apps", "Add Mac bundle identifiers"],
-                      ["paths", "Windows executable paths"],
-                      ["publishers", "Windows publisher rules"],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <label key={key}>
-                      {label}
-                      <textarea
-                        rows={3}
-                        spellCheck={false}
-                        autoCapitalize="none"
-                        value={identifiers[key]}
-                        onChange={(e) =>
-                          setIdentifiers((v) => ({
-                            ...v,
-                            [key]: e.target.value,
-                          }))
-                        }
-                      />
-                    </label>
-                  ))}
-                  <small>
-                    One per line. Each device enforces only its own kind.
-                  </small>
-                </details>
-              )}
-              <div className="list-row">
-                <span>
-                  {draft.applicationSummary ??
-                    `${draft.applications.length} selected applications`}
-                </span>
-                <button
-                  type="button"
-                  disabled={!canPick}
-                  onClick={async () => {
-                    const reply = await onPick();
-                    if (reply?.applications)
-                      patch({
-                        applications: reply.applications,
-                        applicationSummary: reply.applicationSummary,
-                        selectionToken: reply.selectionToken,
-                      });
-                  }}
-                >
-                  Choose applications
-                </button>
-              </div>
-              {draft.applications.map((a) => (
-                <div className="list-row" key={a}>
-                  <p className="path">{a}</p>
-                  <button
-                    type="button"
-                    aria-label={`Remove ${a}`}
-                    onClick={() =>
-                      patch({
-                        applications: draft.applications.filter((v) => v !== a),
-                      })
-                    }
-                  >
-                    Remove
-                  </button>
-                </div>
-              ))}
-            </Section>
-          </fieldset>
-
-          <fieldset disabled={!canSave || busy}>
-            <Section
-              title="Schedule"
-              subtitle={`${draft.schedule.mode === "allow" ? "Allowance" : "Blocking"} windows · ${windows} ${windows === 1 ? "window" : "windows"} · ${Math.round((minutes / 60) * 10) / 10} hours / week`}
-            >
-              <SchedulePainter
-                slots={draft.schedule.slots}
-                mode={draft.schedule.mode}
-                onChange={setSlots}
-                onMode={(mode) =>
-                  mode !== draft.schedule.mode &&
-                  patch({
-                    schedule: { mode, slots: invert(draft.schedule.slots) },
-                  })
-                }
-              />
-              <details className="exact-times">
-                <summary>
-                  Exact times · {windows} {windows === 1 ? "window" : "windows"}
-                </summary>
-                <p>
-                  All times use this device’s local timezone. Overnight windows
-                  carry into the following day. Lockdowns override allowance
-                  windows.
-                </p>
-                {draft.schedule.slots.map((s) => (
-                  <div className="window-editor" key={s.id}>
-                    <div className="weekdays">
-                      {days.map((d) => (
-                        <label key={d.id}>
-                          <input
-                            type="checkbox"
-                            checked={s.weekdays.includes(d.id)}
-                            onChange={(e) =>
-                              slotPatch(s.id, {
-                                weekdays: e.target.checked
-                                  ? [...s.weekdays, d.id]
-                                  : s.weekdays.filter((v) => v !== d.id),
-                              })
-                            }
-                          />
-                          {d.name}
-                        </label>
-                      ))}
-                    </div>
-                    <div className="time-row">
-                      <label>
-                        From
-                        <input
-                          type="time"
-                          value={clock(s.startMinutes)}
-                          onChange={(e) => {
-                            const [h, m] = e.target.value
-                              .split(":")
-                              .map(Number);
-                            if (Number.isFinite(h + m))
-                              slotPatch(s.id, { startMinutes: h * 60 + m });
-                          }}
-                          required
-                        />
-                      </label>
-                      <label>
-                        Until
-                        <input
-                          type="time"
-                          value={
-                            s.endMinutes === 1440
-                              ? "00:00"
-                              : clock(s.endMinutes)
-                          }
-                          onChange={(e) => {
-                            const [h, m] = e.target.value
-                              .split(":")
-                              .map(Number);
-                            if (Number.isFinite(h + m))
-                              slotPatch(s.id, { endMinutes: h * 60 + m });
-                          }}
-                          required
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        aria-label={`Remove window ${clock(s.startMinutes)} to ${clock(s.endMinutes)}`}
-                        onClick={() =>
-                          setSlots(
-                            draft.schedule.slots.filter((v) => v.id !== s.id),
-                          )
-                        }
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  </div>
-                ))}
-                <button
-                  type="button"
-                  onClick={() =>
-                    setSlots([
-                      ...draft.schedule.slots,
-                      {
-                        id: crypto.randomUUID(),
-                        weekdays: [2, 3, 4, 5, 6],
-                        startMinutes: 9 * 60,
-                        endMinutes: 17 * 60,
-                      },
-                    ])
-                  }
-                >
-                  Add window
-                </button>
-              </details>
-            </Section>
-          </fieldset>
-
-          {!isNew && current.enabled && (onAccess || onResume) && (
-            <Section
-              title="Temporary access"
-              subtitle="Pause this group for a set time. Blocking resumes automatically, even if Holdfast is closed."
-            >
-              {current.accessOpensAt && !current.suspendedUntil && (
-                <div className="list-row access-pending" data-access-pending>
-                  <span>
-                    <strong>
-                      Access opens at {duration(current.accessOpensAt)}
-                    </strong>
-                    <small>Still blocking until then.</small>
-                  </span>
-                  {onResume && (
-                    <button type="button" disabled={busy} onClick={onResume}>
-                      Cancel request
-                    </button>
-                  )}
-                </div>
-              )}
-              {current.suspendedUntil && (
-                <div className="list-row">
-                  <span>
-                    <strong>
-                      Paused until {duration(current.suspendedUntil)}
-                    </strong>
-                  </span>
-                  {onResume && (
-                    <button type="button" disabled={busy} onClick={onResume}>
-                      Resume now
-                    </button>
-                  )}
-                </div>
-              )}
-              {current.lockdownUntil ? (
-                <p>
-                  A lockdown holds this group until{" "}
-                  {duration(current.lockdownUntil)}. It overrides temporary
-                  access.
-                </p>
-              ) : !current.temporaryPolicy.allowed ? (
-                <p>
-                  Temporary access is off for this group. Allowing it is a
-                  loosening change and follows the change protection below.
-                </p>
-              ) : (
-                onAccess && (
-                  <div>
-                    <button
-                      type="button"
-                      className="danger"
-                      disabled={busy}
-                      onClick={onAccess}
-                    >
-                      {current.suspendedUntil || current.accessOpensAt
-                        ? "Extend pause…"
-                        : "Disable temporarily…"}
-                    </button>
-                    <small>
-                      {temporaryPassageDescription(current)} Up to{" "}
-                      {current.temporaryPolicy.maximumMinutes / 60} hour(s).
-                    </small>
-                  </div>
-                )
-              )}
-            </Section>
-          )}
-
-          {details && (
-            <fieldset disabled={!canSave || busy}>
-              <Section
-                title="Usage limits"
-                subtitle="Outside its blocking windows, this group can also stop once a daily or weekly amount of use is spent."
-              >
-                {(
-                  [
-                    ["dailyMinutes", "Daily limit (minutes)", 1440, 30],
-                    ["weeklyMinutes", "Weekly limit (minutes)", 10080, 300],
-                  ] as const
-                ).map(([key, label, max, initial]) => {
-                  const value = draft.budget?.[key] ?? null;
-                  return (
-                    <div key={key}>
-                      <label className="check">
-                        <input
-                          type="checkbox"
-                          checked={value !== null}
-                          onChange={(e) =>
-                            patch({
-                              budget: {
-                                ...draft.budget,
-                                [key]: e.target.checked ? initial : null,
-                              },
-                            })
-                          }
-                        />
-                        {key === "dailyMinutes"
-                          ? "Daily limit"
-                          : "Weekly limit"}
-                      </label>
-                      {value !== null && (
-                        <NumberField
-                          label={label}
-                          value={value}
-                          min={1}
-                          max={max}
-                          onChange={(n) =>
-                            patch({ budget: { ...draft.budget, [key]: n } })
-                          }
-                        />
-                      )}
-                    </div>
-                  );
-                })}
-              </Section>
-            </fieldset>
-          )}
-
-          <fieldset disabled={!canSave || busy}>
-            <Section
-              title="Change protection"
-              subtitle="Protects permanent edits, disabling, and deletion. Equivalent or stronger restrictions save without unlocking."
-            >
-              <label>
-                Change policy
-                <select
-                  value={draft.changePolicy.kind}
-                  onChange={(e) =>
-                    patch({
-                      changePolicy: {
-                        ...draft.changePolicy,
-                        kind: e.target.value as Group["changePolicy"]["kind"],
-                      },
-                    })
-                  }
-                >
-                  {group.changePolicy.kind === "inherited" && (
-                    <option value="inherited">
-                      Use existing app-default policy
-                    </option>
-                  )}
-                  <option value="none">No confirmation</option>
-                  <option value="passage">Type a passage</option>
-                  <option value="delay">Type a passage, then wait</option>
-                  <option value="checkpoints">Repeated confirmations</option>
-                </select>
-              </label>
-              {["delay", "checkpoints"].includes(draft.changePolicy.kind) && (
-                <NumberField
-                  label="Unlock wait (days)"
-                  value={draft.changePolicy.delayDays}
-                  min={1}
-                  max={365}
-                  onChange={(delayDays) =>
-                    patch({
-                      changePolicy: { ...draft.changePolicy, delayDays },
-                    })
-                  }
-                />
-              )}
-              {draft.changePolicy.kind !== "none" && (
-                <NumberField
-                  label="Confirmation passage (words)"
-                  value={draft.changePolicy.words}
-                  min={20}
-                  max={300}
-                  onChange={(words) =>
-                    patch({ changePolicy: { ...draft.changePolicy, words } })
-                  }
-                />
-              )}
-              {details &&
-                !["none", "inherited"].includes(draft.changePolicy.kind) && (
-                  <NumberField
-                    label="Edit window after unlocking (hours)"
-                    value={draft.changePolicy.editWindowHours ?? 24}
-                    min={1}
-                    max={72}
-                    onChange={(editWindowHours) =>
-                      patch({
-                        changePolicy: {
-                          ...draft.changePolicy,
-                          editWindowHours,
-                        },
-                      })
-                    }
-                  />
-                )}
-              {details && draft.changePolicy.kind === "checkpoints" && (
-                <NumberField
-                  label="Checkpoint window (hours)"
-                  value={draft.changePolicy.confirmationWindowHours ?? 24}
-                  min={1}
-                  max={48}
-                  onChange={(confirmationWindowHours) =>
-                    patch({
-                      changePolicy: {
-                        ...draft.changePolicy,
-                        confirmationWindowHours,
-                      },
-                    })
-                  }
-                />
-              )}
-            </Section>
-          </fieldset>
-
-          <fieldset disabled={!canSave || busy}>
-            <Section
-              title="Temporary access policy"
-              subtitle="Controls timed exceptions only. It does not unlock editing; blocking resumes automatically."
-            >
-              <label className="check">
-                <input
-                  type="checkbox"
-                  checked={draft.temporaryPolicy.allowed}
-                  onChange={(e) =>
-                    patch({
-                      temporaryPolicy: {
-                        ...draft.temporaryPolicy,
-                        allowed: e.target.checked,
-                      },
-                    })
-                  }
-                />
-                Allow temporary access with a passage
-              </label>
-              {draft.temporaryPolicy.allowed && (
-                <>
-                  <NumberField
-                    label="Base access passage (words)"
-                    value={draft.temporaryPolicy.words}
-                    min={20}
-                    max={300}
-                    onChange={(words) =>
-                      patch({
-                        temporaryPolicy: { ...draft.temporaryPolicy, words },
-                      })
-                    }
-                  />
-                  <NumberField
-                    label="Maximum temporary access (hours)"
-                    value={draft.temporaryPolicy.maximumMinutes / 60}
-                    min={1}
-                    max={8}
-                    onChange={(h) =>
-                      patch({
-                        temporaryPolicy: {
-                          ...draft.temporaryPolicy,
-                          maximumMinutes: h * 60,
-                        },
-                      })
-                    }
-                  />
-                  <NumberField
-                    label="Wait before access opens (minutes)"
-                    value={waitMinutes(draft.temporaryPolicy)}
-                    min={0}
-                    max={1440}
-                    onChange={(minutes) =>
-                      patch({
-                        temporaryPolicy: {
-                          ...draft.temporaryPolicy,
-                          waitMinutes: Math.min(1440, Math.max(0, minutes)),
-                        },
-                      })
-                    }
-                  />
-                  <small className="field-note" data-wait-note>
-                    {waitMinutes(draft.temporaryPolicy)
-                      ? accessTimingDescription(draft.temporaryPolicy)
-                      : "No wait: access opens as soon as the passage is accepted. 0 means no wait."}
-                    {!current.canEdit &&
-                      " A longer wait can be saved now; a shorter one needs this group unlocked first."}
-                  </small>
-                  <label className="check">
-                    <input
-                      type="checkbox"
-                      checked={draft.temporaryPolicy.resetDays !== null}
-                      onChange={(e) =>
-                        patch({
-                          temporaryPolicy: {
-                            ...draft.temporaryPolicy,
-                            resetDays: e.target.checked ? 7 : null,
-                          },
-                        })
-                      }
-                    />
-                    Increase passage length with each use
-                  </label>
-                  {draft.temporaryPolicy.resetDays !== null && (
-                    <>
-                      <NumberField
-                        label="Reset backoff after (days)"
-                        value={draft.temporaryPolicy.resetDays}
-                        min={1}
-                        max={365}
-                        onChange={(resetDays) =>
-                          patch({
-                            temporaryPolicy: {
-                              ...draft.temporaryPolicy,
-                              resetDays,
-                            },
-                          })
-                        }
-                      />
-                      <small>
-                        1×, 2×, 3×, 4×… from the first successful use. Your
-                        device computes the final requirement.
-                      </small>
-                    </>
-                  )}
-                </>
-              )}
-              {warning && <div className="banner warning">{warning}</div>}
-            </Section>
-          </fieldset>
-          {detailsProblem && <small role="status">{detailsProblem}</small>}
+          {section("what", what)}
+          {section("when", when)}
+          {section("lock", lock)}
+          {section("access", access)}
         </div>
         <div className="dialog-actions">
-          <span className="action-note">
-            Baseline blocking group · independent targets
-          </span>
-          {onDelete &&
-            (confirmDelete ? (
-              <button
-                type="button"
-                className="danger"
-                disabled={busy || !canSave}
-                onClick={() => void onDelete()}
-              >
-                Confirm delete
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={busy || !canSave}
-                onClick={() => setConfirmDelete(true)}
-              >
-                Delete group
-              </button>
-            ))}
-          <button type="button" disabled={busy} onClick={onClose}>
-            Cancel
-          </button>
+          {issue && (
+            <p className="form-problem" role="status" data-editor-problem>
+              <span>{issue.message}</span>
+              {compact && !open.has(issue.section) && (
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() => toggle(issue.section, true)}
+                >
+                  Show
+                </button>
+              )}
+            </p>
+          )}
+          <CancelButton disabled={busy} />
           <button
             className="primary"
-            disabled={
-              !canSave ||
-              busy ||
-              !draft.name.trim() ||
-              !!detailsProblem ||
-              draft.schedule.slots.some((s) => s.weekdays.length === 0)
-            }
+            disabled={!canSave || busy || !!issue}
             type="submit"
           >
             {busy ? "Saving…" : "Save group"}

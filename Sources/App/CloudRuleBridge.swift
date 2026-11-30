@@ -84,21 +84,3 @@ enum CloudRuleBridge {
         return rule
     }
 }
-
-enum CloudTombstonePersistence {
-    private static let key = "cloud.rule-tombstones.v1"
-    private static var defaults: UserDefaults {
-        UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard
-    }
-
-    static func load() -> [CloudRuleTombstone] {
-        guard let data = defaults.data(forKey: key),
-              let values = try? JSONDecoder().decode([CloudRuleTombstone].self, from: data)
-        else { return [] }
-        return values
-    }
-
-    static func save(_ values: [CloudRuleTombstone]) {
-        defaults.set(try? JSONEncoder().encode(values), forKey: key)
-    }
-}

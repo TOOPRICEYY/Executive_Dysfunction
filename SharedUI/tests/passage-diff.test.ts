@@ -26,3 +26,11 @@ test("maximum backoff passage uses bounded comparison and keeps later words alig
     [{ text: "word100", kind: "missing" }],
   );
 });
+test("a strict passage counts capitals as differences", async () => {
+  const { passageDiff } = await import("../src/passage-diff.ts");
+  const loose = passageDiff("keep the promise", "Keep the Promise");
+  assert.ok(loose.every((t) => t.kind === "matched"));
+  const strict = passageDiff("keep the promise", "Keep the Promise", true);
+  assert.equal(strict.filter((t) => t.kind === "matched").length, 1);
+  assert.ok(strict.some((t) => t.kind === "incorrect"));
+});

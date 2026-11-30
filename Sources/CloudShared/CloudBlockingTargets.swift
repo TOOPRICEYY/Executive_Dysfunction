@@ -115,8 +115,15 @@ extension CloudBlockingGroup {
             owned.deviceLocalSelectionCount += source.deviceLocalSelectionCount
         }
         result.targets = owned
-        result.modificationPolicy = CloudRuleLockdownPreference.restrictiveMaximum(
-            [containerPolicy, modificationPolicy] + linked.map(\.modificationPolicy))
+        let policies = [containerPolicy, modificationPolicy] + linked.map(\.modificationPolicy)
+        result.modificationPolicy = CloudRuleLockdownPreference.restrictiveMaximum(policies)
+        // This result is stored. Folding an inherited ("App default") policy
+        // into a plain "none" here would erase the inheritance for good, so a
+        // group whose only lock comes from App default keeps inheriting it.
+        if result.modificationPolicy.severity == "none",
+           ([modificationPolicy] + linked.map(\.modificationPolicy)).contains(where: { $0.severity == "appDefault" }) {
+            result.modificationPolicy.severity = "appDefault"
+        }
         result.modifiedAt = max(modifiedAt, linked.map(\.modifiedAt).max() ?? .distantPast)
         // Keep IDs solely for importing device-local opaque tokens on devices
         // that have not opened the new version yet. They no longer own policy.

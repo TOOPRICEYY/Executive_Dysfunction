@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   appLockProblem,
-  groupDetailsProblem,
+  groupEditorIssue,
   lockdownLock,
   lockdownLockProblem,
   unlockView,
@@ -37,27 +37,48 @@ test("a group without details gets the native defaults, and sent ones are kept",
   assert.equal(kept.changePolicy.editWindowHours, 3);
 });
 
-test("group details outside the hosts' ranges are named before asking", () => {
+test("group details outside the hosts' ranges are named in their own section", () => {
   const g = withGroupDetails(group());
-  assert.equal(groupDetailsProblem(g), "");
+  const issue = (v: Group) => groupEditorIssue(v, true);
+  assert.equal(issue(g), null);
+  assert.deepEqual(issue({ ...g, categories: ["casino"] }), {
+    section: "what",
+    message: "Choose supported website categories.",
+  });
+  assert.equal(issue({ ...g, budget: { dailyMinutes: 0 } })?.section, "when");
   assert.match(
-    groupDetailsProblem({ ...g, categories: ["casino"] }),
-    /categories/,
-  );
-  assert.match(
-    groupDetailsProblem({ ...g, budget: { dailyMinutes: 0 } }),
+    issue({ ...g, budget: { dailyMinutes: 0 } })!.message,
     /daily limit/,
   );
   assert.match(
-    groupDetailsProblem({ ...g, budget: { weeklyMinutes: 10081 } }),
+    issue({ ...g, budget: { weeklyMinutes: 10081 } })!.message,
     /weekly limit/,
   );
-  assert.match(
-    groupDetailsProblem({
+  const window = issue({
+    ...g,
+    changePolicy: { ...g.changePolicy, editWindowHours: 73 },
+  });
+  assert.equal(window?.section, "lock");
+  assert.match(window!.message, /1 to 72 hours/);
+  // Without the capability the details are not checked (nor sent).
+  assert.equal(groupEditorIssue({ ...g, categories: ["casino"] }), null);
+  // Schedule and access problems land in theirs.
+  assert.equal(
+    issue({
       ...g,
-      changePolicy: { ...g.changePolicy, editWindowHours: 73 },
-    }),
-    /edit window/,
+      schedule: {
+        mode: "block",
+        slots: [{ id: "x", weekdays: [], startMinutes: 0, endMinutes: 60 }],
+      },
+    })?.section,
+    "when",
+  );
+  assert.equal(
+    issue({
+      ...g,
+      temporaryPolicy: { ...g.temporaryPolicy, allowed: true, words: 5 },
+    })?.section,
+    "access",
   );
 });
 

@@ -104,6 +104,16 @@ export interface TemporaryPolicy {
    * weakening the host refuses on a locked group.
    */
   waitMinutes?: number;
+  /**
+   * The minutes the host accepts for this group right now (its own list, the
+   * session maximum and what is already used or scheduled), 1–1440 each. The
+   * access dialog offers exactly these. Present but empty: nothing can be
+   * requested now. Absent (an older host): the UI falls back to its own list
+   * filtered by `maximumMinutes`; the host re-checks either way.
+   */
+  durations?: number[];
+  /** With an empty `durations`: why nothing can be requested now, in the host's words. */
+  unavailableReason?: string;
 }
 /** Host-evaluated "what is this group doing now" (GroupNowStatus on Apple). */
 export type NowState =
@@ -273,6 +283,11 @@ export interface Retreat {
   groupChoices?: { id: string; name: string }[];
   /** Progress of this running retreat's change policy (with `retreatChanges`). */
   unlock?: UnlockState;
+  /**
+   * Host-written note about this retreat right now, e.g. that it is still
+   * held past its shown end because the device clock is not yet confirmed.
+   */
+  detail?: string;
 }
 /** A whole retreat to save. Without `id` it is new. The host re-validates all of it. */
 export interface RetreatDraft {
@@ -424,12 +439,22 @@ export type Command =
 export interface Reply {
   snapshot?: Snapshot;
   applications?: string[];
+  /**
+   * With `applications`: they are the whole new list (a picker that opened on
+   * the current selection). Absent: they are added to the group's list.
+   */
+  replaces?: boolean;
   applicationSummary?: string;
   selectionToken?: string;
   message?: string;
   challenge?: Challenge;
   diagnostics?: DiagnosticsReport;
   classified?: DomainCategory[];
+  /**
+   * Set by the bridge, never by a host: names of groups left out of
+   * `snapshot` because they did not validate (see `readSnapshot`).
+   */
+  droppedGroups?: string[];
 }
 export interface Challenge {
   id: string;
@@ -437,6 +462,12 @@ export interface Challenge {
   passage: string;
   expiresAt: string;
   detail: string;
+  /**
+   * The passage must be typed exactly: capitals, punctuation and spacing all
+   * count (the Mac's Network Extension removal). Absent: case and extra
+   * whitespace do not matter.
+   */
+  strict?: boolean;
 }
 export function isChallenge(value: unknown): value is Challenge {
   if (!value || typeof value !== "object") return false;
@@ -449,7 +480,8 @@ export function isChallenge(value: unknown): value is Challenge {
     c.passage.length > 0 &&
     c.passage.length <= 400000 &&
     typeof c.expiresAt === "string" &&
-    Number.isFinite(Date.parse(c.expiresAt))
+    Number.isFinite(Date.parse(c.expiresAt)) &&
+    (c.strict === undefined || typeof c.strict === "boolean")
   );
 }
 export function isDiagnosticsReport(
@@ -493,6 +525,12 @@ export interface ReplyEnvelope {
   ok: boolean;
   result?: Reply;
   error?: string;
+  /**
+   * With `ok: false` to `submitChallenge`: the passage can no longer be used
+   * (expired, invalidated, or its action consumed something), so a new one
+   * must be requested. Absent: the same passage can be submitted again.
+   */
+  challengeEnded?: boolean;
 }
 
 const states = new Set(["active", "disabled", "error", "unknown"]);
@@ -549,6 +587,7 @@ export function isSnapshot(value: unknown): value is Snapshot {
         (r.changePolicy === undefined || isChangePolicy(r.changePolicy)) &&
         (r.groupIDs === undefined || strings(r.groupIDs)) &&
         (r.unlock === undefined || isUnlock(r.unlock)) &&
+        (r.detail === undefined || typeof r.detail === "string") &&
         (r.groupChoices === undefined ||
           (Array.isArray(r.groupChoices) &&
             r.groupChoices.every(
@@ -676,6 +715,30 @@ export function isSnapshot(value: unknown): value is Snapshot {
                 strings(v.groupNames),
             )))))
   );
+}
+/**
+ * A snapshot whose only problems are in individual groups: those groups are
+ * left out and named, so one bad value never blanks every screen. Anything
+ * wrong at the top level still rejects the whole snapshot.
+ */
+export function readSnapshot(
+  value: unknown,
+): { snapshot: Snapshot; dropped: string[] } | null {
+  if (isSnapshot(value)) return { snapshot: value, dropped: [] };
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Snapshot;
+  if (!Array.isArray(raw.groups)) return null;
+  const groups = raw.groups.filter(isGroup);
+  const candidate = { ...raw, groups };
+  if (!isSnapshot(candidate)) return null;
+  const dropped = (raw.groups as unknown[])
+    .filter((g) => !isGroup(g))
+    .map((g) =>
+      g && typeof g === "object" && typeof (g as Group).name === "string"
+        ? (g as Group).name
+        : "A group without a readable name",
+    );
+  return { snapshot: candidate, dropped };
 }
 const integer = (n: unknown, min: number, max: number) =>
   typeof n === "number" && Number.isInteger(n) && n >= min && n <= max;
@@ -866,6 +929,12 @@ function isTemporaryPolicy(t: unknown): t is TemporaryPolicy {
     integer(v.words, 20, 300) &&
     integer(v.maximumMinutes, 1, 1440) &&
     (v.resetDays === null || integer(v.resetDays, 1, 365)) &&
-    (v.waitMinutes === undefined || integer(v.waitMinutes, 0, 1440))
+    (v.waitMinutes === undefined || integer(v.waitMinutes, 0, 1440)) &&
+    (v.durations === undefined ||
+      (Array.isArray(v.durations) &&
+        v.durations.length <= 64 &&
+        v.durations.every((m) => integer(m, 1, 1440)))) &&
+    (v.unavailableReason === undefined ||
+      typeof v.unavailableReason === "string")
   );
 }
