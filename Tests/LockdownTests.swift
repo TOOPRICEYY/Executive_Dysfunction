@@ -911,3 +911,67 @@ extension LockdownTests {
         XCTAssertEqual(event.source, .emergencyDisable)
     }
 }
+
+final class ShieldBlockerNamingTests: XCTestCase {
+    private let work = UUID()
+    private let social = UUID()
+    private let news = UUID()
+    private let games = UUID()
+
+    func testStoreNamesParseToRuleAndReason() {
+        let window = UUID(), session = UUID()
+        XCTAssertEqual(ShieldBlockerNaming.parse(storeName: "ed.w.\(work.uuidString).\(window.uuidString)")?.ruleID, work)
+        XCTAssertEqual(ShieldBlockerNaming.parse(storeName: "ed.w.\(work.uuidString).\(window.uuidString)")?.reason, .schedule)
+        XCTAssertEqual(ShieldBlockerNaming.parse(storeName: "ed.u.\(social.uuidString)")?.reason, .usageLimit)
+        XCTAssertEqual(ShieldBlockerNaming.parse(storeName: "ed.l.\(session.uuidString).\(news.uuidString)")?.ruleID, news)
+        XCTAssertEqual(ShieldBlockerNaming.parse(storeName: "ed.l.\(session.uuidString).\(news.uuidString).current")?.reason, .lockdown)
+        XCTAssertNil(ShieldBlockerNaming.parse(storeName: "ed.guard"))
+        XCTAssertNil(ShieldBlockerNaming.parse(storeName: "ed.ub"))
+        XCTAssertNil(ShieldBlockerNaming.parse(storeName: "ed.x.\(work.uuidString)"))
+        XCTAssertNil(ShieldBlockerNaming.parse(storeName: "ed.w.not-a-uuid.x"))
+    }
+
+    func testCandidateStoresCoverWindowsUsageAndLockdowns() {
+        var rule = BlockingRule()
+        rule.id = work
+        let session = UUID()
+        let names = ShieldBlockerNaming.candidateStoreNames(rules: [rule], lockdowns: [(session, [social])])
+        XCTAssertEqual(names.count, rule.windows.count + 1 + 2)
+        XCTAssertTrue(names.contains("ed.u.\(work.uuidString)"))
+        XCTAssertTrue(names.contains("ed.l.\(session.uuidString).\(social.uuidString).current"))
+        XCTAssertTrue(names.allSatisfy { ShieldBlockerNaming.parse(storeName: $0) != nil })
+    }
+
+    func testOneGroupIsNamedPlainly() {
+        let blockers = ShieldBlockerNaming.blockers(
+            storeNames: ["ed.w.\(work.uuidString).\(UUID().uuidString)", "ed.w.\(work.uuidString).\(UUID().uuidString)"],
+            ruleNames: [work: "Work focus"]
+        )
+        XCTAssertEqual(ShieldBlockerNaming.lead(blockers), "Blocked by Work focus")
+    }
+
+    func testUsageLimitIsDistinguishedAndOutranksSchedule() {
+        let blockers = ShieldBlockerNaming.blockers(
+            storeNames: ["ed.w.\(work.uuidString).\(UUID().uuidString)",
+                         "ed.u.\(social.uuidString)", "ed.w.\(social.uuidString).\(UUID().uuidString)"],
+            ruleNames: [work: "Work focus", social: "Social"]
+        )
+        XCTAssertEqual(ShieldBlockerNaming.lead(blockers), "Blocked by Social · daily limit reached and Work focus")
+    }
+
+    func testMoreThanTwoGroupsAreCapped() {
+        let blockers = ShieldBlockerNaming.blockers(
+            reasons: [work: .schedule, social: .schedule, news: .lockdown, games: .schedule],
+            ruleNames: [work: "Work", social: "Social", news: "News", games: "Games"]
+        )
+        XCTAssertEqual(ShieldBlockerNaming.lead(blockers), "Blocked by Games, News · lockdown and 2 more")
+    }
+
+    func testNoBlockersGivesNoLeadAndUnknownNamesStayHonest() {
+        XCTAssertNil(ShieldBlockerNaming.lead([]))
+        let blockers = ShieldBlockerNaming.blockers(reasons: [work: .schedule], ruleNames: [:])
+        XCTAssertEqual(ShieldBlockerNaming.lead(blockers), "Blocked by a Holdfast group")
+        let long = ShieldBlockerNaming.blockers(reasons: [work: .schedule], ruleNames: [work: String(repeating: "x", count: 40)])
+        XCTAssertLessThanOrEqual(ShieldBlockerNaming.lead(long)!.count, "Blocked by ".count + 28)
+    }
+}

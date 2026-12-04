@@ -5,40 +5,52 @@ import UIKit
 
 final class ShieldConfigurationExtension: ShieldConfigurationDataSource {
     override func configuration(shielding application: Application) -> ShieldConfiguration {
-        shield(for: eligibleRuleIDs(for: application))
+        shield(for: eligibleRuleIDs(for: application),
+               item: .init(application: application.token))
     }
 
     override func configuration(
         shielding application: Application,
         in category: ActivityCategory
     ) -> ShieldConfiguration {
-        shield(for: eligibleRuleIDs(for: application, in: category))
+        shield(for: eligibleRuleIDs(for: application, in: category),
+               item: .init(application: application.token, category: category.token))
     }
 
     override func configuration(shielding webDomain: WebDomain) -> ShieldConfiguration {
-        shield(for: eligibleRuleIDs(for: webDomain))
+        shield(for: eligibleRuleIDs(for: webDomain),
+               item: .init(webDomain: webDomain.token))
     }
 
     override func configuration(
         shielding webDomain: WebDomain,
         in category: ActivityCategory
     ) -> ShieldConfiguration {
-        shield(for: eligibleRuleIDs(for: webDomain, in: category))
+        shield(for: eligibleRuleIDs(for: webDomain, in: category),
+               item: .init(webDomain: webDomain.token, category: category.token))
     }
 
-    private func shield(for eligibleRuleIDs: [UUID]) -> ShieldConfiguration {
+    private func shield(
+        for eligibleRuleIDs: [UUID],
+        item: ShieldTemporaryAccessCoordinator.ShieldedItem
+    ) -> ShieldConfiguration {
         let pendingRequest = ShieldTemporaryAccessCoordinator.loadPendingRequest(now: Date())
         let requestMatchesShield = pendingRequest.map {
             !Set($0.eligibleRuleIDs).isDisjoint(with: eligibleRuleIDs)
         } ?? false
 
-        let subtitle: String
+        var subtitle: String
         if requestMatchesShield {
             subtitle = "Open Holdfast and type the confirmation passage to continue."
         } else if eligibleRuleIDs.isEmpty {
             subtitle = "A focus schedule or usage limit is active. Open Holdfast to review the rule."
         } else {
             subtitle = "A focus rule is active. Temporary access is available after a confirmation passage."
+        }
+        // Which group is holding this, so access taken on one group that
+        // leaves this shielded by another does not look like a failed grant.
+        if let lead = ShieldBlockerNaming.lead(ShieldTemporaryAccessCoordinator.blockers(for: item)) {
+            subtitle = "\(lead). \(subtitle)"
         }
 
         if #available(iOS 26.4, *), !eligibleRuleIDs.isEmpty, !requestMatchesShield {

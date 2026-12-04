@@ -216,3 +216,193 @@ enum ShieldTemporaryAccessCoordinator {
         UserDefaults(suiteName: appGroupIdentifier) ?? .standard
     }
 }
+
+/// Names the Blocking Groups behind a shield, so the block screen tells the
+/// truth about which group is holding an app, site or category. Pure: the
+/// store names and rule names come in, a short subtitle lead goes out.
+enum ShieldBlockerNaming {
+    enum Reason: Int, Comparable, Sendable {
+        case schedule
+        case usageLimit
+        case lockdown
+
+        static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+    }
+
+    struct Blocker: Equatable, Sendable {
+        var ruleID: UUID
+        var name: String
+        var reason: Reason
+    }
+
+    /// Two names fit a shield subtitle before it truncates.
+    static let nameLimit = 2
+
+    /// The rule a Holdfast store belongs to, and why it shields:
+    /// `ed.w.<rule>.<window>` a scheduled time block, `ed.u.<rule>` a usage
+    /// limit that was reached, `ed.l.<session>.<rule>` (and `.current`) a
+    /// lockdown. `ed.x` / `ed.ub` are monitor names with no store; anything
+    /// else (`ed.guard`) shields nothing by group.
+    static func parse(storeName: String) -> (ruleID: UUID, reason: Reason)? {
+        let parts = storeName.split(separator: ".").map(String.init)
+        guard parts.count >= 3, parts[0] == "ed" else { return nil }
+        switch parts[1] {
+        case "w" where parts.count >= 4:
+            return UUID(uuidString: parts[2]).map { ($0, .schedule) }
+        case "u" where parts.count == 3:
+            return UUID(uuidString: parts[2]).map { ($0, .usageLimit) }
+        case "l" where parts.count >= 4:
+            return UUID(uuidString: parts[3]).map { ($0, .lockdown) }
+        default:
+            return nil
+        }
+    }
+
+    /// Holdfast store names that may shield for these rules and lockdowns.
+    static func candidateStoreNames(rules: [BlockingRule], lockdowns: [(sessionID: UUID, ruleIDs: [UUID])]) -> [String] {
+        var names: [String] = []
+        for rule in rules {
+            names += rule.windows.map { "ed.w.\(rule.id.uuidString).\($0.id.uuidString)" }
+            names.append("ed.u.\(rule.id.uuidString)")
+        }
+        for session in lockdowns {
+            for ruleID in session.ruleIDs {
+                let base = "ed.l.\(session.sessionID.uuidString).\(ruleID.uuidString)"
+                names += [base, base + ".current"]
+            }
+        }
+        return names
+    }
+
+    /// One entry per group, its strongest reason kept (lockdown, then usage
+    /// limit, then schedule), ordered by name so the line is stable.
+    static func blockers(storeNames: [String], ruleNames: [UUID: String]) -> [Blocker] {
+        var reasons: [UUID: Reason] = [:]
+        for name in storeNames {
+            guard let (ruleID, reason) = parse(storeName: name) else { continue }
+            reasons[ruleID] = max(reasons[ruleID] ?? reason, reason)
+        }
+        return blockers(reasons: reasons, ruleNames: ruleNames)
+    }
+
+    static func blockers(reasons: [UUID: Reason], ruleNames: [UUID: String]) -> [Blocker] {
+        reasons.map { id, reason in
+            Blocker(ruleID: id, name: displayName(ruleNames[id]), reason: reason)
+        }
+        .sorted { $0.name != $1.name ? $0.name.localizedStandardCompare($1.name) == .orderedAscending : $0.ruleID.uuidString < $1.ruleID.uuidString }
+    }
+
+    /// "Blocked by Work focus", "Blocked by Work focus and Social · daily
+    /// limit reached", "Blocked by A, B and 2 more". Nil with no blockers.
+    static func lead(_ blockers: [Blocker]) -> String? {
+        guard !blockers.isEmpty else { return nil }
+        let shown = blockers.prefix(nameLimit).map { blocker -> String in
+            switch blocker.reason {
+            case .schedule: return blocker.name
+            case .usageLimit: return "\(blocker.name) · daily limit reached"
+            case .lockdown: return "\(blocker.name) · lockdown"
+            }
+        }
+        let rest = blockers.count - shown.count
+        let names: String
+        if rest > 0 {
+            names = shown.joined(separator: ", ") + " and \(rest) more"
+        } else {
+            names = shown.joined(separator: " and ")
+        }
+        return "Blocked by \(names)"
+    }
+
+    private static func displayName(_ name: String?) -> String {
+        let trimmed = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "a Holdfast group" }
+        return trimmed.count > 28 ? String(trimmed.prefix(27)) + "…" : trimmed
+    }
+}
+
+extension ShieldTemporaryAccessCoordinator {
+    /// The item a shield is being drawn for; any token may be absent.
+    struct ShieldedItem {
+        var application: ApplicationToken?
+        var webDomain: WebDomainToken?
+        var category: ActivityCategoryToken?
+    }
+
+    private struct LockdownRecord: Decodable {
+        var id: UUID
+        var rules: [BlockingRule]
+        var startedAt: Date
+        var endsAt: Date
+    }
+
+    /// Which groups' stores shield this item right now, read from the named
+    /// Managed Settings stores themselves rather than inferred from schedules.
+    /// When no store can be seen to hold it (a token Screen Time did not hand
+    /// over, or a policy shape not read here), falls back to the enforcing
+    /// groups whose selections contain it.
+    static func blockers(for item: ShieldedItem, at now: Date = Date()) -> [ShieldBlockerNaming.Blocker] {
+        let defaults = sharedDefaults
+        let rules = loadRules(defaults: defaults)
+        let lockdowns = (defaults.data(forKey: "enforcement.timed-lockdowns.v1")
+            .flatMap { try? JSONDecoder().decode([LockdownRecord].self, from: $0) } ?? [])
+            .filter { $0.startedAt <= now && now < $0.endsAt }
+        var names: [UUID: String] = [:]
+        for rule in lockdowns.flatMap(\.rules) { names[rule.id] = rule.name }
+        for rule in rules { names[rule.id] = rule.name }
+
+        let candidates = ShieldBlockerNaming.candidateStoreNames(
+            rules: rules,
+            lockdowns: lockdowns.map { ($0.id, $0.rules.map(\.id)) }
+        )
+        let holding = candidates.filter { storeShields(named: $0, item: item) }
+        let found = ShieldBlockerNaming.blockers(storeNames: holding, ruleNames: names)
+        if !found.isEmpty { return found }
+
+        // Fallback: selection membership among groups whose stores are active.
+        let enforcing = currentlyEnforcedRuleIDs(in: rules)
+        let selected = rules.filter { rule in
+            guard enforcing.contains(rule.id) else { return false }
+            let selection = rule.selection
+            let contains = item.application.map(selection.applicationTokens.contains) == true
+                || item.webDomain.map(selection.webDomainTokens.contains) == true
+                || item.category.map(selection.categoryTokens.contains) == true
+            return rule.enforcementMode == .fortressAllowList ? !contains : contains
+        }
+        // Which store shields is unknown here, so no usage-limit wording.
+        return ShieldBlockerNaming.blockers(
+            reasons: Dictionary(selected.map { ($0.id, .schedule) }, uniquingKeysWith: { first, _ in first }),
+            ruleNames: names
+        )
+    }
+
+    private static func storeShields(named rawName: String, item: ShieldedItem) -> Bool {
+        let shield = ManagedSettingsStore(named: ManagedSettingsStore.Name(rawName)).shield
+        if let token = item.application {
+            if shield.applications?.contains(token) == true { return true }
+            if let policy = shield.applicationCategories {
+                switch policy {
+                case let .all(except):
+                    if !except.contains(token) { return true }
+                case let .specific(categories, except):
+                    if let category = item.category, categories.contains(category), !except.contains(token) { return true }
+                default:
+                    break
+                }
+            }
+        }
+        if let token = item.webDomain {
+            if shield.webDomains?.contains(token) == true { return true }
+            if let policy = shield.webDomainCategories {
+                switch policy {
+                case let .all(except):
+                    if !except.contains(token) { return true }
+                case let .specific(categories, except):
+                    if let category = item.category, categories.contains(category), !except.contains(token) { return true }
+                default:
+                    break
+                }
+            }
+        }
+        return false
+    }
+}
