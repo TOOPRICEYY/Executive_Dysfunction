@@ -1359,6 +1359,39 @@ final class MacAppModel: ObservableObject {
         }
     }
 
+    private static let sharedBrowserPausesKey = "temporary-access.shared-browser-pauses.v1"
+
+    /// Publishes block-page grants to the shared temporary-access record, so
+    /// the iPhone opens the same group for the same time. Each grant is
+    /// published once; the ids are kept in the protected ledger.
+    private func shareBrowserPauses(_ events: [BypassEvent], at now: Date) {
+        guard !uiPreviewMode else { return }
+        let ledger = MacLockLedger.shared
+        let shared = (ledger.data(forKey: Self.sharedBrowserPausesKey)
+            .flatMap { try? JSONDecoder().decode([UUID].self, from: $0) }) ?? []
+        let appPauses = MacTemporaryPauseStore.load(defaults: ledger)
+            .compactMapValues { $0.isOpen(at: now) || $0.isPending(at: now) ? $0.expiresAt : nil }
+        let shares = BrowserPauseSharing.sharesToPublish(
+            events: events, alreadyShared: Set(shared), appPauseEnds: appPauses, at: now)
+        guard !shares.isEmpty else { return }
+        for share in shares {
+            let history = TemporaryAllowanceBackoff.history(for: share.ruleID, defaults: ledger)
+            temporaryAccessCloudStore.record(
+                rule: share.ruleID,
+                minutesGranted: share.minutesGranted,
+                pauseEndsAt: share.endsAt,
+                backoffGrants: history?.grants ?? 0,
+                backoffStartedAt: history?.startedAt ?? now,
+                at: now
+            )
+            DesktopDiagnosticTrace.record(component: "policy", event: "browser_pause_shared",
+                fields: ["minutes": share.minutesGranted])
+        }
+        // Keep a bounded list: the filter reports at most its recent events.
+        let updated = Array((shared + shares.map(\.eventID)).suffix(2_000))
+        ledger.set(try? JSONEncoder().encode(updated), forKey: Self.sharedBrowserPausesKey)
+    }
+
     private func publishTemporaryAccessSpend(for ruleID: UUID, at now: Date) {
         guard !uiPreviewMode else { return }
         let pause = MacTemporaryPauseStore.active(for: ruleID, at: now, defaults: MacLockLedger.shared)
@@ -1571,6 +1604,9 @@ final class MacAppModel: ObservableObject {
         if let events = readResult.status?.browserBypassEvents, events != lastImportedBrowserBypasses,
            BypassHistoryStore.record(events, defaults: .standard) {
             lastImportedBrowserBypasses = events
+        }
+        if let events = readResult.status?.browserBypassEvents {
+            shareBrowserPauses(events, at: now)
         }
         // Fold the filter's own tamper observations into the journal, then keep
         // the iCloud copy current so the iPhone (and an accountability

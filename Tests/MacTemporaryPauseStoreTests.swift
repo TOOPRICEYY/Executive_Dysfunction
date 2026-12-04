@@ -358,4 +358,47 @@ extension MacTemporaryPauseStoreTests {
         XCTAssertEqual(KeychainProtectedLedger.classify(errSecNotAvailable), .fallback)
         XCTAssertEqual(KeychainProtectedLedger.classify(errSecItemNotFound), .other)
     }
+
+    // MARK: Block-page grants reach other devices
+
+    private func browserEvent(_ group: UUID, minutes: Int, endsIn: TimeInterval, at now: Date,
+                              source: BypassEvent.Source = .browser, id: UUID = UUID()) -> BypassEvent {
+        BypassEvent(id: id, groupID: group, groupName: "G", grantedAt: now.addingTimeInterval(-60),
+                    expiresAt: now.addingTimeInterval(endsIn), grantedMinutes: minutes, source: source)
+    }
+
+    func testABlockPageGrantIsSharedOnceWhileItRuns() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let group = UUID()
+        let event = browserEvent(group, minutes: 10, endsIn: 540, at: now)
+        let first = BrowserPauseSharing.sharesToPublish(events: [event], alreadyShared: [], appPauseEnds: [:], at: now)
+        XCTAssertEqual(first, [.init(ruleID: group, minutesGranted: 10, endsAt: event.expiresAt, eventID: event.id)])
+        XCTAssertTrue(BrowserPauseSharing.sharesToPublish(
+            events: [event], alreadyShared: [event.id], appPauseEnds: [:], at: now).isEmpty,
+            "A grant already published is not published again")
+    }
+
+    func testExpiredAppAndDisableEventsAreNotShared() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let events = [
+            browserEvent(UUID(), minutes: 5, endsIn: -1, at: now),
+            browserEvent(UUID(), minutes: 5, endsIn: 300, at: now, source: .app),
+            browserEvent(BypassEvent.allWebBlocksGroupID, minutes: 10, endsIn: 300, at: now, source: .browser),
+            browserEvent(UUID(), minutes: 0, endsIn: 300, at: now),
+        ]
+        XCTAssertTrue(BrowserPauseSharing.sharesToPublish(events: events, alreadyShared: [], appPauseEnds: [:], at: now).isEmpty)
+    }
+
+    func testOnlyTheLatestGrantPerGroupAndNeverOverALongerAppPause() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let group = UUID(), other = UUID()
+        let short = browserEvent(group, minutes: 5, endsIn: 240, at: now)
+        let long = browserEvent(group, minutes: 30, endsIn: 1_740, at: now)
+        let covered = browserEvent(other, minutes: 5, endsIn: 240, at: now)
+        let shares = BrowserPauseSharing.sharesToPublish(
+            events: [short, long, covered], alreadyShared: [],
+            appPauseEnds: [other: now.addingTimeInterval(3_600)], at: now)
+        XCTAssertEqual(shares.map(\.eventID), [long.id],
+            "The group's last-ending grant is shared; a group with a longer app pause keeps that record")
+    }
 }

@@ -226,3 +226,44 @@ enum MacTemporaryPauseStore {
         return true
     }
 }
+
+/// Temporary access granted from the browser's block page is made by the
+/// helper and enforced by the filter; the app only learns of it from the
+/// filter's status. Without this, those grants never reached the person's
+/// other devices: the iPhone kept blocking a group the Mac had just opened.
+enum BrowserPauseSharing {
+    struct Share: Equatable {
+        let ruleID: UUID
+        let minutesGranted: Int
+        let endsAt: Date
+        let eventID: UUID
+    }
+
+    /// The block-page grants to publish now: still running, not already
+    /// published, and not ending earlier than an app pause this Mac already
+    /// shares for the same group (that record must stay the latest). Per group
+    /// only the grant ending last is shared.
+    static func sharesToPublish(
+        events: [BypassEvent],
+        alreadyShared: Set<UUID>,
+        appPauseEnds: [UUID: Date],
+        at now: Date
+    ) -> [Share] {
+        var latest: [UUID: BypassEvent] = [:]
+        for event in events where event.source == .browser
+            && event.groupID != BypassEvent.allWebBlocksGroupID
+            && event.expiresAt > now
+            && event.grantedAt <= now.addingTimeInterval(5)
+            && event.grantedMinutes > 0
+            && !alreadyShared.contains(event.id) {
+            if let current = latest[event.groupID], current.expiresAt >= event.expiresAt { continue }
+            latest[event.groupID] = event
+        }
+        return latest.values.compactMap { event in
+            if let appEnd = appPauseEnds[event.groupID], appEnd >= event.expiresAt { return nil }
+            return Share(ruleID: event.groupID, minutesGranted: event.grantedMinutes,
+                         endsAt: event.expiresAt, eventID: event.id)
+        }
+        .sorted { $0.ruleID.uuidString < $1.ruleID.uuidString }
+    }
+}
