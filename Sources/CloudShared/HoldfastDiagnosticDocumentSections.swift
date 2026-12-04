@@ -27,6 +27,23 @@ enum HoldfastDiagnosticDocumentSections {
         ]
     }
 
+    /// True when a group's compiled rule would enforce nothing anywhere: no
+    /// websites, categories or app targets of its own (after importing any
+    /// legacy Activity Group links) and no device-local picker selection. An
+    /// allow-list group with nothing allowed still blocks everything, and a
+    /// link whose source has not synced yet is the dangling-reference finding.
+    static func compilesToNothing(_ group: CloudBlockingGroup, activityGroups: [CloudActivityGroup]) -> Bool {
+        guard group.enforcementMode != "fortressAllowList" else { return false }
+        let owned = group.owningTargets(from: activityGroups)
+        guard let targets = owned.targets else { return false }
+        return targets.domains.isEmpty
+            && targets.websiteCategories.isEmpty
+            && targets.macApplicationIdentifiers.isEmpty
+            && targets.windowsExecutablePaths.isEmpty
+            && targets.windowsPublisherRules.isEmpty
+            && targets.deviceLocalSelectionCount == 0
+    }
+
     static func warnings(
         document: CloudPreferencesDocument,
         redactor: HoldfastDiagnosticRedactor,
@@ -34,14 +51,19 @@ enum HoldfastDiagnosticDocumentSections {
     ) -> [HoldfastDiagnosticWarning] {
         var warnings: [HoldfastDiagnosticWarning] = []
 
-        let unlinked = document.baseline.blockingGroups.filter { $0.activityGroupIDs.isEmpty }
-        if !unlinked.isEmpty {
+        // Groups own their targets now; an Activity Group link is only a
+        // legacy import source. Only a group whose compiled rule names nothing
+        // at all on any platform is worth a warning.
+        let targetless = document.baseline.blockingGroups.filter {
+            compilesToNothing($0, activityGroups: document.activityGroups)
+        }
+        if !targetless.isEmpty {
             warnings.append(HoldfastDiagnosticWarning(
-                code: "blocking-group.no-activity-groups",
+                code: "blocking-group.no-targets",
                 severity: .warning,
-                message: "\(unlinked.count) Blocking Group(s) link no Activity Group and therefore compile to no rule at all: "
-                    + unlinked.map { redactor.userContent($0.name) }.joined(separator: ", "),
-                hint: "Open each one and link at least one Activity Group, or delete it."
+                message: "\(targetless.count) Blocking Group(s) select no apps, websites or categories on any device, so they compile to a rule that blocks nothing: "
+                    + targetless.map { redactor.userContent($0.name) }.joined(separator: ", "),
+                hint: "Open each one and add apps or websites, or delete it."
             ))
         }
 

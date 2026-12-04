@@ -35,14 +35,44 @@ final class HoldfastDiagnosticDocumentSectionsTests: XCTestCase {
 
     // MARK: - Findings
 
-    /// A Blocking Group with no Activity Group compiles to nothing at all, which
-    /// looks identical to a rule that is simply not firing.
-    func testUnlinkedBlockingGroupIsReported() {
-        let subject = document(blockingGroups: [enabledGroup(activityGroupIDs: [])])
+    /// A Blocking Group that selects nothing anywhere compiles to a rule that
+    /// blocks nothing, which looks identical to a rule that is not firing.
+    func testGroupWithNoTargetsIsReported() {
+        var group = enabledGroup(activityGroupIDs: [])
+        group.targets = CloudBlockingTargets()
+        let subject = document(blockingGroups: [group, enabledGroup(name: "Legacy", activityGroupIDs: [])])
+
+        let warnings = HoldfastDiagnosticDocumentSections.warnings(document: subject, redactor: redactor)
+        let finding = warnings.first { $0.code == "blocking-group.no-targets" }
+
+        XCTAssertNotNil(finding)
+        XCTAssertTrue(finding?.message.hasPrefix("2 Blocking Group(s)") ?? false)
+        XCTAssertFalse(warnings.contains { $0.code == "blocking-group.no-activity-groups" })
+    }
+
+    /// Groups own their targets now. One with its own websites or picker
+    /// selections and no Activity Group link compiles to a real rule, so the
+    /// old "link no Activity Group" warning was wrong for it (owner's iPhone
+    /// report, build 119).
+    func testGroupsOwningTheirTargetsAreNotReportedWithoutActivityGroups() {
+        var websites = enabledGroup(name: "Websites", activityGroupIDs: [])
+        websites.targets = CloudBlockingTargets(
+            domains: [CloudDomainPreference(domain: "gmail.com", category: "other", source: "user")],
+            websiteCategories: ["other"]
+        )
+        var picked = enabledGroup(name: "Apps", activityGroupIDs: [])
+        picked.targets = CloudBlockingTargets(deviceLocalSelectionCount: 2)
+        var macApps = enabledGroup(name: "Mac apps", activityGroupIDs: [])
+        macApps.targets = CloudBlockingTargets(macApplicationIdentifiers: ["com.apple.mail"])
+        var fortress = enabledGroup(name: "Fortress", activityGroupIDs: [])
+        fortress.targets = CloudBlockingTargets()
+        fortress.enforcementMode = "fortressAllowList"
+        let subject = document(blockingGroups: [websites, picked, macApps, fortress])
 
         let warnings = HoldfastDiagnosticDocumentSections.warnings(document: subject, redactor: redactor)
 
-        XCTAssertTrue(warnings.contains { $0.code == "blocking-group.no-activity-groups" })
+        XCTAssertFalse(warnings.contains { $0.code == "blocking-group.no-targets" })
+        XCTAssertFalse(warnings.contains { $0.code == "blocking-group.no-activity-groups" })
     }
 
     /// A reference to a deleted Activity Group is silently dropped at compile
@@ -70,7 +100,7 @@ final class HoldfastDiagnosticDocumentSectionsTests: XCTestCase {
 
         let warnings = HoldfastDiagnosticDocumentSections.warnings(document: subject, redactor: redactor)
 
-        XCTAssertFalse(warnings.contains { $0.code == "blocking-group.no-activity-groups" })
+        XCTAssertFalse(warnings.contains { $0.code == "blocking-group.no-targets" })
         XCTAssertFalse(warnings.contains { $0.code == "blocking-group.dangling-activity-reference" })
         XCTAssertFalse(warnings.contains { $0.code == "activity-group.empty" })
     }
