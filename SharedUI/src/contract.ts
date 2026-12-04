@@ -145,6 +145,27 @@ export interface UnlockState {
   /** waiting: opens at; confirmationDue: deadline; unlocked: window closes at. */
   at?: string;
 }
+/**
+ * Another group, blocking on this device right now, that names some of this
+ * group's targets. Screen Time and the Mac filter block an item if any active
+ * group names it, so temporary access on this group leaves these blocked.
+ * Host-evaluated; shown only, never used to decide or change a grant.
+ */
+export interface AlsoBlockedBy {
+  groupID: string;
+  /** Ready to show; a Retreat copy reads "Name (Retreat)". */
+  groupName: string;
+  /** Shared targets in all, ≥ 1: `websites + apps + categories`. */
+  items: number;
+  /** Shared websites (domains, plus Screen Time website selections). */
+  websites: number;
+  /** Shared Screen Time app selections, or Mac apps (no names: tokens are opaque). */
+  apps: number;
+  /** Shared Screen Time categories. */
+  categories: number;
+  /** Up to three of the shared websites' domains, for naming. */
+  examples: string[];
+}
 /** A group in force only because a running Retreat (or lockdown) holds it. Read-only here. */
 export interface RetreatGroup {
   id: string;
@@ -162,6 +183,8 @@ export interface RetreatGroup {
   temporaryPolicy?: TemporaryPolicy;
   /** As `Group.temporaryPassageWords`, for this copy. */
   temporaryPassageWords?: number;
+  /** As `Group.alsoBlockedBy`, for this copy. */
+  alsoBlockedBy?: AlsoBlockedBy[];
 }
 /** Concrete blocked intervals for one local day, evaluated by the host (DST, retreats, lockdowns). */
 export interface ScheduleDay {
@@ -222,6 +245,12 @@ export interface Group {
    * is not enforced here. Absent: enforced (older hosts).
    */
   onDevice?: boolean;
+  /**
+   * Other groups blocking now that would keep part of this group blocked
+   * through its temporary access, widest first. Absent: no overlap, or the
+   * host cannot tell (an older host, or targets it cannot compare).
+   */
+  alsoBlockedBy?: AlsoBlockedBy[];
 }
 /**
  * Which synced groups this device enforces. Device-local: it never changes
@@ -667,7 +696,8 @@ export function isSnapshot(value: unknown): value is Snapshot {
             (r.temporaryPolicy === undefined ||
               isTemporaryPolicy(r.temporaryPolicy)) &&
             (r.temporaryPassageWords === undefined ||
-              integer(r.temporaryPassageWords, 20, 38400)),
+              integer(r.temporaryPassageWords, 20, 38400)) &&
+            (r.alsoBlockedBy === undefined || isAlsoBlockedBy(r.alsoBlockedBy)),
         ))) &&
     (s.schedule === undefined ||
       (!!s.schedule &&
@@ -896,6 +926,7 @@ export function isGroup(g: unknown): g is Group {
     (v.domainCategories === undefined ||
       isDomainCategories(v.domainCategories)) &&
     (v.onDevice === undefined || typeof v.onDevice === "boolean") &&
+    (v.alsoBlockedBy === undefined || isAlsoBlockedBy(v.alsoBlockedBy)) &&
     (v.budget === undefined ||
       (!!v.budget &&
         typeof v.budget === "object" &&
@@ -918,6 +949,28 @@ export function isGroup(g: unknown): g is Group {
     ) &&
     isChangePolicy(v.changePolicy) &&
     isTemporaryPolicy(v.temporaryPolicy)
+  );
+}
+export function isAlsoBlockedBy(a: unknown): a is AlsoBlockedBy[] {
+  return (
+    Array.isArray(a) &&
+    a.length >= 1 &&
+    a.length <= 16 &&
+    a.every((o: AlsoBlockedBy) => {
+      if (!o || typeof o !== "object") return false;
+      return (
+        typeof o.groupID === "string" &&
+        typeof o.groupName === "string" &&
+        integer(o.websites, 0, 100000) &&
+        integer(o.apps, 0, 100000) &&
+        integer(o.categories, 0, 100000) &&
+        integer(o.items, 1, 300000) &&
+        o.items === o.websites + o.apps + o.categories &&
+        strings(o.examples) &&
+        o.examples.length <= 3 &&
+        o.examples.length <= o.websites
+      );
+    })
   );
 }
 function isTemporaryPolicy(t: unknown): t is TemporaryPolicy {

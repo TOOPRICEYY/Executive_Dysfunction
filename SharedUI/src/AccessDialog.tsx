@@ -1,5 +1,9 @@
 import { useEffect, useState } from "react";
-import { reasonLabels, type AccessChoice } from "./presentation.ts";
+import {
+  overlapDialogLines,
+  reasonLabels,
+  type AccessChoice,
+} from "./presentation.ts";
 import { Modal } from "./components.tsx";
 import {
   minutesText,
@@ -36,6 +40,8 @@ export function AccessDialog({
   const [groupID, setGroupID] = useState(initialGroup.id);
   const group = choices?.find((g) => g.id === groupID) ?? initialGroup;
   const offered = offeredDurations(group.temporaryPolicy);
+  // What other groups blocking now keep blocked through this access.
+  const overlap = overlapDialogLines(group.alsoBlockedBy);
   // A block screen's own choice stands only while the host still offers it.
   const durations = fixedMinutes
     ? offered.includes(fixedMinutes)
@@ -90,6 +96,17 @@ export function AccessDialog({
                 ))}
               </select>
             </label>
+          )}
+          {overlap.length > 0 && (
+            <div
+              className="banner warning access-overlap"
+              role="status"
+              data-access-overlap
+            >
+              {overlap.map((line) => (
+                <p key={line}>{line}</p>
+              ))}
+            </div>
           )}
           {unavailable ? (
             <div className="banner warning" role="status" data-access-none>
