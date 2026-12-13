@@ -10,6 +10,14 @@ import { ConfirmDialog, NumberField, UnlockCard } from "./components.tsx";
 import { appLockProblem } from "./controls.ts";
 import { DeviceRulesSection } from "./DeviceRules.tsx";
 import { deviceWord, nextBackText, pendingPerWeekText } from "./hall-pass.ts";
+import {
+  nextPeekText,
+  peekHourChoices,
+  peekHoursText,
+  peekMinuteChoices,
+  peekMinutesText,
+  peekPendingText,
+} from "./peek.ts";
 
 type Send = (command: Command) => Promise<Reply | null>;
 
@@ -98,6 +106,14 @@ export function Settings({
         <HallPassSettings
           snapshot={snapshot}
           hallPass={snapshot.hallPass}
+          send={send}
+          busy={busy}
+        />
+      )}
+      {supports("peek") && snapshot.peek && (
+        <PeekSettings
+          snapshot={snapshot}
+          peek={snapshot.peek}
           send={send}
           busy={busy}
         />
@@ -360,6 +376,95 @@ function HallPassSettings({
             onClick={() =>
               void send?.({ type: "cancelHallPassChange", revision })
             }
+          >
+            Cancel change
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Peek length and the time between peeks. Shorter or rarer applies at once;
+ * the host holds a longer or more frequent peek for 7 days, and it can be
+ * cancelled until then. Both values are always sent together.
+ */
+function PeekSettings({
+  snapshot,
+  peek,
+  send,
+  busy,
+}: {
+  snapshot: Snapshot;
+  peek: NonNullable<Snapshot["peek"]>;
+  send?: Send;
+  busy: boolean;
+}) {
+  const revision = snapshot.revision;
+  const pending = peekPendingText(peek);
+  const next = nextPeekText(peek);
+  // What was last asked for: a waiting change, else what is in force.
+  const minutes = peek.pending?.minutes ?? peek.minutes;
+  const intervalHours = peek.pending?.intervalHours ?? peek.intervalHours;
+  const save = (value: { minutes: number; intervalHours: number }) =>
+    void send?.({ type: "setPeekSettings", revision, ...value });
+  return (
+    <section
+      className="panel settings"
+      aria-labelledby="peek-heading"
+      data-peek-settings
+    >
+      <h2 id="peek-heading">Peeks</h2>
+      <p>
+        A peek is a short look at a blocking group on one device, with no
+        passage and no reason, and it ends on its own. Shorter peeks or longer
+        gaps apply now; longer peeks or shorter gaps apply 7 days later.
+      </p>
+      <label>
+        Peek length
+        <select
+          value={minutes}
+          disabled={busy || !send}
+          onChange={(e) =>
+            save({ minutes: Number(e.target.value), intervalHours })
+          }
+        >
+          {peekMinuteChoices.map((n) => (
+            <option key={n} value={n}>
+              {peekMinutesText(n)}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label>
+        Time between peeks
+        <select
+          value={intervalHours}
+          disabled={busy || !send}
+          onChange={(e) =>
+            save({ minutes, intervalHours: Number(e.target.value) })
+          }
+        >
+          {peekHourChoices.map((n) => (
+            <option key={n} value={n}>
+              {peekHoursText(n)}
+            </option>
+          ))}
+        </select>
+      </label>
+      <p data-peek-now>
+        {peek.minutes} min every {peek.intervalHours} h now, on this{" "}
+        {deviceWord(snapshot.platform)}
+        {next ? ` · ${next.charAt(0).toLowerCase()}${next.slice(1)}` : ""}
+      </p>
+      {pending && (
+        <div className="hall-pass-pending" data-peek-pending>
+          <span>{pending}</span>
+          <button
+            type="button"
+            disabled={busy || !send}
+            onClick={() => void send?.({ type: "cancelPeekChange", revision })}
           >
             Cancel change
           </button>

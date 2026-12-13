@@ -2151,6 +2151,17 @@
     align-items: center;
     gap: 8px 12px;
   }
+  /* Peeks: a row's one-tap button sits with its access button. */
+  .row-access > .row-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    flex-shrink: 0;
+    max-width: 100%;
+  }
+  .row-access .peek-button {
+    padding-inline: 14px;
+  }
 }
 
 @layer responsive {

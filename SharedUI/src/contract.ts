@@ -53,7 +53,13 @@ export type Capability =
    * `hallPassAllowed` and `hallPassEligible`; the host answers `useHallPass`,
    * `endHallPass`, `setHallPassesPerWeek` and `cancelHallPassChange`.
    */
-  | "hallPass";
+  | "hallPass"
+  /**
+   * `peek` describes this device's peeks; groups carry `peekEligible` and
+   * `peekUntil` (and share `hallPassAllowed`); the host answers `usePeek`,
+   * `setPeekSettings` and `cancelPeekChange`.
+   */
+  | "peek";
 /** Fewest characters (after trimming, counted as characters, not words) a hall-pass explanation needs. */
 export const hallPassMinimumReason = 20;
 /** The durations a hall pass may last, in minutes. Never longer than 8 hours. */
@@ -107,6 +113,30 @@ export interface HallPass {
     endsAt: string;
     reason: string;
   };
+}
+/** Allowed peek lengths, in minutes: [fewest, most]. */
+export const peekMinutesRange = [1, 30];
+/** Allowed time between peeks, in hours: [fewest, most]. */
+export const peekIntervalHoursRange = [1, 24];
+/**
+ * A peek: one short look per rolling interval on each device (default one
+ * every 8 hours, for 8 minutes). No passage, no reason, no wait; it pauses
+ * chosen groups that are blocking now, on this device only, and ends on its
+ * own. Host-evaluated; the UI never decides eligibility.
+ */
+export interface Peek {
+  /** Peek length in force now, 1–30 minutes. */
+  minutes: number;
+  /** Time between peeks in force now, 1–24 hours (from when the last one started). */
+  intervalHours: number;
+  /** While no peek is available because of the interval: when the next one is. */
+  availableAt?: string;
+  /** Why no peek can be used now (one running, interval not over), in the host's words. */
+  unavailableReason?: string;
+  /** A loosening (longer length or shorter interval) waiting 7 days; tightening applies at once. Cancelled by `cancelPeekChange`. */
+  pending?: { minutes: number; intervalHours: number; effectiveAt: string };
+  /** This device's running peek. It cannot be extended or ended early. */
+  active?: { groupIDs: string[]; startedAt: string; endsAt: string };
 }
 /** A recovery step only the host can decide to offer, e.g. clearing a safety lock. */
 export interface EnforcementAction {
@@ -321,6 +351,10 @@ export interface Group {
   hallPassEligible?: { ok: boolean; reason?: string };
   /** A hall pass on this device stops this group blocking until this instant. `status` is not "blocking" meanwhile. */
   hallPassUntil?: string;
+  /** With `peek`: whether a peek can pause this group now (blocking now, hall passes allowed, not held), and if not why. */
+  peekEligible?: { ok: boolean; reason?: string };
+  /** A peek on this device stops this group blocking until this instant. `status` is "suspended" and `now.state` "paused" meanwhile. */
+  peekUntil?: string;
 }
 /**
  * Which synced groups this device enforces. Device-local: it never changes
@@ -406,8 +440,8 @@ export interface Bypass {
   groupName: string;
   startedAt: string;
   endsAt: string;
-  /** "hallPass": a hall pass on this device (see `explanation`). */
-  reason: "conscious" | "edulgence" | "unspecified" | "hallPass";
+  /** "hallPass": a hall pass on this device (see `explanation`). "peek": a peek (no explanation). */
+  reason: "conscious" | "edulgence" | "unspecified" | "hallPass" | "peek";
   /** With "hallPass": the typed explanation. */
   explanation?: string;
 }
@@ -459,6 +493,8 @@ export interface Snapshot {
   deviceRules?: DeviceRules;
   /** With `hallPass`. */
   hallPass?: HallPass;
+  /** With `peek`. */
+  peek?: Peek;
 }
 export interface LockdownLock {
   kind: "passage" | "delay" | "checkpoints";
@@ -553,7 +589,18 @@ export type Command =
   /** 0–7. Lowering applies at once; raising applies 7 days later. */
   | { type: "setHallPassesPerWeek"; revision: string; value: number }
   /** Drops a raise that has not applied yet. */
-  | { type: "cancelHallPassChange"; revision: string };
+  | { type: "cancelHallPassChange"; revision: string }
+  /** With `peek`. Opens at once on this device only for the peek length; the host validates everything. */
+  | { type: "usePeek"; revision: string; groupIDs: string[] }
+  /** Shorter or rarer applies at once; longer or more often applies 7 days later. */
+  | {
+      type: "setPeekSettings";
+      revision: string;
+      minutes: number;
+      intervalHours: number;
+    }
+  /** Drops a peek-settings loosening that has not applied yet. */
+  | { type: "cancelPeekChange"; revision: string };
 export interface Reply {
   snapshot?: Snapshot;
   applications?: string[];
@@ -723,7 +770,7 @@ export function isSnapshot(value: unknown): value is Snapshot {
         typeof b.groupName === "string" &&
         isDate(b.startedAt) &&
         isDate(b.endsAt) &&
-        ["conscious", "edulgence", "unspecified", "hallPass"].includes(
+        ["conscious", "edulgence", "unspecified", "hallPass", "peek"].includes(
           b.reason,
         ) &&
         (b.explanation === undefined || typeof b.explanation === "string"),
@@ -764,6 +811,7 @@ export function isSnapshot(value: unknown): value is Snapshot {
     (s.protection === undefined || isProtection(s.protection)) &&
     (s.deviceRules === undefined || isDeviceRules(s.deviceRules)) &&
     (s.hallPass === undefined || isHallPass(s.hallPass)) &&
+    (s.peek === undefined || isPeek(s.peek)) &&
     (s.accessRequest === undefined ||
       (!!s.accessRequest &&
         typeof s.accessRequest.id === "string" &&
@@ -942,6 +990,36 @@ function isProtection(p: unknown): p is Protection {
     (v.pendingSync === undefined || typeof v.pendingSync === "boolean")
   );
 }
+const peekLength = (n: unknown) =>
+  integer(n, peekMinutesRange[0], peekMinutesRange[1]);
+const peekInterval = (n: unknown) =>
+  integer(n, peekIntervalHoursRange[0], peekIntervalHoursRange[1]);
+export function isPeek(p: unknown): p is Peek {
+  if (!p || typeof p !== "object") return false;
+  const v = p as Peek;
+  return (
+    peekLength(v.minutes) &&
+    peekInterval(v.intervalHours) &&
+    (v.availableAt === undefined || isDate(v.availableAt)) &&
+    (v.unavailableReason === undefined ||
+      typeof v.unavailableReason === "string") &&
+    (v.pending === undefined ||
+      (!!v.pending &&
+        typeof v.pending === "object" &&
+        peekLength(v.pending.minutes) &&
+        peekInterval(v.pending.intervalHours) &&
+        isDate(v.pending.effectiveAt))) &&
+    (v.active === undefined ||
+      (!!v.active &&
+        typeof v.active === "object" &&
+        strings(v.active.groupIDs) &&
+        v.active.groupIDs.length >= 1 &&
+        isDate(v.active.startedAt) &&
+        isDate(v.active.endsAt) &&
+        Date.parse(v.active.endsAt) - Date.parse(v.active.startedAt) <=
+          peekMinutesRange[1] * 60_000))
+  );
+}
 export function isHallPass(h: unknown): h is HallPass {
   if (!h || typeof h !== "object") return false;
   const v = h as HallPass;
@@ -1058,6 +1136,13 @@ export function isGroup(g: unknown): g is Group {
         (v.hallPassEligible.reason === undefined ||
           typeof v.hallPassEligible.reason === "string"))) &&
     (v.hallPassUntil === undefined || isDate(v.hallPassUntil)) &&
+    (v.peekEligible === undefined ||
+      (!!v.peekEligible &&
+        typeof v.peekEligible === "object" &&
+        typeof v.peekEligible.ok === "boolean" &&
+        (v.peekEligible.reason === undefined ||
+          typeof v.peekEligible.reason === "string"))) &&
+    (v.peekUntil === undefined || isDate(v.peekUntil)) &&
     (v.budget === undefined ||
       (!!v.budget &&
         typeof v.budget === "object" &&

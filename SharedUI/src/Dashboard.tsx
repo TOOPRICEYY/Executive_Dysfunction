@@ -2,10 +2,11 @@ import { useState } from "react";
 import {
   ArrowUpRight,
   DoorOpen,
+  Eye,
   Plus,
   ShieldCheck,
 } from "@phosphor-icons/react";
-import type { Group, Preset, Snapshot } from "./contract.ts";
+import type { Group, Peek, Preset, Snapshot } from "./contract.ts";
 import {
   byNow,
   changePolicyText,
@@ -13,6 +14,7 @@ import {
   groupEnforced,
   groupNow,
   isBlockingState,
+  moment,
   nextLine,
   nowHeadline,
   relativeMoment,
@@ -31,6 +33,45 @@ import {
   hallPassButtonText,
   nextBackText,
 } from "./hall-pass.ts";
+import {
+  activePeekText,
+  nextPeekText,
+  peekAvailability,
+  peekButtonText,
+  peekChoices,
+  peekRowLabel,
+} from "./peek.ts";
+
+/** What the dashboard can do about peeks, when the host offers them. */
+export interface PeekActions {
+  /** Opens the peek chooser. */
+  onOpen(): void;
+  /** `usePeek` for these groups, at once. */
+  onPeek(groupIDs: string[]): void;
+}
+
+/**
+ * The running peek, counting down every second. It has no End or extend
+ * button: a peek ends on its own.
+ */
+function PeekBanner({ peek, groups }: { peek: Peek; groups: Group[] }) {
+  const now = useNow(1000);
+  const text = activePeekText(peek, groups, now);
+  if (!text || !peek.active) return null;
+  return (
+    <div className="banner hall-pass-banner peek-banner" data-peek-active>
+      <div className="hall-pass-banner-copy">
+        <strong role="timer" aria-live="off" data-peek-countdown>
+          {text}
+        </strong>
+        <small>
+          Ends on its own {moment(peek.active.endsAt, now, true)}. Other devices
+          keep blocking.
+        </small>
+      </div>
+    </div>
+  );
+}
 
 /** What the dashboard can do about hall passes, when the host offers them. */
 export interface HallPassActions {
@@ -61,6 +102,7 @@ export function Dashboard({
   onAccess,
   onCancelAccess,
   hallPass,
+  peek,
 }: {
   snapshot: Snapshot;
   busy: boolean;
@@ -79,6 +121,8 @@ export function Dashboard({
   onCancelAccess?: (groupID: string) => void;
   /** Absent: the host has no hall passes. Needs `snapshot.hallPass`. */
   hallPass?: HallPassActions;
+  /** Absent: the host has no peeks. Needs `snapshot.peek`. */
+  peek?: PeekActions;
 }) {
   const compact = useCompact();
   const confirmed = enforcementConfirmed(snapshot);
@@ -137,6 +181,48 @@ export function Dashboard({
     </div>
   );
 
+  const peeks = peek && snapshot.peek;
+  const peekState = peeks ? peekAvailability(peeks) : null;
+  const peekNext = peeks ? nextPeekText(peeks) : null;
+  const peekable = peeks ? peekChoices(snapshot.groups) : [];
+  const peekAction = peeks && peekState && peek && (
+    <div className="hall-pass-action" data-peek-action>
+      <button
+        className="hall-pass-button"
+        disabled={busy || !peekState.usable || !peekable.length}
+        onClick={peek.onOpen}
+      >
+        <Eye size={15} aria-hidden="true" />
+        {peekButtonText(peeks)}
+      </button>
+      <p className="hall-pass-note">
+        {peekState.usable ? (
+          <span data-peek-available>
+            {peekable.length
+              ? "Peek available"
+              : "Peek available · nothing blocking it can pause"}
+          </span>
+        ) : (
+          <>
+            {peekState.reason && (
+              <span data-peek-unavailable>{peekState.reason}</span>
+            )}
+            {peekNext && <span data-peek-next>{peekNext}</span>}
+          </>
+        )}
+      </p>
+    </div>
+  );
+  // A row offers a one-tap peek only while the host says yes to both.
+  const rowPeek = (g: Group) =>
+    peeks && peek && peekState?.usable && g.peekEligible?.ok === true
+      ? {
+          label: peekRowLabel(g.name, peeks.minutes),
+          hint: `${peeks.minutes}-minute peek · ends on its own`,
+          onPeek: () => peek.onPeek([g.id]),
+        }
+      : undefined;
+
   const groupsPanel = (
     <section className="object-panel" aria-label="Blocking Groups">
       <header className="panel-heading">
@@ -187,6 +273,7 @@ export function Dashboard({
                       }
                     : undefined
                 }
+                peek={rowPeek(g)}
               />
             ))}
           {retreatGroups
@@ -268,6 +355,7 @@ export function Dashboard({
           </button>
         </div>
       )}
+      {peeks?.active && <PeekBanner peek={peeks} groups={snapshot.groups} />}
       <header
         className={`now-header${compact ? " hero" : ""}${compact && blocking ? " is-blocking" : ""}`}
       >
@@ -289,6 +377,7 @@ export function Dashboard({
           </button>
         )}
         {hallPassAction}
+        {peekAction}
       </header>
       {prominent && device}
       <div className={`dashboard-columns${retreatsPanel ? "" : " single"}`}>

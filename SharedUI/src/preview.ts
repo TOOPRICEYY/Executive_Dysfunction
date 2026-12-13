@@ -2,6 +2,7 @@ import type {
   Adapter,
   Command,
   HallPass,
+  Peek,
   Snapshot,
   Group,
   GroupNow,
@@ -13,6 +14,8 @@ import {
   hallPassDurations,
   hallPassMinimumReason,
   hallPassReasonLength,
+  peekIntervalHoursRange,
+  peekMinutesRange,
 } from "./contract.ts";
 import { daySegments, moment } from "./presentation.ts";
 /** Explicit, in-memory UI fixture. Never imported by a native policy engine.
@@ -101,6 +104,12 @@ function evaluate(g: Group, now: Date): GroupNow {
       headline: `Locked down · until ${moment(g.lockdownUntil, now)}`,
     };
   if (!g.enabled) return { state: "off", headline: "Off" };
+  if (g.peekUntil && Date.parse(g.peekUntil) > now.getTime())
+    return {
+      state: "paused",
+      changesAt: g.peekUntil,
+      headline: `Peek until ${moment(g.peekUntil, now)}`,
+    };
   if (g.hallPassUntil && Date.parse(g.hallPassUntil) > now.getTime())
     return {
       state: "paused",
@@ -585,10 +594,151 @@ class PreviewHallPasses {
   }
 }
 
+/**
+ * Fixture-only peeks for the in-memory preview: one every 8 hours (from when
+ * the last one started) for 8 minutes; a loosening waits 7 days. A real host
+ * owns all of this.
+ */
+class PreviewPeeks {
+  minutes = 8;
+  intervalHours = 8;
+  lastStart: number | null = null;
+  pending: { minutes: number; intervalHours: number; at: number } | null = null;
+  active: NonNullable<Peek["active"]> | null = null;
+  /** Expires what has run out and fills the host's fields, before `refresh`. */
+  apply(state: Snapshot) {
+    const now = Date.now();
+    if (this.pending && this.pending.at <= now) {
+      this.minutes = this.pending.minutes;
+      this.intervalHours = this.pending.intervalHours;
+      this.pending = null;
+    }
+    if (this.active && Date.parse(this.active.endsAt) <= now)
+      this.active = null;
+    const next =
+      this.lastStart === null
+        ? null
+        : this.lastStart + this.intervalHours * 3_600_000;
+    const waiting = next !== null && next > now;
+    state.peek = {
+      minutes: this.minutes,
+      intervalHours: this.intervalHours,
+      ...(waiting ? { availableAt: new Date(next).toISOString() } : {}),
+      ...(this.active
+        ? { unavailableReason: "A peek is running on this device." }
+        : waiting
+          ? {
+              unavailableReason: `One peek every ${this.intervalHours} ${this.intervalHours === 1 ? "hour" : "hours"}.`,
+            }
+          : {}),
+      ...(this.pending
+        ? {
+            pending: {
+              minutes: this.pending.minutes,
+              intervalHours: this.pending.intervalHours,
+              effectiveAt: new Date(this.pending.at).toISOString(),
+            },
+          }
+        : {}),
+      ...(this.active ? { active: structuredClone(this.active) } : {}),
+    };
+    for (const g of state.groups)
+      if (this.active?.groupIDs.includes(g.id))
+        g.peekUntil = this.active.endsAt;
+      else delete g.peekUntil;
+    if (!state.capabilities.includes("peek"))
+      state.capabilities = [...state.capabilities, "peek"];
+  }
+  /** Which groups a peek can pause, after `refresh` has said what blocks now. */
+  judge(state: Snapshot) {
+    const now = Date.now();
+    for (const g of state.groups)
+      g.peekEligible =
+        g.lockdownUntil && Date.parse(g.lockdownUntil) > now
+          ? { ok: false, reason: "Held by a lockdown" }
+          : g.hallPassAllowed === false
+            ? { ok: false, reason: "Peeks are off for this group" }
+            : g.hallPassUntil
+              ? { ok: false, reason: "Already on a hall pass" }
+              : g.peekUntil
+                ? { ok: false, reason: "Already peeking" }
+                : g.now?.state !== "blocking"
+                  ? { ok: false, reason: "Not blocking right now" }
+                  : { ok: true };
+    return state;
+  }
+  run(state: Snapshot, command: Command): string {
+    const now = Date.now();
+    switch (command.type) {
+      case "usePeek": {
+        const peek = state.peek!;
+        if (peek.unavailableReason) throw new Error(peek.unavailableReason);
+        if (!command.groupIDs.length)
+          throw new Error("Choose at least one group.");
+        const groups = command.groupIDs.map((id) =>
+          state.groups.find((g) => g.id === id),
+        );
+        for (const g of groups) {
+          if (!g) throw new Error("A chosen group no longer exists.");
+          if (!g.peekEligible?.ok)
+            throw new Error(
+              `${g.name}: ${g.peekEligible?.reason ?? "cannot be peeked at"}.`,
+            );
+        }
+        const startedAt = new Date(now).toISOString();
+        const endsAt = new Date(now + this.minutes * 60_000).toISOString();
+        this.active = { groupIDs: [...command.groupIDs], startedAt, endsAt };
+        this.lastStart = now;
+        for (const g of groups)
+          state.bypasses.push({
+            id: crypto.randomUUID(),
+            groupID: g!.id,
+            groupName: g!.name,
+            startedAt,
+            endsAt,
+            reason: "peek",
+          });
+        return "Peek started in this preview. No device settings changed.";
+      }
+      case "setPeekSettings": {
+        const { minutes, intervalHours } = command;
+        const [minM, maxM] = peekMinutesRange;
+        const [minH, maxH] = peekIntervalHoursRange;
+        if (
+          !Number.isInteger(minutes) ||
+          minutes < minM ||
+          minutes > maxM ||
+          !Number.isInteger(intervalHours) ||
+          intervalHours < minH ||
+          intervalHours > maxH
+        )
+          throw new Error("Choose 1 to 30 minutes and 1 to 24 hours.");
+        // Tightening applies now; any loosening waits 7 days.
+        const looser =
+          minutes > this.minutes || intervalHours < this.intervalHours;
+        this.minutes = Math.min(this.minutes, minutes);
+        this.intervalHours = Math.max(this.intervalHours, intervalHours);
+        this.pending = looser
+          ? { minutes, intervalHours, at: now + 7 * DAY }
+          : null;
+        return looser
+          ? "Longer or more frequent peeks apply in 7 days."
+          : "Peek settings saved.";
+      }
+      case "cancelPeekChange":
+        this.pending = null;
+        return "The change was cancelled.";
+      default:
+        throw new Error("Not a peek command.");
+    }
+  }
+}
+
 export function createPreviewAdapter(reference = false): Adapter {
   let state = reference ? nativeReferenceSnapshot() : previewSnapshot(),
     revision = 1;
   const hall = reference ? null : new PreviewHallPasses();
+  const peeks = reference ? null : new PreviewPeeks();
   if (hall) {
     // One group says no, so the preview shows a pass that cannot pause it.
     const video = state.groups.find((g) => g.id === "video");
@@ -596,7 +746,10 @@ export function createPreviewAdapter(reference = false): Adapter {
   }
   const reply = () => {
     hall?.apply(state);
-    return (state = refresh(state));
+    peeks?.apply(state);
+    state = refresh(state);
+    peeks?.judge(state);
+    return state;
   };
   return {
     async send(command) {
@@ -611,6 +764,19 @@ export function createPreviewAdapter(reference = false): Adapter {
         if (command.revision !== state.revision)
           throw new Error("This view is out of date. Refresh and try again.");
         const message = hall.run(state, command);
+        state = { ...state, revision: `preview-${++revision}` };
+        return { snapshot: reply(), message };
+      }
+      if (
+        peeks &&
+        (command.type === "usePeek" ||
+          command.type === "setPeekSettings" ||
+          command.type === "cancelPeekChange")
+      ) {
+        if (command.revision !== state.revision)
+          throw new Error("This view is out of date. Refresh and try again.");
+        reply();
+        const message = peeks.run(state, command);
         state = { ...state, revision: `preview-${++revision}` };
         return { snapshot: reply(), message };
       }

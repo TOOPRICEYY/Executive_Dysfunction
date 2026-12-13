@@ -73,6 +73,7 @@ export function GroupEditor({
   details = false,
   otherTargets = false,
   hallPass = false,
+  peek = false,
   websiteSupport,
 }: {
   group: Group;
@@ -102,6 +103,8 @@ export function GroupEditor({
   otherTargets?: boolean;
   /** The host has hall passes: show this group's "Hall passes can pause" setting. */
   hallPass?: boolean;
+  /** The host has peeks: the same setting also lets peeks pause this group. */
+  peek?: boolean;
   websiteSupport: boolean;
 }) {
   const compact = useCompact();
@@ -191,7 +194,13 @@ export function GroupEditor({
             .filter(Boolean)
             .join(" · ")
         : "Off",
-      hallPass && draft.hallPassAllowed === false ? "No hall passes" : "",
+      (hallPass || peek) && draft.hallPassAllowed === false
+        ? hallPass && peek
+          ? "No hall passes or peeks"
+          : hallPass
+            ? "No hall passes"
+            : "No peeks"
+        : "",
     ]
       .filter(Boolean)
       .join(" · "),
@@ -720,7 +729,7 @@ export function GroupEditor({
         )}
         {warning && <div className="banner warning">{warning}</div>}
       </fieldset>
-      {hallPass && (
+      {(hallPass || peek) && (
         <fieldset disabled={readOnly} data-hall-pass-setting>
           <label className="check">
             <input
@@ -739,11 +748,18 @@ export function GroupEditor({
               }}
             />
             <span>
-              Hall passes can pause this group
+              {hallPass && peek
+                ? "Hall passes and peeks can pause this group"
+                : hallPass
+                  ? "Hall passes can pause this group"
+                  : "Peeks can pause this group"}
               <small>
-                A hall pass pauses chosen groups on one device for up to 8
-                hours, without a passage. Turning this on for a locked group
-                needs the group&apos;s unlock.
+                {hallPass &&
+                  "A hall pass pauses chosen groups on one device for up to 8 hours, without a passage. "}
+                {peek &&
+                  "A peek pauses a blocking group on one device for a few minutes. "}
+                Turning this on for a locked group needs the group&apos;s
+                unlock.
               </small>
             </span>
           </label>
