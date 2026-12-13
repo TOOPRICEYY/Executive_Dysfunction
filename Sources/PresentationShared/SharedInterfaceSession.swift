@@ -214,6 +214,99 @@ final class SharedInterfaceSession: ObservableObject {
         return GroupCoverage.holders(for: subjects)
     }
 
+    #if os(macOS)
+    private typealias OverlapToken = String
+    #else
+    private typealias OverlapToken = AnyHashable
+    #endif
+
+    /// The targets this device enforces for one group, as `AccessOverlap`
+    /// compares them. iPhone: the compiled rule's Screen Time tokens and the
+    /// domains it actually shields; Mac: domains and app bundle identifiers.
+    private func overlapTargets(
+        id: UUID,
+        rule: CloudRulePreference?,
+        group: CloudBlockingGroup?
+    ) -> (domains: [String], items: Set<AccessOverlap.Item<OverlapToken>>) {
+        #if os(macOS)
+        let domains = rule?.domains.map(\.domain) ?? group?.targets?.domains.map(\.domain) ?? []
+        let apps = rule?.macApplicationIdentifiers ?? group?.targets?.macApplicationIdentifiers ?? []
+        return (domains, Set(apps.map { AccessOverlap.Item(kind: .app, token: $0.lowercased()) }))
+        #else
+        let compiled = model.rules.first { $0.id == id }
+            ?? model.activeTimedLockdowns.lazy.flatMap(\.rules).first { $0.id == id }
+        let selection = compiled?.selection ?? group.map(model.selectionForBlockingGroup) ?? FamilyActivitySelection()
+        let domains: [String]
+        if let compiled {
+            domains = Array(compiled.enforcedDomains)
+        } else if let rule {
+            domains = rule.domains.filter { rule.websiteCategories.contains($0.category) }.map(\.domain)
+        } else if let targets = group?.targets {
+            domains = targets.domains.filter { targets.websiteCategories.contains($0.category) }.map(\.domain)
+        } else {
+            domains = []
+        }
+        var items = Set<AccessOverlap.Item<OverlapToken>>()
+        for token in selection.applicationTokens { items.insert(.init(kind: .app, token: AnyHashable(token))) }
+        for token in selection.categoryTokens { items.insert(.init(kind: .category, token: AnyHashable(token))) }
+        for token in selection.webDomainTokens { items.insert(.init(kind: .website, token: AnyHashable(token))) }
+        return (domains, items)
+        #endif
+    }
+
+    /// Every group in force here, with whether it is blocking this instant.
+    /// Built once per snapshot; each group's access line is then answered
+    /// against it, so access on one group can say what another still holds.
+    private func accessOverlapGroups(
+        liveRules: [CloudRulePreference],
+        baselineIDs: Set<UUID>,
+        blockingConfirmed: Bool,
+        now: Date
+    ) -> [AccessOverlap.Group<OverlapToken>] {
+        var seen = Set<UUID>()
+        return liveRules.filter { seen.insert($0.id).inserted }.map { rule in
+            let state = GroupNowStatus.evaluate(
+                isEnabled: rule.isEnabled, windows: rule.windows, now: now,
+                allowanceUntil: pause(rule.id), lockdownUntil: model.lockdownExpirations[rule.id],
+                accessOpensAt: accessOpens(rule.id)
+            )
+            #if os(iOS)
+            let monitored = !model.monitorBudgetUnmonitored.contains(rule.id)
+            #else
+            let monitored = true
+            #endif
+            let targets = overlapTargets(id: rule.id, rule: rule, group: nil)
+            return AccessOverlap.Group(
+                id: rule.id,
+                name: baselineIDs.contains(rule.id) ? rule.name : "\(rule.name) (Retreat)",
+                isBlockingNow: state.isBlocking,
+                isEnforcedHere: blockingConfirmed && monitored && model.deviceRules.enforces(rule.id),
+                isAllowList: rule.enforcementMode == "fortressAllowList",
+                domains: targets.domains,
+                items: targets.items
+            )
+        }
+    }
+
+    /// The contract's `alsoBlockedBy`, or nil when nothing overlaps.
+    private func alsoBlockedBy(
+        id: UUID,
+        rule: CloudRulePreference?,
+        group: CloudBlockingGroup?,
+        isAllowList: Bool,
+        among groups: [AccessOverlap.Group<OverlapToken>]
+    ) -> [[String: Any]]? {
+        let targets = overlapTargets(id: id, rule: rule, group: group)
+        let subject = AccessOverlap.Group(id: id, name: "", isBlockingNow: false, isEnforcedHere: true,
+            isAllowList: isAllowList, domains: targets.domains, items: targets.items)
+        let findings = AccessOverlap.findings(for: subject, among: groups).prefix(8)
+        guard !findings.isEmpty else { return nil }
+        return findings.map {
+            ["groupID": $0.groupID.uuidString, "groupName": $0.groupName, "items": $0.items,
+             "websites": $0.websites, "apps": $0.apps, "categories": $0.categories, "examples": $0.examples]
+        }
+    }
+
     private func nowObject(
         _ state: GroupNowState,
         now: Date,
@@ -287,11 +380,16 @@ final class SharedInterfaceSession: ObservableObject {
         let blockingConfirmed: Bool
         if case .limited = model.enforcementHealth { blockingConfirmed = enabled } else { blockingConfirmed = confirmed }
         let controller = model.enforcement
+        // A publish that keeps failing is a problem to show, but it does not
+        // enter the action gate's `filterUnhealthy`, so it unlocks nothing.
+        let publishProblem = controller.isBlockingDisabled ? nil : model.policyPublishProblem
         let warning = controller.activationSafetyRequiresRestart || controller.recoveryWarning != nil || controller.deliveryError != nil
+            || publishProblem != nil
         let headline: String
         if controller.activationSafetyRequiresRestart { headline = "Safety locked" }
         else if controller.recoveryWarning != nil { headline = "Needs attention" }
         else if controller.deliveryError != nil { headline = "Delivery error" }
+        else if publishProblem != nil { headline = "Needs attention" }
         else if controller.isBlockingDisabled, controller.temporaryDisableEndsAt != nil { headline = "Web filter paused" }
         else if controller.isBlockingDisabled { headline = "Web filter off" }
         else if controller.status == .active { headline = FilterEnforcementSummary.isHealthy(model.enforcementHealth) ? "Web filter on" : "Needs attention" }
@@ -309,6 +407,8 @@ final class SharedInterfaceSession: ObservableObject {
             enforcement["problem"] = failure
         } else if let recovery = controller.recoveryWarning {
             enforcement["problem"] = recovery
+        } else if let publishProblem {
+            enforcement["problem"] = publishProblem
         }
         // A time-boxed pause says when blocking returns, in plain words.
         if controller.isBlockingDisabled, !controller.isRemoving, let returns = controller.temporaryDisableEndsAt {
@@ -400,6 +500,8 @@ final class SharedInterfaceSession: ObservableObject {
         #endif
         let baselineIDs = Set(model.baseline.blockingGroups.map(\.id))
         let coverage = coverageHolders(liveRules: liveRules, baselineIDs: baselineIDs, now: now)
+        let overlapGroups = accessOverlapGroups(liveRules: liveRules, baselineIDs: baselineIDs,
+                                                blockingConfirmed: blockingConfirmed, now: now)
         let groups: [[String: Any]] = try model.baseline.blockingGroups.map { original in
             let group = original.owningTargets(from: model.activityGroups, containerPolicy: model.baseline.modificationPolicy)
             var value = try object(SharedInterfaceGroup(group))
@@ -486,6 +588,12 @@ final class SharedInterfaceSession: ObservableObject {
             }
             if let until = pause(group.id) { value["suspendedUntil"] = iso(until) }
             if let opens = accessOpens(group.id) { value["accessOpensAt"] = iso(opens) }
+            // What access on this group would leave blocked by others. Shown,
+            // never used to decide or change the grant.
+            if let overlap = alsoBlockedBy(id: group.id, rule: liveRules.first { $0.id == group.id }, group: group,
+                                           isAllowList: group.enforcementMode == "fortressAllowList", among: overlapGroups) {
+                value["alsoBlockedBy"] = overlap
+            }
             // The headline counts only what this device confirms enforcing; a
             // group with no targets here, or left off this device, is not.
             summaryGroups.append(.init(name: group.name, state: state, isEnforced: value["status"] as? String != "unsupported"))
@@ -507,6 +615,10 @@ final class SharedInterfaceSession: ObservableObject {
                     "lock": Self.policyKinds[rule.lockdown.severity] ?? "inherited",
                     "delayDays": min(365, max(0, rule.lockdown.unlockDelayDays)),
                     "targets": HoldfastPresentation.targets(rule: rule)]
+            if let overlap = alsoBlockedBy(id: rule.id, rule: rule, group: nil,
+                                           isAllowList: rule.enforcementMode == "fortressAllowList", among: overlapGroups) {
+                value["alsoBlockedBy"] = overlap
+            }
             #if os(iOS)
             // A block screen may name this copy; the answer needs its compiled
             // policy. `answerAccessRequest` re-checks it against `model.rules`.
@@ -1177,19 +1289,19 @@ final class SharedInterfaceSession: ObservableObject {
                 let intent: BypassEvent.Intent = reason == "conscious" ? .consciousIntervention : .eDulgance
                 #if os(macOS)
                 guard model.allowsTemporaryPause(for: id), model.availablePauseDurations(for: id).contains(duration) else { throw SharedInterfaceError("This group cannot grant that temporary allowance.") }
-                let words = model.pausePassageWordCount(for: id)
+                let words = model.pausePassageWordCount(for: id, duration: duration)
                 #else
                 guard model.lockdownExpirations[id] == nil, model.availableTemporaryAccessDurations(for: id).contains(duration) else { throw SharedInterfaceError("This group cannot grant that temporary allowance.") }
-                let words = model.timeAllowancePassageWordCount(for: id)
+                let words = model.timeAllowancePassageWordCount(for: id, duration: duration)
                 #endif
                 let detail = try accessDetail(id, duration)
                 return try issue(title: "Temporary access", passage: CommitmentPassage.generate(wordCount: words), detail: detail) { [weak self] _ in
                     guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
                     #if os(macOS)
-                    guard model.pausePassageWordCount(for: id) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
+                    guard model.pausePassageWordCount(for: id, duration: duration) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
                     try ensure(model.grantTemporaryPause(for: id, duration: duration, verifiedWordCount: words, intent: intent, reflection: answer))
                     #else
-                    guard model.timeAllowancePassageWordCount(for: id) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
+                    guard model.timeAllowancePassageWordCount(for: id, duration: duration) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
                     try ensure(model.grantTimeAllowance(for: id, duration: duration, verifiedWordCount: words, intent: intent, reflection: answer))
                     #endif
                 }
@@ -1328,11 +1440,11 @@ final class SharedInterfaceSession: ObservableObject {
                 throw SharedInterfaceError("This request expired or no longer matches that group.")
             }
             let intent: BypassEvent.Intent = reason == "conscious" ? .consciousIntervention : .eDulgance
-            let words = model.timeAllowancePassageWordCount(for: groupID)
+            let words = model.timeAllowancePassageWordCount(for: groupID, duration: duration)
             let detail = try accessDetail(groupID, duration)
             return try issue(title: "Temporary access", passage: CommitmentPassage.generate(wordCount: words), detail: detail) { [weak self] _ in
                 guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
-                guard model.timeAllowancePassageWordCount(for: groupID) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
+                guard model.timeAllowancePassageWordCount(for: groupID, duration: duration) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
                 try ensure(model.grantPendingTemporaryAccess(requestID: requestID, for: groupID, duration: duration,
                     verifiedWordCount: words, intent: intent, reflection: answer))
             }

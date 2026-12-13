@@ -8,6 +8,9 @@ struct BlockPagePauseChallenge: Equatable, Sendable {
     var passage: String
     var issuedAt: Date
     var expiresAt: Date
+    /// Issued for pauses longer than an hour, with the longer passage. A
+    /// challenge redeems only durations on its own side of the hour.
+    var isLong = false
 }
 
 enum BlockPagePauseChallengeError: Error, Equatable {
@@ -40,7 +43,7 @@ enum BlockPageConfirmationPassage {
     ]
 
     static func generate(wordCount: Int) -> String {
-        let target = max(20, min(300, wordCount))
+        let target = max(20, min(BlockPagePauseDuration.maximumPassageWords, wordCount))
         let verification = ["Verification", "words:"]
             + (0..<6).compactMap { _ in verificationWords.randomElement() }
         let bodyTarget = max(0, target - verification.count)
@@ -113,6 +116,7 @@ final class BlockPagePauseChallengeStore: @unchecked Sendable {
         host rawHost: String,
         rule: BlockPageRuleDescriptor,
         policyRevision: UInt64,
+        long: Bool = false,
         at now: Date = Date()
     ) -> Result<BlockPagePauseChallenge, BlockPagePauseChallengeError> {
         guard let host = BlockPageHostPolicy.normalizedDomain(rawHost),
@@ -128,9 +132,12 @@ final class BlockPagePauseChallengeStore: @unchecked Sendable {
             host: host,
             rule: rule,
             policyRevision: policyRevision,
-            passage: passageGenerator(rule.passageWordCount),
+            passage: passageGenerator(BlockPagePauseDuration.passageWordCount(
+                base: rule.passageWordCount,
+                seconds: long ? BlockPagePauseDuration.longestMinutes * 60 : BlockPagePauseDuration.legacyLongestSeconds)),
             issuedAt: now,
-            expiresAt: now.addingTimeInterval(lifetime)
+            expiresAt: now.addingTimeInterval(lifetime),
+            isLong: long
         )
 
         lock.lock()
@@ -188,7 +195,8 @@ final class BlockPagePauseChallengeStore: @unchecked Sendable {
             recordFailureLocked(at: now)
             return .failure(.policyChanged)
         }
-        guard BlockPagePauseDuration.allowedSeconds.contains(durationSeconds) else {
+        guard BlockPagePauseDuration.allowedSeconds.contains(durationSeconds),
+              BlockPagePauseDuration.isLong(durationSeconds) == challenge.isLong else {
             failLocked(token: token, entry: &entry, at: now)
             return .failure(.unsupportedDuration)
         }

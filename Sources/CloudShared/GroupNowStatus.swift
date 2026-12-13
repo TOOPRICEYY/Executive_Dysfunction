@@ -333,6 +333,15 @@ enum GroupCoverage {
         var targets: Set<String>
     }
 
+    /// Lowercased, trimmed, without a trailing dot or a leading `www.`: `www.`
+    /// is a spelling of the same site, not a different target. Nil when empty.
+    static func normalizedDomain(_ domain: String) -> String? {
+        var value = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if value.hasSuffix(".") { value.removeLast() }
+        if value.hasPrefix("www.") { value = String(value.dropFirst(4)) }
+        return value.isEmpty ? nil : value
+    }
+
     /// Portable targets, namespaced so a domain can never collide with a
     /// category or a bundle identifier.
     static func targets(
@@ -342,10 +351,8 @@ enum GroupCoverage {
     ) -> Set<String> {
         var value = Set<String>()
         for domain in domains {
-            let trimmed = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !trimmed.isEmpty else { continue }
-            // www. is a spelling of the same site, not a different target.
-            value.insert("site:" + (trimmed.hasPrefix("www.") ? String(trimmed.dropFirst(4)) : trimmed))
+            guard let site = normalizedDomain(domain) else { continue }
+            value.insert("site:" + site)
         }
         for category in websiteCategories { value.insert("category:" + category.lowercased()) }
         for identifier in applicationIdentifiers { value.insert("app:" + identifier.lowercased()) }
@@ -400,5 +407,110 @@ enum GroupCoverage {
             result[subject.id] = Holder(name: best.label, isComplete: covered == subject.targets)
         }
         return result
+    }
+}
+
+/// What stays blocked when one group's temporary access opens.
+///
+/// Screen Time and the Mac filter block a target if any active group names
+/// it, so access on one group lifts only that group's hold. When another group
+/// that is blocking right now names some of the same apps or sites, those stay
+/// blocked, and the person needs to hear so before typing a passage rather
+/// than conclude the grant failed. This only reports; it never changes a grant.
+///
+/// Generic over the device-local token type so the comparison can be tested
+/// with strings: on iPhone the tokens are Screen Time's opaque application,
+/// category and web-domain tokens, which are equal for the same item on the
+/// same device; on the Mac they are bundle identifiers.
+///
+/// Limits, deliberately: an app in one group and its category in another
+/// cannot be related (token contents are opaque), so only identical tokens
+/// count. An allow-list group is compared by website only, because which
+/// device-local items it leaves open cannot be told from tokens. A group that
+/// is itself an allow-list has nothing to report: its "targets" are what it allows.
+enum AccessOverlap {
+    enum Kind: Hashable, Sendable {
+        case app
+        case category
+        /// A Screen Time website selection (an opaque token, no readable name).
+        case website
+    }
+
+    struct Item<Token: Hashable>: Hashable {
+        var kind: Kind
+        var token: Token
+    }
+
+    struct Group<Token: Hashable> {
+        var id: UUID
+        var name: String
+        /// Blocking or locked down at this instant (not paused by its own access).
+        var isBlockingNow: Bool
+        /// Enforced on this device: on it, with blocking confirmed here.
+        var isEnforcedHere: Bool
+        var isAllowList: Bool = false
+        var domains: [String] = []
+        var items: Set<Item<Token>> = []
+    }
+
+    /// One other group and what of the subject's it keeps blocked.
+    struct Finding: Equatable, Sendable {
+        var groupID: UUID
+        var groupName: String
+        /// Websites: shared domains plus shared Screen Time website tokens.
+        var websites: Int
+        var apps: Int
+        var categories: Int
+        /// Up to `exampleLimit` of the shared domains, the subject's spelling.
+        var examples: [String]
+
+        var items: Int { websites + apps + categories }
+    }
+
+    static let exampleLimit = 3
+
+    /// Same site, or one a subdomain of the other. Both sides normalized.
+    static func domainsOverlap(_ a: String, _ b: String) -> Bool {
+        a == b || a.hasSuffix("." + b) || b.hasSuffix("." + a)
+    }
+
+    /// `subject` is the group whose access is opening; `groups` may include it
+    /// (it is skipped). Widest finding first, then by name.
+    static func findings<Token: Hashable>(for subject: Group<Token>, among groups: [Group<Token>]) -> [Finding] {
+        guard !subject.isAllowList else { return [] }
+        var seen = Set<String>()
+        let domains = subject.domains.compactMap(GroupCoverage.normalizedDomain).filter { seen.insert($0).inserted }
+        guard !domains.isEmpty || !subject.items.isEmpty else { return [] }
+
+        var result: [Finding] = []
+        for other in groups where other.id != subject.id && other.isBlockingNow && other.isEnforcedHere {
+            let otherDomains = other.domains.compactMap(GroupCoverage.normalizedDomain)
+            let sharedDomains: [String]
+            let sharedItems: Set<Item<Token>>
+            if other.isAllowList {
+                // Blocks every site it does not allow (a site is allowed with
+                // its subdomains).
+                sharedDomains = domains.filter { site in
+                    !otherDomains.contains { site == $0 || site.hasSuffix("." + $0) }
+                }
+                sharedItems = []
+            } else {
+                sharedDomains = domains.filter { site in otherDomains.contains { domainsOverlap(site, $0) } }
+                sharedItems = subject.items.intersection(other.items)
+            }
+            guard !sharedDomains.isEmpty || !sharedItems.isEmpty else { continue }
+            func count(_ kind: Kind) -> Int { sharedItems.filter { $0.kind == kind }.count }
+            result.append(Finding(
+                groupID: other.id,
+                groupName: other.name,
+                websites: sharedDomains.count + count(.website),
+                apps: count(.app),
+                categories: count(.category),
+                examples: Array(sharedDomains.sorted().prefix(exampleLimit))
+            ))
+        }
+        return result.sorted {
+            $0.items != $1.items ? $0.items > $1.items : $0.groupName < $1.groupName
+        }
     }
 }

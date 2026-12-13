@@ -329,4 +329,100 @@ extension GroupNowStatusTests {
             XCTFail("Not blocking on its own schedule, so it is not waiting")
         }
     }
+
+    // MARK: - Access overlap
+
+    private typealias Overlap = AccessOverlap.Group<String>
+
+    private func overlapGroup(
+        _ name: String,
+        blocking: Bool = true,
+        enforced: Bool = true,
+        allowList: Bool = false,
+        domains: [String] = [],
+        apps: [String] = [],
+        categories: [String] = [],
+        websites: [String] = []
+    ) -> Overlap {
+        var items = Set<AccessOverlap.Item<String>>()
+        apps.forEach { items.insert(.init(kind: .app, token: $0)) }
+        categories.forEach { items.insert(.init(kind: .category, token: $0)) }
+        websites.forEach { items.insert(.init(kind: .website, token: $0)) }
+        return Overlap(id: UUID(), name: name, isBlockingNow: blocking, isEnforcedHere: enforced,
+                       isAllowList: allowList, domains: domains, items: items)
+    }
+
+    func testAccessOverlapMatchesDomainsAcrossWwwAndSubdomains() {
+        let mail = overlapGroup("Mail", domains: ["www.Gmail.com", "mail.google.com", "news.example.com", "reddit.com"])
+        let work = overlapGroup("Work focus", domains: ["gmail.com", "google.com", "example.com", "news.example.com.", "old.reddit.org"])
+
+        let findings = AccessOverlap.findings(for: mail, among: [mail, work])
+
+        XCTAssertEqual(findings.count, 1)
+        XCTAssertEqual(findings.first?.groupName, "Work focus")
+        XCTAssertEqual(findings.first?.websites, 3)
+        XCTAssertEqual(findings.first?.examples, ["gmail.com", "mail.google.com", "news.example.com"])
+    }
+
+    func testAccessOverlapReportsAParentDomainBlockedOnlyInPart() {
+        let google = overlapGroup("Google", domains: ["google.com"])
+        let work = overlapGroup("Work", domains: ["mail.google.com"])
+
+        XCTAssertEqual(AccessOverlap.findings(for: google, among: [work]).first?.websites, 1)
+    }
+
+    func testAccessOverlapCountsSharedTokensByKind() {
+        let mail = overlapGroup("Mail", apps: ["gmail", "outlook", "slack"], categories: ["social"], websites: ["tokenA"])
+        let work = overlapGroup("Work", apps: ["gmail", "slack", "notes"], categories: ["social", "games"], websites: ["tokenA", "tokenB"])
+
+        let finding = AccessOverlap.findings(for: mail, among: [work]).first
+
+        XCTAssertEqual(finding?.apps, 2)
+        XCTAssertEqual(finding?.categories, 1)
+        XCTAssertEqual(finding?.websites, 1)
+        XCTAssertEqual(finding?.items, 4)
+        XCTAssertEqual(finding?.examples, [])
+    }
+
+    /// An app in one group and its category in another cannot be related
+    /// from opaque tokens, so it is not claimed.
+    func testAccessOverlapDoesNotGuessAppInCategory() {
+        let mail = overlapGroup("Mail", apps: ["gmail"])
+        let work = overlapGroup("Work", categories: ["productivity"])
+
+        XCTAssertTrue(AccessOverlap.findings(for: mail, among: [work]).isEmpty)
+    }
+
+    func testAccessOverlapIgnoresGroupsNotBlockingOrNotEnforcedHereAndItself() {
+        let mail = overlapGroup("Mail", domains: ["gmail.com"], apps: ["gmail"])
+        let idle = overlapGroup("Idle", blocking: false, domains: ["gmail.com"])
+        let elsewhere = overlapGroup("Elsewhere", enforced: false, apps: ["gmail"])
+        var copy = mail
+        copy.name = "Mail again"
+
+        XCTAssertTrue(AccessOverlap.findings(for: mail, among: [mail, idle, elsewhere, copy]).isEmpty)
+        XCTAssertTrue(AccessOverlap.findings(for: overlapGroup("Empty"), among: [idle]).isEmpty)
+    }
+
+    func testAccessOverlapOrdersWidestFirst() {
+        let mail = overlapGroup("Mail", domains: ["a.com", "b.com"], apps: ["x"])
+        let small = overlapGroup("Small", domains: ["a.com"])
+        let wide = overlapGroup("Wide", domains: ["a.com", "b.com"])
+
+        XCTAssertEqual(AccessOverlap.findings(for: mail, among: [small, wide]).map(\.groupName), ["Wide", "Small"])
+    }
+
+    /// An allow-list blocks every site it does not allow; its device-local
+    /// items cannot be judged, and an allow-list subject has no block targets.
+    func testAccessOverlapWithAllowListGroups() {
+        let mail = overlapGroup("Mail", domains: ["gmail.com", "docs.google.com"], apps: ["gmail"])
+        let fortress = overlapGroup("Fortress", allowList: true, domains: ["google.com"], apps: ["notes"])
+
+        let finding = AccessOverlap.findings(for: mail, among: [fortress]).first
+        XCTAssertEqual(finding?.examples, ["gmail.com"])
+        XCTAssertEqual(finding?.apps, 0)
+
+        let allowSubject = overlapGroup("Allow", allowList: true, domains: ["gmail.com"])
+        XCTAssertTrue(AccessOverlap.findings(for: allowSubject, among: [overlapGroup("Work", domains: ["gmail.com"])]).isEmpty)
+    }
 }

@@ -11,8 +11,52 @@ export function minutesText(minutes: number): string {
   return rest ? `${unit(h, "hour")} ${unit(rest, "minute")}` : unit(h, "hour");
 }
 
-/** What an older host that sends no `durations` was always offered. */
-export const fallbackDurations = [1, 5, 10, 30, 60];
+/**
+ * Offered (within the maximum) when a host sends no `durations`. Every
+ * current host sends them; the host still refuses anything it cannot grant.
+ */
+export const fallbackDurations = [1, 5, 10, 30, 60, 120, 240, 480];
+/** The longest passage any host asks for. */
+export const maximumPassageWords = 38400;
+/** How many one-hour passages any request longer than an hour needs. */
+export const longAccessPassageMultiplier = 2;
+/**
+ * The passage a request of `minutes` needs, from the one-hour passage: an hour
+ * or less needs the one-hour passage; any longer request needs
+ * `longAccessPassageMultiplier` times it, capped at `maximumPassageWords`.
+ */
+export function passageWordsFor(minutes: number, oneHourWords: number): number {
+  if (minutes <= 60) return oneHourWords;
+  return Math.min(
+    maximumPassageWords,
+    oneHourWords * longAccessPassageMultiplier,
+  );
+}
+/**
+ * "8 hours needs a 320-word passage." When the host sends no current
+ * requirement the device may raise it, so the base is a floor.
+ */
+export function passageLengthText(
+  group: AccessChoice,
+  minutes: number,
+): string {
+  const current = group.temporaryPassageWords;
+  const words = passageWordsFor(
+    minutes,
+    current ?? group.temporaryPolicy.words,
+  );
+  return current === undefined
+    ? `${minutesText(minutes)} needs a passage of at least ${words} words.`
+    : `${minutesText(minutes)} needs ${article(words)} ${words}-word passage.`;
+}
+/** "an 80-word", "an 11-word", "a 320-word": said aloud, not spelled. */
+function article(n: number): string {
+  const d = String(n);
+  const an =
+    d.startsWith("8") ||
+    (d.length % 3 === 2 && (d.startsWith("11") || d.startsWith("18")));
+  return an ? "an" : "a";
+}
 /**
  * The minutes the access dialog offers: exactly the host's `durations` when it
  * sends them (an empty list means none now), otherwise the old fixed list
@@ -51,9 +95,13 @@ export function temporaryPassageDescription(
   const prefix = timing ? `${timing} ` : "";
   const base = group.temporaryPolicy.words;
   const current = group.temporaryPassageWords;
+  // Longer requests multiply the one-hour passage: say which one this is.
+  const label =
+    minutes !== undefined && minutes > 60
+      ? "One-hour requirement"
+      : "Current requirement";
   if (current === undefined)
     return `${prefix}Base passage: ${base} words. Your device calculates the current requirement, including increases from previous temporary access.`;
-  if (current === base)
-    return `${prefix}Current requirement: ${current} words.`;
-  return `${prefix}Current requirement: ${current} words (${base}-word base, increased after previous temporary access).`;
+  if (current === base) return `${prefix}${label}: ${current} words.`;
+  return `${prefix}${label}: ${current} words (${base}-word base, increased after previous temporary access).`;
 }

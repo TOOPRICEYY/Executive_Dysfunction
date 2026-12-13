@@ -14,6 +14,9 @@ struct BlockPageRuleStatus: Codable, Equatable, Identifiable {
     var policyFingerprint: String
     var requiresAppForTemporaryAccess: Bool? = nil
     var maximumTemporaryAccessMinutes: Int? = nil
+    /// The longest block-page pause this filter accepts (see
+    /// `BlockPageRuleDescriptor.longestPauseMinutes`).
+    var longestPauseMinutes: Int? = nil
 }
 
 /// Structured proof that the macOS provider has finished applying the exact
@@ -105,7 +108,8 @@ struct FilterEnforcementStatus: Codable, Equatable {
                 passageWordCount: rule.lockdown.effectiveTemporaryAccessPassageWordCount,
                 policyFingerprint: policy.temporaryPauseFingerprint(for: rule.id),
                 requiresAppForTemporaryAccess: !forced.contains(rule.id) && rule.lockdown.permitsAnyTemporaryAccess && rule.lockdown.needsNativeTemporaryAccess,
-                maximumTemporaryAccessMinutes: rule.lockdown.effectiveMaximumTemporaryAccessMinutes
+                maximumTemporaryAccessMinutes: rule.lockdown.effectiveMaximumTemporaryAccessMinutes,
+                longestPauseMinutes: BlockPagePauseDuration.longestMinutes
             )
         }
         blockPageRules = pageRules.isEmpty ? nil : pageRules
@@ -258,6 +262,9 @@ enum FilterEnforcementSummary {
         case notReporting
         case stale(seconds: Int)
         case behind(published: UInt64, enforcing: UInt64)
+        /// Running in pass-through with no policy at all (revision 0). Only a
+        /// first install should ever see this; it is never healthy.
+        case noPolicy
         case applying(revision: UInt64)
         case limited(revision: UInt64, missing: [String])
         case idle(revision: UInt64)
@@ -277,6 +284,7 @@ enum FilterEnforcementSummary {
         if let published, status.revision < published {
             return .behind(published: published, enforcing: status.revision)
         }
+        if status.revision == 0 { return .noPolicy }
         if let settings = status.macFilterSettings,
            settings.isFiltering == true, !settings.isReady {
             return .limited(revision: status.revision, missing: settings.missingRetryGuardDomainSuffixes ?? [])
@@ -300,6 +308,8 @@ enum FilterEnforcementSummary {
             "Filter last reported \(seconds)s ago. Current enforcement is not confirmed by a fresh heartbeat."
         case let .behind(published, enforcing):
             "Filter is behind: enforcing revision \(enforcing), app published \(published). New rules are not applied."
+        case .noPolicy:
+            "Filter is running without a policy, so it blocks nothing. Holdfast has not delivered one to it yet."
         case let .applying(revision):
             "Filter is applying revision \(revision); web enforcement is not ready yet."
         case let .limited(revision, missing):
@@ -314,7 +324,7 @@ enum FilterEnforcementSummary {
     static func isHealthy(_ health: Health) -> Bool {
         switch health {
         case .enforcing, .idle: true
-        case .notReporting, .stale, .behind, .applying, .limited: false
+        case .notReporting, .stale, .behind, .noPolicy, .applying, .limited: false
         }
     }
 }

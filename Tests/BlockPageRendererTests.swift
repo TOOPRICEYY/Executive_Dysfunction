@@ -280,6 +280,36 @@ final class BlockPageRendererTests: XCTestCase {
         )
     }
 
+    /// Longer than an hour has its own challenge with twice the passage, and
+    /// neither challenge redeems the other side of the hour.
+    func testLongPauseChallengeHasTwiceThePassageAndOnlyRedeemsLongDurations() throws {
+        var rule = pauseRule(domains: ["twitter.com"])
+        rule.maximumTemporaryAccessMinutes = 480
+        rule.longestPauseMinutes = 480
+        let store = BlockPagePauseChallengeStore()
+        let short = try store.issue(host: "twitter.com", rule: rule, policyRevision: 4, at: now).get()
+        let long = try store.issue(host: "twitter.com", rule: rule, policyRevision: 4, long: true, at: now).get()
+        XCTAssertEqual(short.passage.split(separator: " ").count, 40)
+        XCTAssertEqual(long.passage.split(separator: " ").count, 80)
+        XCTAssertTrue(long.isLong)
+
+        XCTAssertEqual(store.redeem(token: short.token, host: "twitter.com", ruleID: rule.id, durationSeconds: 7_200,
+            typedPassage: short.passage, currentRule: rule, currentPolicyRevision: 4, at: now), .failure(.unsupportedDuration))
+        XCTAssertEqual(store.redeem(token: long.token, host: "twitter.com", ruleID: rule.id, durationSeconds: 3_600,
+            typedPassage: long.passage, currentRule: rule, currentPolicyRevision: 4, at: now), .failure(.unsupportedDuration))
+        let pause = try store.redeem(token: long.token, host: "twitter.com", ruleID: rule.id, durationSeconds: 14_400,
+            typedPassage: long.passage, currentRule: rule, currentPolicyRevision: 4, at: now).get()
+        XCTAssertEqual(pause.expiresAt, now.addingTimeInterval(14_400))
+
+        let html = BlockPageRenderer.html(host: "twitter.com", status: nil, temporaryPauseOptions: [
+            BlockPageTemporaryPauseOption(rule: rule, challenge: short, offeredSeconds: [600, 3_600]),
+            BlockPageTemporaryPauseOption(rule: rule, challenge: long, offeredSeconds: [7_200, 28_800])
+        ], now: now)
+        XCTAssertTrue(html.contains("2 hours or more (80-word passage)"))
+        XCTAssertTrue(html.contains("value=\"28800\" disabled>8 hours</button>"))
+        XCTAssertTrue(html.contains("id=\"passage-aaaaaaaa-1111-2222-3333-444444444444-long\""))
+    }
+
     func testBrowserPassageHasThirtyMinutesButStillExpires() throws {
         let rule = pauseRule(domains: ["twitter.com"])
         for elapsed: TimeInterval in [29 * 60, 30 * 60] {

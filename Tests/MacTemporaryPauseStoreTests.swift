@@ -223,6 +223,64 @@ extension MacTemporaryPauseStoreTests {
         }
     }
 
+    // MARK: - Longer than an hour
+
+    func testLongDurationsAreOfferedOnlyWithinTheMaximumAndRemainingBudget() {
+        let now = Date()
+        var subject = rule(maximumHours: 8)
+        subject.lockdown.maximumTemporaryAccessMinutes = 480
+        XCTAssertEqual(MacTemporaryPauseStore.availableDurations(for: subject, at: now, defaults: defaults).map(\.minutes),
+                       [1, 5, 10, 30, 60, 120, 240, 480])
+        // Five hours already held on another device leaves three.
+        XCTAssertEqual(MacTemporaryPauseStore.availableDurations(for: subject, at: now, defaults: defaults,
+                                                                 otherDeviceMinutes: 300).map(\.minutes),
+                       [1, 5, 10, 30, 60, 120])
+
+        var twoHours = subject
+        twoHours.lockdown.maximumTemporaryAccessMinutes = 120
+        XCTAssertEqual(MacTemporaryPauseStore.availableDurations(for: twoHours, at: now, defaults: defaults).map(\.minutes),
+                       [1, 5, 10, 30, 60, 120])
+        XCTAssertEqual(MacTemporaryPauseStore.grant(.fourHours, for: twoHours, at: now, defaults: defaults),
+                       .failure(.exceedsSessionMaximum(maximumMinutes: 120)))
+
+        guard case let .success(pause) = MacTemporaryPauseStore.grant(.fourHours, for: subject, at: now, defaults: defaults) else {
+            return XCTFail("Four hours must fit an eight-hour maximum")
+        }
+        XCTAssertEqual(pause.expiresAt.timeIntervalSince(now), 4 * 3_600, accuracy: 1)
+        XCTAssertEqual(pause.grantCount, 1, "One request is one grant, however long")
+        XCTAssertEqual(MacTemporaryPauseStore.availableDurations(for: subject, at: now, defaults: defaults).map(\.minutes),
+                       [1, 5, 10, 30, 60, 120, 240])
+    }
+
+    func testLongPauseNeedsTwiceTheOneHourPassageIncludingGrowth() {
+        let now = Date()
+        var subject = rule(maximumHours: 8, passageWordCount: 40)
+        subject.lockdown.maximumTemporaryAccessMinutes = 480
+        for duration in [TemporaryAccessDuration.tenMinutes, .sixtyMinutes] {
+            XCTAssertEqual(MacTemporaryPauseStore.passageWordCount(for: subject, duration: duration, at: now, defaults: defaults), 40)
+        }
+        for duration in [TemporaryAccessDuration.twoHours, .fourHours, .eightHours] {
+            XCTAssertEqual(MacTemporaryPauseStore.passageWordCount(for: subject, duration: duration, at: now, defaults: defaults), 80)
+        }
+        // The session doubling applies first, then the long multiple.
+        _ = MacTemporaryPauseStore.grant(.thirtyMinutes, for: subject, at: now, defaults: defaults)
+        XCTAssertEqual(MacTemporaryPauseStore.passageWordCount(for: subject, duration: .sixtyMinutes, at: now, defaults: defaults), 80)
+        XCTAssertEqual(MacTemporaryPauseStore.passageWordCount(for: subject, duration: .fourHours, at: now, defaults: defaults), 160)
+
+        // Backoff growth too.
+        var backoff = rule(maximumHours: 8, passageWordCount: 30)
+        backoff.lockdown.temporaryAllowanceResetDays = 2
+        XCTAssertEqual(MacTemporaryPauseStore.passageWordCount(for: backoff, duration: .twoHours, at: now, defaults: defaults,
+                                                               otherDeviceGrants: 2), 30 * 3 * 2)
+    }
+
+    func testLongPassageIsCappedAtTheMaximumPassageLength() {
+        XCTAssertEqual(TimeAllowancePolicy.passageWordCount(oneHour: 19_200, for: .twoHours), 38_400)
+        XCTAssertEqual(TimeAllowancePolicy.passageWordCount(oneHour: 30_000, for: .eightHours), 38_400)
+        XCTAssertEqual(TimeAllowancePolicy.passageWordCount(oneHour: 38_400, for: .fourHours), 38_400)
+        XCTAssertEqual(TimeAllowancePolicy.passageWordCount(oneHour: 38_400, for: .sixtyMinutes), 38_400)
+    }
+
     // MARK: - Access delay
 
     private func waitedRule(_ wait: Int) -> DesktopEnforcementRule {
@@ -357,5 +415,48 @@ extension MacTemporaryPauseStoreTests {
         XCTAssertEqual(KeychainProtectedLedger.classify(errSecMissingEntitlement), .fallback)
         XCTAssertEqual(KeychainProtectedLedger.classify(errSecNotAvailable), .fallback)
         XCTAssertEqual(KeychainProtectedLedger.classify(errSecItemNotFound), .other)
+    }
+
+    // MARK: Block-page grants reach other devices
+
+    private func browserEvent(_ group: UUID, minutes: Int, endsIn: TimeInterval, at now: Date,
+                              source: BypassEvent.Source = .browser, id: UUID = UUID()) -> BypassEvent {
+        BypassEvent(id: id, groupID: group, groupName: "G", grantedAt: now.addingTimeInterval(-60),
+                    expiresAt: now.addingTimeInterval(endsIn), grantedMinutes: minutes, source: source)
+    }
+
+    func testABlockPageGrantIsSharedOnceWhileItRuns() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let group = UUID()
+        let event = browserEvent(group, minutes: 10, endsIn: 540, at: now)
+        let first = BrowserPauseSharing.sharesToPublish(events: [event], alreadyShared: [], appPauseEnds: [:], at: now)
+        XCTAssertEqual(first, [.init(ruleID: group, minutesGranted: 10, endsAt: event.expiresAt, eventID: event.id)])
+        XCTAssertTrue(BrowserPauseSharing.sharesToPublish(
+            events: [event], alreadyShared: [event.id], appPauseEnds: [:], at: now).isEmpty,
+            "A grant already published is not published again")
+    }
+
+    func testExpiredAppAndDisableEventsAreNotShared() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let events = [
+            browserEvent(UUID(), minutes: 5, endsIn: -1, at: now),
+            browserEvent(UUID(), minutes: 5, endsIn: 300, at: now, source: .app),
+            browserEvent(BypassEvent.allWebBlocksGroupID, minutes: 10, endsIn: 300, at: now, source: .browser),
+            browserEvent(UUID(), minutes: 0, endsIn: 300, at: now),
+        ]
+        XCTAssertTrue(BrowserPauseSharing.sharesToPublish(events: events, alreadyShared: [], appPauseEnds: [:], at: now).isEmpty)
+    }
+
+    func testOnlyTheLatestGrantPerGroupAndNeverOverALongerAppPause() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let group = UUID(), other = UUID()
+        let short = browserEvent(group, minutes: 5, endsIn: 240, at: now)
+        let long = browserEvent(group, minutes: 30, endsIn: 1_740, at: now)
+        let covered = browserEvent(other, minutes: 5, endsIn: 240, at: now)
+        let shares = BrowserPauseSharing.sharesToPublish(
+            events: [short, long, covered], alreadyShared: [],
+            appPauseEnds: [other: now.addingTimeInterval(3_600)], at: now)
+        XCTAssertEqual(shares.map(\.eventID), [long.id],
+            "The group's last-ending grant is shared; a group with a longer app pause keeps that record")
     }
 }

@@ -27,7 +27,8 @@ private:
     Json ApplyChallenge(const Json& command, int64_t now);
     const Json& Group(const std::string& id) const;
     bool Unlocked(const Json& group, int64_t now) const;
-    int PassageWords(const Json& group, int64_t now) const;
+    // Words a request of `minutes` needs now: the one-hour passage, doubled for requests longer than an hour.
+    int PassageWords(const Json& group, int64_t now, int minutes = 60) const;
 };
 std::string ISOTime(int64_t seconds);
 std::string NewIdentifier();

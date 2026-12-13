@@ -56,9 +56,13 @@ bypass history is trimmed oldest-first to about 1 MiB.
 
 - A save that loosens a group (fewer targets, shorter windows, weaker lock,
   more or easier temporary access, shorter wait) needs the group unlocked.
-- Temporary access: 10, 30 or 60 minutes within the group's session maximum
-  (10–480). The passage doubles with each grant in a live session, and with
-  `resetDays` grows with each grant in that period. With `waitMinutes`
+- Temporary access: 10, 30, 60, 120, 240 or 480 minutes within the group's
+  session maximum (10–480) and its remaining session budget. The passage
+  doubles with each grant in a live session, and with `resetDays` grows with
+  each grant in that period. A request longer than an hour (120, 240 or
+  480 minutes) needs twice that one-hour passage, capped at 38,400 words; each request still
+  counts as one grant. The host issues and checks this length itself;
+  `temporaryPassageWords` in the snapshot is the one-hour count. With `waitMinutes`
   (0–1440) access opens only after the wait; blocking continues until then
   and a pending grant can be cancelled without a passage. The snapshot lists
   the durations accepted right now in `temporaryPolicy.durations`.

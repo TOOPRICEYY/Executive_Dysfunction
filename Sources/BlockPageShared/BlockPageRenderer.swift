@@ -10,7 +10,7 @@ struct BlockPageTemporaryPauseOption: Equatable, Sendable {
     var rule: BlockPageRuleDescriptor
     var challenge: BlockPagePauseChallenge
     /// Only durations within the group's maximum and its open session.
-    var offeredSeconds: [Int] = BlockPagePauseDuration.allowedSeconds
+    var offeredSeconds: [Int] = BlockPagePauseDuration.allowedSeconds.filter { !BlockPagePauseDuration.isLong($0) }
 }
 
 enum BlockPageRenderer {
@@ -41,7 +41,7 @@ enum BlockPageRenderer {
             : """
             <section class="pause" aria-labelledby="pause-title">
               <h2 id="pause-title">Need a deliberate exception?</h2>
-              <p>Type the confirmation passage, then choose how long to pause one specific rule. It turns back on automatically.</p>
+              <p>Type the confirmation passage, then choose how long to pause one specific rule. It turns back on automatically. More than an hour needs a passage twice as long.</p>
               \(temporaryPauseOptions.map(pauseForm).joined(separator: "\n"))
             </section>
             """
@@ -79,6 +79,7 @@ enum BlockPageRenderer {
         fieldset p{font-size:.8rem}
         textarea{width:100%;min-height:92px;resize:vertical;border:1px solid #b8c1d1;border-radius:10px;padding:10px;
           background:#fff;color:#1d1d1f;font:inherit}
+        .pause-long{margin-top:12px}.pause-long summary{cursor:pointer;font-size:.86rem;font-weight:600;color:#34343a}
         .durations{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
         button{appearance:none;border:0;border-radius:10px;padding:10px 7px;background:#182563;color:#fff;
           font:600 .86rem/1.2 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;cursor:pointer}
@@ -141,13 +142,15 @@ enum BlockPageRenderer {
         let passage = escape(option.challenge.passage)
         let token = escape(option.challenge.token)
         let ruleID = escape(option.rule.id.uuidString.lowercased())
+        let fieldID = "passage-\(ruleID)\(option.challenge.isLong ? "-long" : "")"
         let buttons = option.offeredSeconds.compactMap { seconds -> String? in
             guard let label = BlockPagePauseDuration.label(for: seconds) else { return nil }
             return "<button type=\"submit\" name=\"durationSeconds\" value=\"\(seconds)\" disabled>\(escape(label))</button>"
         }.joined()
-        return """
+        let wordCount = option.challenge.passage.split(whereSeparator: \.isWhitespace).count
+        let form = """
         <form class="pause-rule" method="post" action="/temporary-pause" autocomplete="off">
-          <p class="rule-name">\(ruleName)</p>
+          <p class="rule-name">\(ruleName)\(option.challenge.isLong ? " — more than an hour" : "")</p>
           <fieldset><legend>Intention</legend>
             <label><input type="radio" name="intent" value="consciousIntervention" required> Conscious intervention</label>
             <label><input type="radio" name="intent" value="eDulgance" required> e-dulgance</label>
@@ -156,13 +159,17 @@ enum BlockPageRenderer {
           <p class="passage" aria-label="Confirmation passage">\(passage)</p>
           <input type="hidden" name="challenge" value="\(token)">
           <input type="hidden" name="ruleID" value="\(ruleID)">
-          <label for="passage-\(ruleID)">Type the passage exactly</label>
+          <label for="\(fieldID)">Type the passage exactly</label>
           <p>Type directly. Pasting, dropping text, and autofill are disabled.</p>
           <noscript>JavaScript must be enabled to verify direct typing.</noscript>
-          <textarea id="passage-\(ruleID)" name="passage" required spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="12000"></textarea>
+          <textarea id="\(fieldID)" name="passage" required spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="12000"></textarea>
           <div class="durations" aria-label="Pause duration">\(buttons)</div>
         </form>
         """
+        guard option.challenge.isLong else { return form }
+        // Folded away: most exceptions should be short, and the longer passage
+        // is a lot of page to scroll past.
+        return "<details class=\"pause-long\"><summary>\(ruleName): 2 hours or more (\(wordCount)-word passage)</summary>\(form)</details>"
     }
 
     private static func escape(_ value: String) -> String {

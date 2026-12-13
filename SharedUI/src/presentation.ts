@@ -1,4 +1,5 @@
 import type {
+  AlsoBlockedBy,
   Bypass,
   ChangePolicy,
   Group,
@@ -406,10 +407,19 @@ export type AccessOffer =
   | { kind: "open"; text: string }
   | { kind: "none"; text: string };
 export function accessOffer(g: Group, now = new Date()): AccessOffer | null {
+  const still = overlapRowText(g.alsoBlockedBy);
   if (g.accessOpensAt && !g.suspendedUntil)
-    return { kind: "pending", text: pendingAccessText(g.accessOpensAt, now) };
+    return {
+      kind: "pending",
+      text: [pendingAccessText(g.accessOpensAt, now), still]
+        .filter(Boolean)
+        .join(" · "),
+    };
   if (g.suspendedUntil)
-    return { kind: "open", text: "Temporary access is open" };
+    return {
+      kind: "open",
+      text: still ? `Open · ${still}` : "Temporary access is open",
+    };
   const state = groupNow(g).state;
   // "unsupported" is the host saying blocking is not confirmed here (a
   // Windows filter not yet acknowledged may still be blocking): offer it too.
@@ -626,7 +636,7 @@ export function endMoment(endIso: string, startIso: string): string {
 /** What answering temporary access needs from a group or a retreat's copy. */
 export type AccessChoice = Pick<
   Group,
-  "id" | "name" | "temporaryPolicy" | "temporaryPassageWords"
+  "id" | "name" | "temporaryPolicy" | "temporaryPassageWords" | "alsoBlockedBy"
 >;
 /**
  * The groups a block-screen request may be answered for: those it names that
@@ -655,6 +665,64 @@ export function accessRequestChoices(
         ...(r.temporaryPassageWords === undefined
           ? {}
           : { temporaryPassageWords: r.temporaryPassageWords }),
+        ...(r.alsoBlockedBy ? { alsoBlockedBy: r.alsoBlockedBy } : {}),
       });
   return out;
+}
+
+const plural = (n: number, one: string, many: string) =>
+  `${n} ${n === 1 ? one : many}`;
+function listText(parts: string[]): string {
+  return parts.length <= 1
+    ? (parts[0] ?? "")
+    : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
+}
+/**
+ * What another group keeps blocked, in a few words: the websites it can name,
+ * then counts. App names are not available (Screen Time tokens are opaque).
+ * "gmail.com and 2 apps", "3 apps and 1 category".
+ */
+export function overlapItemsText(o: AlsoBlockedBy): string {
+  const parts = [...o.examples];
+  const otherSites = o.websites - o.examples.length;
+  if (otherSites > 0)
+    parts.push(
+      o.examples.length
+        ? plural(otherSites, "other website", "other websites")
+        : plural(otherSites, "website", "websites"),
+    );
+  if (o.apps) parts.push(plural(o.apps, "app", "apps"));
+  if (o.categories) parts.push(plural(o.categories, "category", "categories"));
+  return listText(parts);
+}
+/**
+ * Said in the access dialog before the passage: one line per other group
+ * (the widest three), then that this access opens only this group.
+ */
+export function overlapDialogLines(list?: AlsoBlockedBy[]): string[] {
+  if (!list?.length) return [];
+  const lines = list
+    .slice(0, 3)
+    .map((o) => `Still blocked by ${o.groupName}: ${overlapItemsText(o)}.`);
+  if (list.length > 3)
+    lines.push(
+      `Also held by ${plural(list.length - 3, "other group", "other groups")}.`,
+    );
+  lines.push("This access opens only this group.");
+  return lines;
+}
+/** For the row while access is open or pending: "gmail.com still blocked by Work focus". */
+export function overlapRowText(list?: AlsoBlockedBy[]): string {
+  const first = list?.[0];
+  if (!first) return "";
+  const what = first.examples.length
+    ? first.items === 1
+      ? first.examples[0]
+      : `${first.examples[0]} and ${first.items - 1} more`
+    : overlapItemsText(first);
+  const more =
+    list.length > 1
+      ? ` and ${plural(list.length - 1, "other group", "other groups")}`
+      : "";
+  return `${what} still blocked by ${first.groupName}${more}`;
 }

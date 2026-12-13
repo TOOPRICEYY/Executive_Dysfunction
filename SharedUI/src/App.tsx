@@ -44,8 +44,10 @@ function accessNotice(action: Command | null, reply: Reply): string | null {
     )[0]?.endsAt;
   if (g?.accessOpensAt && !g.suspendedUntil)
     return `Access opens ${moment(g.accessOpensAt, new Date(), true)}${ends ? ` and ends ${moment(ends, new Date(), true)}` : ""}. Blocking continues until it opens; you can cancel before then.`;
+  // iOS: an app already open can keep drawing its block screen for minutes
+  // after the shield is lifted, until it is relaunched.
   if (g?.suspendedUntil)
-    return `Access is open until ${moment(g.suspendedUntil)}. Blocking resumes on its own.`;
+    return `Access is open until ${moment(g.suspendedUntil)}. Blocking resumes on its own.${reply.snapshot.platform === "ios" ? " If the app still shows the block screen, close it in the app switcher and open it again." : ""}`;
   return null;
 }
 /**

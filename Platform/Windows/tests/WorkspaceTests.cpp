@@ -33,7 +33,8 @@ template<class F> bool RejectsWith(F fn, const std::string& part) { try { fn(); 
 struct Fixture {
     Json disk = Workspace::Empty();
     Workspace w{Workspace::Empty(), [this](const Json& value){ disk = value; }};
-    Fixture(int wait, int64_t now) { Run(w, {{"type", "saveGroup"}, {"group", WaitGroup(wait)}}, now); Run(w, {{"type", "setEnforcement"}, {"enabled", true}}, now); }
+    Fixture(int wait, int64_t now) : Fixture(WaitGroup(wait), now) {}
+    Fixture(const Json& group, int64_t now) { Run(w, {{"type", "saveGroup"}, {"group", group}}, now); Run(w, {{"type", "setEnforcement"}, {"enabled", true}}, now); }
     const Json& pause() const { return disk.at("pauses").at("test"); }
 };
 void WaitTests() {
@@ -224,6 +225,57 @@ void CheckpointTests() {
     Check(Snap(w, late).at("unlock").at("phase") == "waiting", "restarted unlock waits again");
     Check(Snap(w, late + 2 * 86400 + 1).at("unlock").at("phase") == "cancelled" && Snap(w, late + 2 * 86400 + 1).at("canEdit") == false, "missed checkpoint lapses");
 }
+void LongDurationTests() {
+    // Single requests of 2, 4 and 8 hours, always within the group's own maximum and remaining budget.
+    int64_t t = 8000000;
+    auto withMaximum = [](int maximum) { auto g = WaitGroup(0); g["temporaryPolicy"]["maximumMinutes"] = maximum; return g; };
+    {
+        Fixture f(withMaximum(480), t);
+        Check(Snap(f.w, t).at("temporaryPolicy").at("durations") == Json::array({10, 30, 60, 120, 240, 480}), "long durations within a 480-minute maximum");
+        for (const int minutes : {120, 240, 480}) Check(Words(Request(f.w, minutes, t)) == 40, "long request issues twice the one-hour passage");
+        Check(Words(Request(f.w, 60, t)) == 20 && Words(Request(f.w, 10, t)) == 20, "an hour or less is unchanged");
+        Check(Snap(f.w, t).at("temporaryPassageWords") == 20, "snapshot keeps the one-hour passage");
+        Check(RejectsWith([&]{ Request(f.w, 90, t); }, "Choose an allowed duration"), "unlisted duration refused");
+        Submit(f.w, Request(f.w, 480, t), t);
+        Check(f.pause().at("until") == t + 480 * 60 && f.pause().at("total") == 480 && f.pause().at("grants") == 1, "eight hours granted as one grant");
+        Check(f.disk.at("backoff").at("test").at("grants") == 1, "a long request counts once for backoff");
+        Check(Snap(f.w, t).at("temporaryPolicy").at("durations").empty(), "no durations once the whole maximum is used");
+    }
+    {
+        // Passage growth applies to the one-hour count before the long-request multiple.
+        Fixture f(withMaximum(480), t);
+        Submit(f.w, Request(f.w, 120, t), t);
+        Check(Snap(f.w, t).at("temporaryPolicy").at("durations") == Json::array({10, 30, 60, 120, 240}), "long durations within the remaining session budget");
+        Check(Snap(f.w, t).at("temporaryPassageWords") == 40, "one-hour passage doubled in a live session");
+        auto c = Request(f.w, 240, t);
+        Check(Words(c) == 80, "four hours issue twice the grown one-hour passage");
+        Submit(f.w, c, t);
+        Check(f.pause().at("until") == t + 360 * 60 && f.pause().at("total") == 360 && f.pause().at("grants") == 2, "four hours stack on two");
+        Check(RejectsWith([&]{ Submit(f.w, Request(f.w, 240, t), t); }, "exceed its saved maximum"), "four hours refused beyond the remaining budget");
+    }
+    {
+        // Above the group's maximum, long durations are refused exactly like short ones.
+        Fixture f(withMaximum(120), t);
+        Check(Snap(f.w, t).at("temporaryPolicy").at("durations") == Json::array({10, 30, 60, 120}), "durations stop at a 120-minute maximum");
+        Check(Words(Request(f.w, 120, t)) == 40, "two hours accepted within a 120-minute maximum");
+        Check(RejectsWith([&]{ Request(f.w, 240, t); }, "Choose an allowed duration"), "four hours refused above a 120-minute maximum");
+        Check(RejectsWith([&]{ Request(f.w, 480, t); }, "Choose an allowed duration"), "eight hours refused above a 120-minute maximum");
+        Check(Snap(Fixture(0, t).w, t).at("temporaryPolicy").at("durations") == Json::array({10, 30, 60}), "a 60-minute maximum lists no long durations");
+    }
+    {
+        // The long-request multiple never exceeds the longest passage.
+        auto g = Group(); g["temporaryPolicy"]["words"] = 300; g["temporaryPolicy"]["maximumMinutes"] = 480;
+        Json saved = Workspace::Empty(); saved["enabled"] = true; saved["groups"].push_back(g);
+        saved["backoff"]["test"] = {{"started", t}, {"grants", 99}};                       // one hour: 300 x 100 = 30000 words
+        Workspace w(saved, [](auto&){});
+        Check(Snap(w, t).at("temporaryPassageWords") == 30000, "one-hour passage below the cap");
+        auto c = Request(w, 120, t);
+        Check(Words(c) == 38400, "two hours capped at the longest passage");
+        Check(Words(Request(w, 480, t)) == 38400, "eight hours capped at the longest passage");
+        Submit(w, c, t);
+        Check(w.document().at("pauses").at("test").at("until") == t + 120 * 60, "capped passage still grants");
+    }
+}
 int main() {
     try {
         int64_t now = 1000000; Json disk = Workspace::Empty(); bool failSave = false;
@@ -291,6 +343,7 @@ int main() {
         DisableTests();
         ContractTests();
         CheckpointTests();
+        LongDurationTests();
         std::cout << checks << " workspace checks passed\n";
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

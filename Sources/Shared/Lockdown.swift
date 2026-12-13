@@ -186,21 +186,34 @@ enum TemporaryAccessDuration: Int, Codable, CaseIterable, Identifiable, Sendable
     case tenMinutes = 10
     case thirtyMinutes = 30
     case sixtyMinutes = 60
+    case twoHours = 120
+    case fourHours = 240
+    case eightHours = 480
 
     var id: Int { rawValue }
     var minutes: Int { rawValue }
     var seconds: TimeInterval { TimeInterval(rawValue * 60) }
 
     var title: String {
-        rawValue == 1 ? "1 minute" : "\(rawValue) minutes"
+        switch rawValue {
+        case 1: "1 minute"
+        case ..<120: "\(rawValue) minutes"
+        default: "\(rawValue / 60) hours"
+        }
     }
+
+    /// Longer than an hour: costs the longer passage (see
+    /// `TimeAllowancePolicy.passageWordCount(oneHour:for:)`).
+    var isLong: Bool { rawValue > 60 }
 
     /// Apple's shield offers exactly three secondary submenu slots, so that
     /// path cannot grow with this list. It keeps the longer options, which are
-    /// the ones worth reaching for from a shield; the finer grain is available
-    /// in the app and on the block page, where there is room for every choice.
+    /// the ones worth reaching for from a shield; the finer grain and the
+    /// longest options are in the app, where there is room for every choice.
+    /// A choice is only a request: the app revalidates it against the group's
+    /// maximum and remaining budget, and says so when it cannot be granted.
     static let shieldSubmenuOptions: [TemporaryAccessDuration] = [
-        .tenMinutes, .thirtyMinutes, .sixtyMinutes
+        .thirtyMinutes, .sixtyMinutes, .twoHours
     ]
 }
 
@@ -351,6 +364,14 @@ enum TimeAllowancePolicy {
         max(0, alreadyGranted) + duration.minutes <= max(0, maximumMinutes)
     }
 
+    /// Every duration a single request may still ask for: within the group's
+    /// maximum less what this session has already spent (on every device).
+    static func offeredDurations(afterMinutes alreadyGranted: Int, maximumMinutes: Int) -> [TemporaryAccessDuration] {
+        TemporaryAccessDuration.allCases.filter {
+            canGrant($0, afterMinutes: alreadyGranted, maximumMinutes: maximumMinutes)
+        }
+    }
+
     enum GrantTiming: Equatable {
         /// Access opens at `opensAt` and closes at `expiresAt`.
         case scheduled(opensAt: Date, expiresAt: Date)
@@ -390,6 +411,23 @@ enum TimeAllowancePolicy {
             opensAt: existing.opensAt ?? now,
             expiresAt: existing.expiresAt.addingTimeInterval(duration.seconds)
         )
+    }
+
+    /// The longest passage any temporary-access request asks for. Same bound
+    /// as `TemporaryAllowanceBackoff.maximumWords` and the session doubling
+    /// (300 words × 2⁷).
+    static let maximumPassageWords = 38_400
+    /// A request longer than an hour costs this many times the passage a
+    /// one-hour request would need at that moment.
+    static let longAccessPassageMultiplier = 2
+
+    /// The passage a request of `duration` needs, given what a one-hour
+    /// request needs right now (base, session doubling and backoff included).
+    /// An hour or less is unchanged; anything longer costs twice that, up to
+    /// the maximum passage length. Each request still counts as one grant.
+    static func passageWordCount(oneHour: Int, for duration: TemporaryAccessDuration) -> Int {
+        guard duration.isLong else { return oneHour }
+        return max(oneHour, min(maximumPassageWords, oneHour * longAccessPassageMultiplier))
     }
 
     /// The first grant uses the base passage. Every consecutive grant doubles it.

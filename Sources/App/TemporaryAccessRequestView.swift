@@ -62,7 +62,7 @@ struct TemporaryAccessRequestView: View {
                 PassageEntryView(
                     title: "Confirm Temporary Access",
                     explanation: passageExplanation,
-                    wordCount: model.timeAllowancePassageWordCount(for: selectedRuleID),
+                    wordCount: model.timeAllowancePassageWordCount(for: selectedRuleID, duration: selectedDuration),
                     onVerified: { count in
                         if model.grantPendingTemporaryAccess(
                             requestID: request.id,
@@ -123,14 +123,14 @@ struct TemporaryAccessRequestView: View {
                         Text(duration.title).tag(duration)
                     }
                 }
-                .pickerStyle(.segmented)
+                .pickerStyle(.menu)
             }
         }
     }
 
     private var confirmationSection: some View {
         Section("Confirmation") {
-            Text("Type the full confirmation passage before this filter can be disabled.")
+            Text("\(selectedDuration.title) needs a \(model.timeAllowancePassageWordCount(for: selectedRuleID, duration: selectedDuration))-word passage, typed in full before this filter can be disabled.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Button("Type Confirmation Passage…") {

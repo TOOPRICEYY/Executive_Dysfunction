@@ -90,6 +90,11 @@ test("where access cannot be asked for, the row says why instead of a dead butto
   delete older.temporaryPolicy.durations;
   older.temporaryPolicy.maximumMinutes = 10;
   assert.match(accessOffer(older)!.text, /up to 10 min$/);
+  older.temporaryPolicy.maximumMinutes = 480;
+  assert.match(accessOffer(older)!.text, /up to 8 h$/);
+  const hours = blocking();
+  hours.temporaryPolicy.durations = [30, 60, 120, 240];
+  assert.match(accessOffer(hours)!.text, /up to 4 h$/);
 });
 
 test("pending and open access come first, so cancelling and resuming stay one tap", () => {

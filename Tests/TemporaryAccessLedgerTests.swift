@@ -18,6 +18,27 @@ final class TemporaryAccessLedgerTests: XCTestCase {
             maximumMinutes: [rule: 60], at: now.addingTimeInterval(140))[rule])
     }
 
+    /// A four-hour grant made elsewhere syncs whole to a device whose maximum
+    /// allows it, and is refused by one whose own maximum is two hours.
+    func testLongGrantSyncsOnlyWithinTheReceiversMaximum() {
+        var ledger = TemporaryAccessLedger()
+        ledger.record(contribution(device: mac, minutes: 240, pauseEndsIn: 4 * 3_600))
+        let allowed = ledger.applyingSharedPauses(to: [:], device: phone,
+            maximumMinutes: [rule: 480], at: now.addingTimeInterval(60))
+        XCTAssertEqual(allowed[rule]?.expiresAt, now.addingTimeInterval(4 * 3_600))
+        XCTAssertEqual(allowed[rule]?.totalMinutesGranted, 240)
+        XCTAssertNil(ledger.applyingSharedPauses(to: [:], device: phone,
+            maximumMinutes: [rule: 120], at: now.addingTimeInterval(60))[rule],
+            "A grant larger than this device's maximum is not honoured at all")
+
+        // An expiry claimed past the grant's own minutes is cut to the maximum.
+        var forged = TemporaryAccessLedger()
+        forged.record(contribution(device: mac, minutes: 240, pauseEndsIn: 20 * 3_600))
+        XCTAssertEqual(forged.applyingSharedPauses(to: [:], device: phone,
+            maximumMinutes: [rule: 480], at: now.addingTimeInterval(60))[rule]?.expiresAt,
+            now.addingTimeInterval(8 * 3_600))
+    }
+
     func testRemotePauseDoesNotUnlockIneligibleGroupOrReviveExpiredPause() {
         var ledger = TemporaryAccessLedger()
         ledger.record(contribution(device: mac, minutes: 10, pauseEndsIn: 600))
