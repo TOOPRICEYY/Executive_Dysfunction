@@ -39,7 +39,9 @@ Request: `{"version":1,"id":"<36 characters>","command":{"type":…}}`, at most
 512 KiB and at most 16 levels of nesting. Reply: `{"version":1,"id":…,"ok":bool,
 "result"|"error":…}`. Commands: `snapshot`, `saveGroup`, `deleteGroup`,
 `setEnforcement`, `requestTemporaryAccess`, `cancelTemporaryAccess`,
-`requestGroupUnlock`, `submitChallenge`. Loosening a lock, turning enforcement
+`requestGroupUnlock`, `submitChallenge`, `useHallPass`, `endHallPass`,
+`setHallPassesPerWeek`, `cancelHallPassChange`, `usePeek`, `setPeekSettings`,
+`cancelPeekChange`. Loosening a lock, turning enforcement
 off, temporary access and unlock steps return a typed-passage challenge first;
 only `submitChallenge` with the exact passage, before it expires and before any
 other saved change, applies them.
@@ -66,6 +68,19 @@ bypass history is trimmed oldest-first to about 1 MiB.
   (0–1440) access opens only after the wait; blocking continues until then
   and a pending grant can be cancelled without a passage. The snapshot lists
   the durations accepted right now in `temporaryPolicy.durations`.
+- Hall passes: 2 per rolling week by default (`hallPassesPerWeek`, 0–7); a
+  use returns 7 days after it. `useHallPass` needs no passage: distinct,
+  eligible groups (enabled, `hallPassAllowed` not false), 30/60/120/240/480
+  minutes and an explanation of 20–1000 code points after trimming. One runs
+  at a time, never longer than 8 hours from its start; `endHallPass` ends it
+  without a refund. Peeks: one per `peekIntervalHours` (default 8, 1–24),
+  `peekMinutes` long (default 8, 1–30, never more than 30), only for groups
+  that are blocking now and not under the hall pass; no passage, no
+  explanation, no early end. Lowering the weekly count, shorter peeks and
+  longer gaps apply at once; anything looser applies 7 days later and can be
+  cancelled. Turning `hallPassAllowed` back on is a loosening. Neither touches
+  temporary-access pauses, budget or backoff, and all of it stays in the local
+  `workspace.json`.
 - Turning enforcement off needs a passage of at least 80 words, and at least
   the longest change passage among enabled groups, and is recorded in bypass
   history.
