@@ -32,11 +32,19 @@ struct BypassEvent: Codable, Equatable, Identifiable, Sendable {
         /// The Mac's passage-gated "Disable Blocking" fallback. It turns off
         /// every web rule, so it is recorded against a single synthetic group.
         case emergencyDisable
+        /// A hall pass on this device: no passage, its typed explanation in
+        /// `reflection`. Recorded only in this device's own history, which
+        /// never syncs, so no older build ever reads one from another device.
+        case hallPass
+        /// A peek on this device: a few minutes, no passage, no explanation.
+        case peek
         var title: String {
             switch self {
             case .app: "App"
             case .browser: "Block page"
             case .emergencyDisable: "Emergency disable"
+            case .hallPass: "Hall pass"
+            case .peek: "Peek"
             }
         }
     }

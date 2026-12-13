@@ -108,6 +108,11 @@ struct RuleLockdownPolicy: Codable, Equatable {
     /// Minutes temporary access stays closed after the passage is accepted,
     /// 0...1440. Nil means no wait, which is every rule written before it.
     var temporaryAccessWaitMinutes: Int? = nil
+    /// "Hall passes can pause this group". Nil means on; only "off" is stored.
+    /// Persisted, so a rule reloaded by the app or an extension keeps it.
+    var allowsHallPasses: Bool? = nil
+
+    var effectiveAllowsHallPasses: Bool { allowsHallPasses != false }
 
     var effectiveTemporaryAccessWaitMinutes: Int {
         min(1440, max(0, temporaryAccessWaitMinutes ?? 0))
@@ -161,6 +166,7 @@ extension RuleLockdownPolicy {
         // extension) must keep its maximum and, above all, its wait.
         case maximumTemporaryAccessMinutes
         case temporaryAccessWaitMinutes
+        case allowsHallPasses
     }
 
     init(from decoder: Decoder) throws {
@@ -177,6 +183,7 @@ extension RuleLockdownPolicy {
         maximumTemporaryAccessMinutes = try values.decodeIfPresent(Int.self, forKey: .maximumTemporaryAccessMinutes).map { min(480, max(1, $0)) }
         temporaryAccessWaitMinutes = try values.decodeIfPresent(Int.self, forKey: .temporaryAccessWaitMinutes)
             .map { min(1440, max(0, $0)) }.flatMap { $0 == 0 ? nil : $0 }
+        allowsHallPasses = (try? values.decodeIfPresent(Bool.self, forKey: .allowsHallPasses)) == false ? false : nil
     }
 }
 

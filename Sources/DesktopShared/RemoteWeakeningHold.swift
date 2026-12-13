@@ -72,6 +72,12 @@ enum RemoteWeakeningHold {
             kept.pauseSessionStartedAt = nil
             kept.pendingPauseOpensAt = replacement?.pendingPauseOpensAt
             kept.pendingPauseUntil = replacement?.pendingPauseUntil
+            // So does a hall pass; the kept (older) policy still decides
+            // whether the filter honours it.
+            kept.hallPassStartedAt = replacement?.hallPassStartedAt
+            kept.hallPassUntil = replacement?.hallPassUntil
+            kept.peekStartedAt = replacement?.peekStartedAt
+            kept.peekUntil = replacement?.peekUntil
             if let index {
                 rules[index] = kept
             } else {

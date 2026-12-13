@@ -224,6 +224,7 @@ targets:
         excludes:
           - SharedTemporaryPauses.swift
       - path: Sources/CloudShared/TemporaryAllowanceBackoff.swift
+      - path: Sources/CloudShared/HallPass.swift
       - path: Sources/CloudShared/KeyValueLedger.swift
       - path: Sources/CloudShared/CloudLockdownExitPolicy.swift
     settings:
@@ -325,6 +326,7 @@ targets:
           - RemoteWeakeningHoldTests.swift
           - HoldfastPresetsTests.swift
           - GenerationalMutationQueueTests.swift
+          - DesktopHallPassTests.swift
     dependencies:
       - target: Holdfast
     settings:
@@ -408,6 +410,8 @@ targets:
       - path: Sources/Shared/SharedTemporaryPauses.swift
       - path: Tests/MacTemporaryPauseStoreTests.swift
       - path: Tests/DesktopPauseBoundTests.swift
+      - path: Tests/DesktopHallPassTests.swift
+      - path: Tests/HallPassTests.swift
       - path: Tests/ClockTamperGuardTests.swift
       - path: Tests/ExternalFilterToggleGateTests.swift
       - path: Tests/TamperJournalTests.swift

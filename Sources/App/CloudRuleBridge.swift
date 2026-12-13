@@ -37,7 +37,8 @@ enum CloudRuleBridge {
                 temporaryAllowanceResetDays: rule.lockdownPolicy.temporaryAllowanceResetDays,
                 temporaryAccessPassageWordCount: rule.lockdownPolicy.temporaryAccessPassageWordCount,
                 maximumTemporaryAccessMinutes: rule.lockdownPolicy.maximumTemporaryAccessMinutes,
-                temporaryAccessWaitMinutes: rule.lockdownPolicy.temporaryAccessWaitMinutes
+                temporaryAccessWaitMinutes: rule.lockdownPolicy.temporaryAccessWaitMinutes,
+                allowsHallPasses: rule.lockdownPolicy.allowsHallPasses == false ? false : nil
             ),
             deviceLocalSelectionCount: rule.selectedItemCount
         )
@@ -79,7 +80,8 @@ enum CloudRuleBridge {
             temporaryAllowanceResetDays: cloud.lockdown.temporaryAllowanceResetDays,
             temporaryAccessPassageWordCount: cloud.lockdown.temporaryAccessPassageWordCount,
             maximumTemporaryAccessMinutes: cloud.lockdown.effectiveMaximumTemporaryAccessMinutes,
-            temporaryAccessWaitMinutes: cloud.lockdown.temporaryAccessWaitMinutes
+            temporaryAccessWaitMinutes: cloud.lockdown.temporaryAccessWaitMinutes,
+            allowsHallPasses: cloud.lockdown.allowsHallPasses == false ? false : nil
         )
         return rule
     }
