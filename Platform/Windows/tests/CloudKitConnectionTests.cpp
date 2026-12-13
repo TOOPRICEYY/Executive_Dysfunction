@@ -8,10 +8,12 @@ int main() {
     const std::string callback = "cloudkit-icloud.com.gabrielprice.holdfast://auth";
     check(CloudKitConnection::IsTestRecordName("holdfast-connection-test-ECFB5D81-C2AF-438E-A22D-1CD7FA93FB65"));
     for (const auto* name : {"settings", "holdfast-connection-test-*", "holdfast-connection-test-ECFB5D81-C2AF-438E-A22D-1CD7FA93FB65/other",
-        "holdfast-connection-test-ECFB5D81-C2AF-438E-A22D-1CD7FA93FB6Z", "holdfast-connection-test-ECFB5D81XC2AF-438E-A22D-1CD7FA93FB65"})
+        "holdfast-connection-test-ECFB5D81-C2AF-438E-A22D-1CD7FA93FB6Z", "holdfast-connection-test-ECFB5D81XC2AF-438E-A22D-1CD7FA93FB65",
+        "holdfast-connection-test-ecfb5d81-c2af-438e-a22d-1cd7fa93fb65"})
         check(!CloudKitConnection::IsTestRecordName(name));
     check(!CloudKitConnection::IsAppleSignInURL(std::string("https://idmsa.apple.com/") + char(0xff)));
-    for (const auto* url : {"https://idmsa.apple.com/appleauth/auth", "https://appleid.apple.com/", "https://account.apple.com/", "https://www.icloud.com/", "https://api.apple-cloudkit.com/", "https://cdn.apple-cloudkit.com/"})
+    check(!CloudKitConnection::IsAppleSignInURL("https://idmsa.apple.com/" + std::string(65537, 'a')));
+    for (const auto* url : {"https://idmsa.apple.com/appleauth/auth", "https://appleid.apple.com/", "https://account.apple.com/", "https://www.icloud.com/", "https://icloud.com/", "https://api.apple-cloudkit.com/", "https://cdn.apple-cloudkit.com/"})
         check(CloudKitConnection::IsAppleSignInURL(url));
     for (const auto* url : {"http://idmsa.apple.com/", "https://idmsa.apple.com.evil.test/", "https://evil.test/?idmsa.apple.com",
         "https://idmsa.apple.com:444/", "https://user@idmsa.apple.com/", "https://user:pass@idmsa.apple.com/", "file:///C:/Windows/", "javascript:alert(1)", "https://holdfast.invalid/",

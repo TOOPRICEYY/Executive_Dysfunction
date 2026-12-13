@@ -54,7 +54,7 @@ add_executable(HoldfastService
 target_compile_features(HoldfastService PRIVATE cxx_std_20)
 target_compile_definitions(HoldfastService PRIVATE UNICODE _UNICODE)
 target_include_directories(HoldfastService PRIVATE service)
-target_link_libraries(HoldfastService PRIVATE HoldfastCore advapi32 fwpuclnt rpcrt4)
+target_link_libraries(HoldfastService PRIVATE HoldfastCore advapi32 fwpuclnt rpcrt4 shell32 ole32)
 
 add_executable(HoldfastCtl tools/HoldfastCtl.cpp)
 target_compile_features(HoldfastCtl PRIVATE cxx_std_20)

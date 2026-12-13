@@ -37,6 +37,18 @@ fi
 print "\n==> Building the shared interface"
 (cd "$PROJECT_ROOT/SharedUI" && { [[ -d node_modules && ! package-lock.json -nt node_modules ]] || npm ci; } && npm run build)
 
+if [[ -f "$PROJECT_ROOT/project.yml" ]]; then
+  if command -v xcodegen >/dev/null 2>&1; then
+    print "\n==> Regenerating Xcode project"
+    xcodegen generate
+  elif [[ ! -d "$PROJECT_FILE" ]]; then
+    print -u2 "xcodegen is not installed and $PROJECT_FILE does not exist. Install xcodegen and try again."
+    exit 1
+  else
+    print "\n==> Note: xcodegen not found in PATH; using existing Holdfast.xcodeproj"
+  fi
+fi
+
 print "\n==> Building signed Debug app"
 xcodebuild \
   -project "$PROJECT_FILE" \

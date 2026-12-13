@@ -1,5 +1,6 @@
 #include "WorkspaceClient.h"
 #include <windows.h>
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 namespace {
@@ -27,10 +28,32 @@ bool TrustedServer(HANDLE pipe) {
 }
 nlohmann::json CallWorkspace(const nlohmann::json& request) {
     constexpr auto name = L"\\\\.\\pipe\\Holdfast.Workspace.v1";
-    if (!WaitNamedPipeW(name, 3000)) throw std::runtime_error("The Holdfast service is unavailable. Start it before editing settings.");
-    HANDLE pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-    if (pipe == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot connect to the Holdfast service.");
+    const ULONGLONG deadline = GetTickCount64() + 5000;
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    DWORD lastError = ERROR_SUCCESS;
+    for (;;) {
+        pipe = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        if (pipe != INVALID_HANDLE_VALUE) break;
+        lastError = GetLastError();
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) break;
+        const DWORD remaining = static_cast<DWORD>(deadline - now);
+        if (lastError == ERROR_PIPE_BUSY) {
+            if (!WaitNamedPipeW(name, std::min<DWORD>(remaining, 1000))) {
+                Sleep(std::min<DWORD>(remaining, 50));
+            }
+        } else if (lastError == ERROR_FILE_NOT_FOUND) {
+            Sleep(std::min<DWORD>(remaining, 100));
+        } else {
+            break;
+        }
+    }
+    if (pipe == INVALID_HANDLE_VALUE) {
+        if (lastError == ERROR_FILE_NOT_FOUND)
+            throw std::runtime_error("The Holdfast service is unavailable. Start it before editing settings.");
+        throw std::runtime_error("Cannot connect to the Holdfast service.");
+    }
     try {
         if (!TrustedServer(pipe)) throw std::runtime_error("Refusing an unverified service connection.");
         DWORD mode = PIPE_READMODE_MESSAGE;

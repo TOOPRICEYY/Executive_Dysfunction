@@ -47,7 +47,9 @@ if ($initial.enforcementEnabled -or $initial.groups.Count -ne 0 -or $initial.byp
 $legacy = & (Join-Path $root 'HoldfastCtl.exe') --status | ConvertFrom-Json
 if ($legacy.phase -ne 'idle' -or $legacy.filters -ne 0) { throw 'Legacy enforcement must be idle.' }
 $workspacePath = Join-Path $data 'workspace.json'
+$workspaceBackupPath = Join-Path $data 'workspace.json.bak'
 $backup = if (Test-Path $workspacePath) { [IO.File]::ReadAllBytes($workspacePath) } else { $null }
+$bakBackup = if (Test-Path $workspaceBackupPath) { [IO.File]::ReadAllBytes($workspaceBackupPath) } else { $null }
 Copy-Item $control $probe -Force
 $watchdog = $null
 try {
@@ -111,7 +113,10 @@ finally {
         if (Test-Path $workspacePath) { Copy-Item $workspacePath ($reportPath + '.workspace.json') }
         if ($null -ne $backup) { [IO.File]::WriteAllBytes($workspacePath, $backup) }
         elseif (Test-Path $workspacePath) { Move-Item $workspacePath ($reportPath + '.restored-empty.json') }
+        if ($null -ne $bakBackup) { [IO.File]::WriteAllBytes($workspaceBackupPath, $bakBackup) }
+        elseif (Test-Path $workspaceBackupPath) { Remove-Item $workspaceBackupPath -Force -ErrorAction SilentlyContinue }
         Record 'final-connectivity' ((Connectivity $control) -and (Connectivity $probe)) 'Service stopped; dynamic filters released'
+        if (Test-Path $probe) { Remove-Item $probe -Force -ErrorAction SilentlyContinue }
         if ($watchdog -and !$watchdog.HasExited) { Stop-Process -Id $watchdog.Id }
     } catch { $report.success = $false; $report['cleanupError'] = $_.Exception.Message }
     $report['finishedAt'] = [DateTime]::UtcNow.ToString('o')

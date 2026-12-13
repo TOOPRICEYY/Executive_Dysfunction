@@ -1,9 +1,10 @@
 name: CI
 
 # The shared React screens are rendered by the iOS, macOS and Windows hosts.
-# This checks the bundle itself and that the Windows host still compiles and
-# passes its tests against it. The Apple hosts need Screen Time and Network
-# Extension signing and are built and tested locally.
+# This checks the bundle, Playwright browser tests, block-page helper tests,
+# hostless macOS enforcement tests + AppleSharedUI Swift package build, and
+# the Windows host build/tests. Signed iOS/macOS extension activation requires
+# local provisioning profiles and is verified locally.
 on:
   push:
     branches: [main]
@@ -20,9 +21,6 @@ concurrency:
 jobs:
   shared-ui:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: SharedUI
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -30,9 +28,43 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: SharedUI/package-lock.json
-      - run: npm ci
-      - run: npm run build
-      - run: npm test
+      - name: Install, build, and run unit tests
+        working-directory: SharedUI
+        run: |
+          npm ci
+          npm run build
+          npm test
+      - name: Run Playwright browser tests
+        working-directory: SharedUI
+        run: |
+          npx playwright install --with-deps chromium webkit
+          npm run test:browser
+      - name: Run block-page typing tests
+        run: node Scripts/test-block-page-typing.cjs
+
+  macos-tests:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: SharedUI/package-lock.json
+      - name: Build the shared interface
+        working-directory: SharedUI
+        run: |
+          npm ci
+          npm run build
+      - name: Generate Xcode project
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+      - name: Run hostless DesktopEnforcementTests
+        run: xcodebuild test -project Holdfast.xcodeproj -scheme DesktopEnforcementTests -destination 'platform=macOS'
+      - name: Build AppleSharedUI Swift package
+        working-directory: Platform/AppleSharedUI
+        run: swift build
 
   windows:
     runs-on: windows-latest

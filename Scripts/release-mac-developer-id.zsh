@@ -14,7 +14,7 @@
 set -euo pipefail
 
 ROOT="${0:A:h:h}"
-TEAM="7GXNZJMGPD"
+TEAM="${HOLDFAST_TEAM_ID:-7GXNZJMGPD}"
 APP_ID="com.GabrielPrice.ExecutiveDysfunction"
 FILTER_ID="$APP_ID.WebFilter"
 IDENTITY="${HOLDFAST_SIGN_IDENTITY:-Developer ID Application: Gabriel Price ($TEAM)}"
