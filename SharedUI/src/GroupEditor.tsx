@@ -72,6 +72,7 @@ export function GroupEditor({
   onClassify,
   details = false,
   otherTargets = false,
+  hallPass = false,
   websiteSupport,
 }: {
   group: Group;
@@ -99,6 +100,8 @@ export function GroupEditor({
   details?: boolean;
   /** The host takes Windows targets too (`otherTargets`). */
   otherTargets?: boolean;
+  /** The host has hall passes: show this group's "Hall passes can pause" setting. */
+  hallPass?: boolean;
   websiteSupport: boolean;
 }) {
   const compact = useCompact();
@@ -178,15 +181,20 @@ export function GroupEditor({
     lock: isNew
       ? policyName(draft.changePolicy.kind)
       : `${lockState(lockGroup).title} · ${policyName(draft.changePolicy.kind)}`,
-    access: t.allowed
-      ? [
-          `Up to ${minutesText(t.maximumMinutes)}`,
-          waitMinutes(t) ? `${minutesText(waitMinutes(t))} wait` : "",
-          `${t.words}-word passage`,
-        ]
-          .filter(Boolean)
-          .join(" · ")
-      : "Off",
+    access: [
+      t.allowed
+        ? [
+            `Up to ${minutesText(t.maximumMinutes)}`,
+            waitMinutes(t) ? `${minutesText(waitMinutes(t))} wait` : "",
+            `${t.words}-word passage`,
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : "Off",
+      hallPass && draft.hallPassAllowed === false ? "No hall passes" : "",
+    ]
+      .filter(Boolean)
+      .join(" · "),
   };
   const section = (id: EditorSection, children: React.ReactNode) => (
     <Section
@@ -609,6 +617,7 @@ export function GroupEditor({
     !!onAccess &&
     current.enabled &&
     current.temporaryPolicy.allowed &&
+    !current.hallPassUntil &&
     !accessOffer(current);
   const access = (
     <>
@@ -711,6 +720,35 @@ export function GroupEditor({
         )}
         {warning && <div className="banner warning">{warning}</div>}
       </fieldset>
+      {hallPass && (
+        <fieldset disabled={readOnly} data-hall-pass-setting>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={draft.hallPassAllowed !== false}
+              onChange={(e) => {
+                const on = e.target.checked;
+                setDraft((d) => {
+                  // Absent means on: back to what was sent, not a new field.
+                  if (on && group.hallPassAllowed === undefined) {
+                    const { hallPassAllowed: _, ...rest } = d;
+                    return rest;
+                  }
+                  return { ...d, hallPassAllowed: on };
+                });
+              }}
+            />
+            <span>
+              Hall passes can pause this group
+              <small>
+                A hall pass pauses chosen groups on one device for up to 8
+                hours, without a passage. Turning this on for a locked group
+                needs the group&apos;s unlock.
+              </small>
+            </span>
+          </label>
+        </fieldset>
+      )}
     </>
   );
 

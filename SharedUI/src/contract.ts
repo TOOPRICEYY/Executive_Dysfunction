@@ -47,7 +47,67 @@ export type Capability =
    * `deviceRules` says which synced groups this device enforces; the host
    * answers `setGroupOnDevice`, `setAddsNewGroups` and `completeDeviceSetup`.
    */
-  | "deviceRules";
+  | "deviceRules"
+  /**
+   * `hallPass` describes this device's hall passes; groups carry
+   * `hallPassAllowed` and `hallPassEligible`; the host answers `useHallPass`,
+   * `endHallPass`, `setHallPassesPerWeek` and `cancelHallPassChange`.
+   */
+  | "hallPass";
+/** Fewest characters (after trimming, counted as characters, not words) a hall-pass explanation needs. */
+export const hallPassMinimumReason = 20;
+/** The durations a hall pass may last, in minutes. Never longer than 8 hours. */
+export const hallPassDurations = [30, 60, 120, 240, 480];
+/** How many characters `text` counts as for the hall-pass rule: trimmed, one per user-perceived character. */
+export function hallPassReasonLength(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  const Segmenter = (
+    Intl as unknown as {
+      Segmenter?: new (
+        locale?: string,
+        options?: { granularity: "grapheme" },
+      ) => { segment(input: string): Iterable<unknown> };
+    }
+  ).Segmenter;
+  if (Segmenter) {
+    let count = 0;
+    for (const _ of new Segmenter(undefined, {
+      granularity: "grapheme",
+    }).segment(trimmed))
+      count++;
+    return count;
+  }
+  return Array.from(trimmed).length;
+}
+/**
+ * A hall pass: a set number per rolling week on each device that pauses
+ * chosen Blocking Groups on this device only, with no passage and no wait,
+ * for up to 8 hours. Host-evaluated; the UI never decides eligibility.
+ */
+export interface HallPass {
+  /** Passes per rolling week in force now, 0–7. The setting syncs; each device counts its own use. */
+  perWeek: number;
+  /** Passes this device can still use now, 0…perWeek. A used pass comes back 7 days after it was used. */
+  left: number;
+  /** While fewer than `perWeek` are left: when the next one comes back. */
+  nextBackAt?: string;
+  /** A raise waiting out its 7 days (lowering applies at once). Cancelled by `cancelHallPassChange`. */
+  pendingPerWeek?: { value: number; effectiveAt: string };
+  /** The minutes the host accepts, each one of `hallPassDurations`. */
+  durations: number[];
+  /** Fewest characters the explanation needs (20). */
+  minimumReason: number;
+  /** Why no pass can be used now (none left, one already running, none allowed), in the host's words. */
+  unavailableReason?: string;
+  /** This device's running hall pass. One at a time; it can be ended early (not refunded). */
+  active?: {
+    groupIDs: string[];
+    startedAt: string;
+    endsAt: string;
+    reason: string;
+  };
+}
 /** A recovery step only the host can decide to offer, e.g. clearing a safety lock. */
 export interface EnforcementAction {
   id: string;
@@ -251,6 +311,16 @@ export interface Group {
    * host cannot tell (an older host, or targets it cannot compare).
    */
   alsoBlockedBy?: AlsoBlockedBy[];
+  /**
+   * With `hallPass`: the group's "Hall passes can pause this group" setting
+   * (part of the lock: turning it on for a locked group needs the group's
+   * unlock; turning it off is always allowed). Absent: on.
+   */
+  hallPassAllowed?: boolean;
+  /** With `hallPass`: whether a hall pass can pause this group now, and if not why (lockdown, Retreat, setting off…). */
+  hallPassEligible?: { ok: boolean; reason?: string };
+  /** A hall pass on this device stops this group blocking until this instant. `status` is not "blocking" meanwhile. */
+  hallPassUntil?: string;
 }
 /**
  * Which synced groups this device enforces. Device-local: it never changes
@@ -336,7 +406,10 @@ export interface Bypass {
   groupName: string;
   startedAt: string;
   endsAt: string;
-  reason: "conscious" | "edulgence" | "unspecified";
+  /** "hallPass": a hall pass on this device (see `explanation`). */
+  reason: "conscious" | "edulgence" | "unspecified" | "hallPass";
+  /** With "hallPass": the typed explanation. */
+  explanation?: string;
 }
 export interface Snapshot {
   schema: 1;
@@ -384,6 +457,8 @@ export interface Snapshot {
   accessRequest?: { id: string; groupIDs: string[]; minutes?: number };
   /** With `deviceRules`. */
   deviceRules?: DeviceRules;
+  /** With `hallPass`. */
+  hallPass?: HallPass;
 }
 export interface LockdownLock {
   kind: "passage" | "delay" | "checkpoints";
@@ -464,7 +539,21 @@ export type Command =
       revision: string;
       groupIDs: string[];
       addsNewGroups: boolean;
-    };
+    }
+  /** With `hallPass`. Opens at once on this device only; the host validates everything. */
+  | {
+      type: "useHallPass";
+      revision: string;
+      groupIDs: string[];
+      minutes: number;
+      reason: string;
+    }
+  /** Ends this device's running hall pass now. The pass is not given back. */
+  | { type: "endHallPass"; revision: string }
+  /** 0–7. Lowering applies at once; raising applies 7 days later. */
+  | { type: "setHallPassesPerWeek"; revision: string; value: number }
+  /** Drops a raise that has not applied yet. */
+  | { type: "cancelHallPassChange"; revision: string };
 export interface Reply {
   snapshot?: Snapshot;
   applications?: string[];
@@ -634,7 +723,10 @@ export function isSnapshot(value: unknown): value is Snapshot {
         typeof b.groupName === "string" &&
         isDate(b.startedAt) &&
         isDate(b.endsAt) &&
-        ["conscious", "edulgence", "unspecified"].includes(b.reason),
+        ["conscious", "edulgence", "unspecified", "hallPass"].includes(
+          b.reason,
+        ) &&
+        (b.explanation === undefined || typeof b.explanation === "string"),
     ) &&
     (s.enforcement.headline === undefined ||
       typeof s.enforcement.headline === "string") &&
@@ -671,6 +763,7 @@ export function isSnapshot(value: unknown): value is Snapshot {
       (!!s.debugTrace && typeof s.debugTrace.recording === "boolean")) &&
     (s.protection === undefined || isProtection(s.protection)) &&
     (s.deviceRules === undefined || isDeviceRules(s.deviceRules)) &&
+    (s.hallPass === undefined || isHallPass(s.hallPass)) &&
     (s.accessRequest === undefined ||
       (!!s.accessRequest &&
         typeof s.accessRequest.id === "string" &&
@@ -849,6 +942,35 @@ function isProtection(p: unknown): p is Protection {
     (v.pendingSync === undefined || typeof v.pendingSync === "boolean")
   );
 }
+export function isHallPass(h: unknown): h is HallPass {
+  if (!h || typeof h !== "object") return false;
+  const v = h as HallPass;
+  return (
+    integer(v.perWeek, 0, 7) &&
+    integer(v.left, 0, 7) &&
+    v.left <= v.perWeek &&
+    (v.nextBackAt === undefined || isDate(v.nextBackAt)) &&
+    (v.pendingPerWeek === undefined ||
+      (!!v.pendingPerWeek &&
+        integer(v.pendingPerWeek.value, 0, 7) &&
+        isDate(v.pendingPerWeek.effectiveAt))) &&
+    Array.isArray(v.durations) &&
+    v.durations.length <= hallPassDurations.length &&
+    v.durations.every((m) => hallPassDurations.includes(m)) &&
+    integer(v.minimumReason, 1, 1000) &&
+    (v.unavailableReason === undefined ||
+      typeof v.unavailableReason === "string") &&
+    (v.active === undefined ||
+      (!!v.active &&
+        strings(v.active.groupIDs) &&
+        v.active.groupIDs.length >= 1 &&
+        isDate(v.active.startedAt) &&
+        isDate(v.active.endsAt) &&
+        Date.parse(v.active.endsAt) - Date.parse(v.active.startedAt) <=
+          8 * 3600 * 1000 &&
+        typeof v.active.reason === "string"))
+  );
+}
 export function isDeviceRules(d: unknown): d is DeviceRules {
   if (!d || typeof d !== "object") return false;
   const v = d as DeviceRules;
@@ -927,6 +1049,15 @@ export function isGroup(g: unknown): g is Group {
       isDomainCategories(v.domainCategories)) &&
     (v.onDevice === undefined || typeof v.onDevice === "boolean") &&
     (v.alsoBlockedBy === undefined || isAlsoBlockedBy(v.alsoBlockedBy)) &&
+    (v.hallPassAllowed === undefined ||
+      typeof v.hallPassAllowed === "boolean") &&
+    (v.hallPassEligible === undefined ||
+      (!!v.hallPassEligible &&
+        typeof v.hallPassEligible === "object" &&
+        typeof v.hallPassEligible.ok === "boolean" &&
+        (v.hallPassEligible.reason === undefined ||
+          typeof v.hallPassEligible.reason === "string"))) &&
+    (v.hallPassUntil === undefined || isDate(v.hallPassUntil)) &&
     (v.budget === undefined ||
       (!!v.budget &&
         typeof v.budget === "object" &&

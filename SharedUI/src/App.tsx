@@ -4,6 +4,7 @@ import { isDiagnosticsReport, isDomainCategories } from "./contract.ts";
 import { SectionHeading } from "./components.tsx";
 import { GroupEditor, newGroup } from "./GroupEditor.tsx";
 import { AccessDialog } from "./AccessDialog.tsx";
+import { HallPassDialog } from "./HallPassDialog.tsx";
 import { ChallengeDialog } from "./ChallengeDialog.tsx";
 import { LockdownDialog } from "./LockdownDialog.tsx";
 import { DiagnosticsDialog } from "./DiagnosticsDialog.tsx";
@@ -67,6 +68,8 @@ function definition(g: Group | undefined): string {
     accessOpensAt: _opens,
     lockdownUntil: _lockdown,
     temporaryPassageWords: _words,
+    hallPassEligible: _eligible,
+    hallPassUntil: _hallPass,
     ...saved
   } = g;
   const {
@@ -107,6 +110,7 @@ export function App({ connection }: { connection: Adapter | null }) {
   const [access, setAccess] = useState<Group | null>(null);
   const [history, setHistory] = useState<string | null>(null);
   const [lockdownOpen, setLockdownOpen] = useState(false);
+  const [hallPassOpen, setHallPassOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [retreatForm, setRetreatForm] = useState<{
     form: RetreatForm;
@@ -191,6 +195,13 @@ export function App({ connection }: { connection: Adapter | null }) {
           void request({ type: "installPreset", revision, presetID: p.id })
       : undefined;
   const openHistory = open(setHistory);
+  const hallPass =
+    supports("hallPass") && snapshot?.hallPass
+      ? {
+          onOpen: () => open(setHallPassOpen)(true),
+          onEnd: () => void request({ type: "endHallPass", revision }),
+        }
+      : undefined;
   const diagnostics = supports("diagnostics")
     ? supports("diagnosticsReport")
       ? () => open(setDiagnosticsOpen)(true)
@@ -405,6 +416,7 @@ export function App({ connection }: { connection: Adapter | null }) {
                 onAction={(id) =>
                   void request({ type: "enforcementAction", revision, id })
                 }
+                hallPass={hallPass}
                 onEnforcement={
                   supports("enforcementControl")
                     ? () =>
@@ -468,6 +480,7 @@ export function App({ connection }: { connection: Adapter | null }) {
           canPick={supports("pickApplications")}
           details={supports("groupDetails")}
           otherTargets={supports("otherTargets")}
+          hallPass={supports("hallPass")}
           onClassify={
             supports("classifyWebsites")
               ? async (domains) => {
@@ -562,6 +575,26 @@ export function App({ connection }: { connection: Adapter | null }) {
               })
             )
               setAccess(null);
+          }}
+        />
+      )}
+      {hallPassOpen && snapshot?.hallPass && supports("hallPass") && (
+        <HallPassDialog
+          snapshot={snapshot}
+          busy={busy}
+          error={error}
+          onClose={() => setHallPassOpen(false)}
+          onSubmit={async (groupIDs, minutes, reason) => {
+            if (
+              await request({
+                type: "useHallPass",
+                revision,
+                groupIDs,
+                minutes,
+                reason,
+              })
+            )
+              setHallPassOpen(false);
           }}
         />
       )}

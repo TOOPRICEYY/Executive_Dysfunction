@@ -216,6 +216,21 @@ export function nextLine(snapshot: Snapshot): string {
 
 /** Fallback when a host does not send `now`: derived from its authoritative status only. */
 export function groupNow(g: Group): GroupNow {
+  // A hall pass on this device: said as such, never as blocking. Only while
+  // the host's own status says the group is not blocking.
+  if (
+    g.hallPassUntil &&
+    g.status !== "blocking" &&
+    g.status !== "lockdown" &&
+    g.now?.state !== "blocking" &&
+    g.now?.state !== "lockdown" &&
+    g.now?.state !== "waiting"
+  )
+    return {
+      state: "paused",
+      changesAt: g.hallPassUntil,
+      headline: hallPassUntilText(g.hallPassUntil),
+    };
   // The waiting sentence is rebuilt from its instant, so it is worded the same
   // on every host and never shows a raw timestamp (the Windows host embeds one).
   if (g.now?.state === "waiting" && g.now.changesAt)
@@ -389,12 +404,17 @@ export const retreatStateText: Record<
 export function pendingAccessText(opensAt: string, now = new Date()): string {
   return `Access requested · opens ${moment(opensAt, now, true)}`;
 }
-/** The two reasons a temporary-access request can give, in the person's words. */
+/** Why a bypass happened, in the person's words: the two temporary-access reasons, or a hall pass. */
 export const reasonLabels: Record<Bypass["reason"], string> = {
   conscious: "I planned this",
   edulgence: "I'm giving in",
   unspecified: "Reason not recorded",
+  hallPass: "Hall pass",
 };
+/** A hall-passed group's row: "Hall pass until 6:30 PM". */
+export function hallPassUntilText(iso: string, now = new Date()): string {
+  return `Hall pass until ${moment(iso, now)}`;
+}
 /**
  * What a group's row offers for temporary access right now: the request
  * itself, cancelling a pending one, resuming blocking, or a few words on why
@@ -407,6 +427,8 @@ export type AccessOffer =
   | { kind: "open"; text: string }
   | { kind: "none"; text: string };
 export function accessOffer(g: Group, now = new Date()): AccessOffer | null {
+  // A hall pass is not temporary access: nothing to request or cancel here.
+  if (g.hallPassUntil && groupNow(g).state === "paused") return null;
   const still = overlapRowText(g.alsoBlockedBy);
   if (g.accessOpensAt && !g.suspendedUntil)
     return {

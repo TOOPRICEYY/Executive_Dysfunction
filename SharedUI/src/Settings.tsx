@@ -9,6 +9,7 @@ import type {
 import { ConfirmDialog, NumberField, UnlockCard } from "./components.tsx";
 import { appLockProblem } from "./controls.ts";
 import { DeviceRulesSection } from "./DeviceRules.tsx";
+import { deviceWord, nextBackText, pendingPerWeekText } from "./hall-pass.ts";
 
 type Send = (command: Command) => Promise<Reply | null>;
 
@@ -89,6 +90,14 @@ export function Settings({
         <DeviceRulesSection
           snapshot={snapshot}
           rules={snapshot.deviceRules}
+          send={send}
+          busy={busy}
+        />
+      )}
+      {supports("hallPass") && snapshot.hallPass && (
+        <HallPassSettings
+          snapshot={snapshot}
+          hallPass={snapshot.hallPass}
           send={send}
           busy={busy}
         />
@@ -282,6 +291,81 @@ export function Settings({
         />
       )}
     </>
+  );
+}
+
+/**
+ * How many hall passes each device gets a week. The setting syncs; each device
+ * counts its own use. Lowering applies at once; the host holds a raise for 7
+ * days, and it can be cancelled until then.
+ */
+function HallPassSettings({
+  snapshot,
+  hallPass,
+  send,
+  busy,
+}: {
+  snapshot: Snapshot;
+  hallPass: NonNullable<Snapshot["hallPass"]>;
+  send?: Send;
+  busy: boolean;
+}) {
+  const revision = snapshot.revision;
+  const pending = pendingPerWeekText(hallPass);
+  const back = nextBackText(hallPass);
+  const shown = hallPass.pendingPerWeek?.value ?? hallPass.perWeek;
+  return (
+    <section
+      className="panel settings"
+      aria-labelledby="hall-pass-heading"
+      data-hall-pass-settings
+    >
+      <h2 id="hall-pass-heading">Hall passes</h2>
+      <p>
+        A hall pass pauses chosen Blocking Groups on one device for up to 8
+        hours, with a short explanation and no passage. Each device counts its
+        own. Lowering applies now; raising applies 7 days later.
+      </p>
+      <label>
+        Hall passes per week
+        <select
+          value={shown}
+          disabled={busy || !send}
+          onChange={(e) =>
+            void send?.({
+              type: "setHallPassesPerWeek",
+              revision,
+              value: Number(e.target.value),
+            })
+          }
+        >
+          {[0, 1, 2, 3, 4, 5, 6, 7].map((n) => (
+            <option key={n} value={n}>
+              {n}
+            </option>
+          ))}
+        </select>
+      </label>
+      <p data-hall-pass-left>
+        {hallPass.perWeek} a week now · {hallPass.left} left on this{" "}
+        {deviceWord(snapshot.platform)}
+        {back ? ` · ${back.charAt(0).toLowerCase()}${back.slice(1)}` : ""}
+      </p>
+      {pending && (
+        <div className="hall-pass-pending" data-hall-pass-pending>
+          <span>{pending}</span>
+          <button
+            type="button"
+            disabled={busy || !send}
+            onClick={() =>
+              void send?.({ type: "cancelHallPassChange", revision })
+            }
+          >
+            Cancel change
+          </button>
+        </div>
+      )}
+    </section>
   );
 }
 

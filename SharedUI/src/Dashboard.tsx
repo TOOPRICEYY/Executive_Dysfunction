@@ -1,5 +1,10 @@
 import { useState } from "react";
-import { ArrowUpRight, Plus, ShieldCheck } from "@phosphor-icons/react";
+import {
+  ArrowUpRight,
+  DoorOpen,
+  Plus,
+  ShieldCheck,
+} from "@phosphor-icons/react";
 import type { Group, Preset, Snapshot } from "./contract.ts";
 import {
   byNow,
@@ -20,6 +25,20 @@ import { ScheduleLanes } from "./ScheduleLanes.tsx";
 import { BypassPanel } from "./BypassPanel.tsx";
 import { DeviceStatus, needsAttention } from "./DeviceStatus.tsx";
 import { PresetGrid, PresetMenu } from "./Presets.tsx";
+import {
+  activeHallPassText,
+  hallPassAvailability,
+  hallPassButtonText,
+  nextBackText,
+} from "./hall-pass.ts";
+
+/** What the dashboard can do about hall passes, when the host offers them. */
+export interface HallPassActions {
+  /** Opens the hall-pass dialog. */
+  onOpen(): void;
+  /** `endHallPass`: ends the running pass now (not given back). */
+  onEnd(): void;
+}
 
 /**
  * Top to bottom: what is happening now and until when; device enforcement,
@@ -41,6 +60,7 @@ export function Dashboard({
   onDiagnostics,
   onAccess,
   onCancelAccess,
+  hallPass,
 }: {
   snapshot: Snapshot;
   busy: boolean;
@@ -57,6 +77,8 @@ export function Dashboard({
   /** Absent: the host has no temporary access. */
   onAccess?: (group: Group) => void;
   onCancelAccess?: (groupID: string) => void;
+  /** Absent: the host has no hall passes. Needs `snapshot.hallPass`. */
+  hallPass?: HallPassActions;
 }) {
   const compact = useCompact();
   const confirmed = enforcementConfirmed(snapshot);
@@ -90,6 +112,30 @@ export function Dashboard({
     />
   );
   const lockdownLabel = snapshot.lockdown ? "Manage lockdowns" : "Lockdown";
+  const pass = hallPass && snapshot.hallPass;
+  const passState = pass ? hallPassAvailability(pass) : null;
+  const passBack = pass ? nextBackText(pass) : null;
+  const passActive = pass ? activeHallPassText(pass, snapshot.groups) : null;
+  const hallPassAction = pass && passState && hallPass && (
+    <div className="hall-pass-action" data-hall-pass-action>
+      <button
+        className="hall-pass-button"
+        disabled={busy || !passState.usable}
+        onClick={hallPass.onOpen}
+      >
+        <DoorOpen size={15} aria-hidden="true" />
+        {hallPassButtonText(pass)}
+      </button>
+      {(passState.reason || passBack) && (
+        <p className="hall-pass-note">
+          {passState.reason && (
+            <span data-hall-pass-unavailable>{passState.reason}</span>
+          )}
+          {passBack && <span data-hall-pass-next>{passBack}</span>}
+        </p>
+      )}
+    </div>
+  );
 
   const groupsPanel = (
     <section className="object-panel" aria-label="Blocking Groups">
@@ -201,6 +247,27 @@ export function Dashboard({
 
   return (
     <>
+      {pass?.active && passActive && hallPass && (
+        <div
+          className="banner hall-pass-banner"
+          role="status"
+          data-hall-pass-active
+        >
+          <div className="hall-pass-banner-copy">
+            <strong>{passActive}</strong>
+            {pass.active.reason && (
+              <small data-hall-pass-explanation>“{pass.active.reason}”</small>
+            )}
+            <small>
+              Ending it now does not give the pass back. Other devices keep
+              blocking.
+            </small>
+          </div>
+          <button className="primary" disabled={busy} onClick={hallPass.onEnd}>
+            End now
+          </button>
+        </div>
+      )}
       <header
         className={`now-header${compact ? " hero" : ""}${compact && blocking ? " is-blocking" : ""}`}
       >
@@ -221,6 +288,7 @@ export function Dashboard({
             {lockdownLabel}
           </button>
         )}
+        {hallPassAction}
       </header>
       {prominent && device}
       <div className={`dashboard-columns${retreatsPanel ? "" : " single"}`}>
