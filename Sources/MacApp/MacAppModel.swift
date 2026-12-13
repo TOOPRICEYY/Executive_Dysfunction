@@ -14,6 +14,11 @@ final class MacAppModel: ObservableObject {
     @Published private(set) var syncStatus = "Not synced"
     /// Which Baseline groups this Mac enforces. Device-local, in the protected ledger.
     @Published private(set) var deviceRules = DeviceRuleSelection()
+    /// The synced hall-pass and peek settings as last loaded.
+    @Published private(set) var hallPassSettings = CloudHallPassSettings.standard
+    @Published private(set) var peekSettings = CloudPeekSettings.standard
+    /// The running hall pass and peek last published, so their end republishes.
+    private var publishedLocalPassIDs: Set<UUID> = []
     @Published var errorMessage: String?
     @Published private(set) var smokeTestStatus: String?
     /// What the filter says it is enforcing, next to what this app published.
@@ -158,6 +163,12 @@ final class MacAppModel: ObservableObject {
         MacLockLedger.migrateLegacyState()
         // In the protected ledger (moved once from the old plist location).
         store.appDefaultResolver = CloudAppDefaultRetention.resolver(defaults: MacLockLedger.shared)
+        // Hall-pass and peek settings: an older build that drops them cannot
+        // reset them, and a loosening that skipped its week waits here.
+        store.hallPassResolver = LocalPassSettingsRetention.resolver(
+            key: LocalPassSettingsRetention.hallPassKey, defaults: MacLockLedger.shared, now: { CloudTrustedTime.now() })
+        store.peekResolver = LocalPassSettingsRetention.resolver(
+            key: LocalPassSettingsRetention.peekKey, defaults: MacLockLedger.shared, now: { CloudTrustedTime.now() })
         // A Mac that has already published a policy was enforcing every group
         // before per-device selection existed; it keeps them and skips setup.
         deviceRules = DeviceRuleSelectionStore.loadOrCreate(
@@ -194,6 +205,7 @@ final class MacAppModel: ObservableObject {
                 ClockTamperGuard.shared.confirmWithNetworkTimeIfNeeded()
                 self?.pruneExpiredSessions()
                 self?.pruneExpiredTemporaryPauses()
+                self?.republishFinishedLocalPasses()
                 self?.publishOpenedPendingPauses()
                 self?.refreshRetreatLockdowns()
                 self?.objectWillChange.send()
@@ -983,6 +995,8 @@ final class MacAppModel: ObservableObject {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
         baseline = document.baseline
+        hallPassSettings = document.effectiveHallPasses
+        peekSettings = document.effectivePeeks
         retreats = document.retreats.sorted { $0.modifiedAt > $1.modifiedAt }
         timeWindowTemplates = document.timeWindowTemplates.sorted {
             $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
@@ -2045,8 +2059,12 @@ final class MacAppModel: ObservableObject {
             cloudRules: deviceRules.enforced(rules, id: \.id),
             temporaryPauses: MacTemporaryPauseStore.activeExpirations(at: Date(), defaults: MacLockLedger.shared),
             temporaryPauseAuthorizationIDs: MacTemporaryPauseStore.activeAuthorizationIDs(at: Date(), defaults: MacLockLedger.shared),
-            pendingTemporaryPauses: MacTemporaryPauseStore.pendingIntervals(at: Date(), defaults: MacLockLedger.shared)
+            pendingTemporaryPauses: MacTemporaryPauseStore.pendingIntervals(at: Date(), defaults: MacLockLedger.shared),
+            // This Mac's hall pass and peek: per-rule fields the filter bounds
+            // and enforces by time on its own, never a temporary-access pause.
+            localPasses: runningLocalPasses
         )
+        publishedLocalPassIDs = Set(runningLocalPasses.map(\.id))
         // Give Retreat groups their planned interval, and include Retreats that
         // start soon, so the filter starts and ends them on time by itself.
         let schedule = CloudPreferencesDocument(
@@ -2195,5 +2213,121 @@ final class MacAppModel: ObservableObject {
             )
         }
         policyPublishProblem = nil
+    }
+}
+
+// MARK: - Hall passes and peeks
+
+/// The Mac host of hall passes and peeks. Use and the running pass live in
+/// `MacLockLedger` (the data-protection Keychain), so editing preferences
+/// cannot reset them; nothing here is ever written to an iCloud store, the
+/// shared temporary-access ledger, the session budget or backoff. The filter
+/// enforces a pass from the published policy, so it ends with the app closed.
+extension MacAppModel {
+    func localPassLedger(_ kind: LocalPassKind) -> LocalPassLedger {
+        LocalPassLedger(storage: MacLockLedger.shared, kind: kind)
+    }
+
+    /// The pass of `kind` in force now, judged by wall and trusted time both.
+    func runningLocalPass(_ kind: LocalPassKind, at wall: Date = Date()) -> LocalPass? {
+        guard !uiPreviewMode else { return nil }
+        return localPassLedger(kind).current(at: wall, trusted: ClockTamperGuard.shared.alternateDate(for: wall))
+    }
+
+    var runningLocalPasses: [LocalPass] { LocalPassKind.allCases.compactMap { runningLocalPass($0) } }
+
+    /// Both the synced group and the policy this Mac enforces must allow it:
+    /// a loosening still held by `RemoteWeakeningHold` does not count yet.
+    func allowsLocalPasses(for ruleID: UUID) -> Bool {
+        let synced = desktopRule(for: ruleID)?.lockdown.effectiveAllowsHallPasses ?? false
+        let enforced = lastPublishedPolicy?.rules.first { $0.id == ruleID }?.lockdown.effectiveAllowsHallPasses ?? true
+        return synced && enforced
+    }
+
+    /// An unsigned build without the Keychain entitlement keeps lock state in
+    /// editable preferences; it gets no hall passes or peeks.
+    var localPassStorageProblem: String? {
+        MacLockLedger.shared.isUsingFallback
+            ? "Hall passes and peeks need Holdfast's protected storage, which this build of Holdfast cannot use."
+            : nil
+    }
+
+    /// Records the use, publishes the pass to the filter and writes history.
+    /// Undone if the policy cannot be published.
+    @discardableResult
+    func startLocalPass(_ pass: LocalPass) -> Bool {
+        guard !uiPreviewMode else { return false }
+        if let problem = localPassStorageProblem {
+            errorMessage = problem
+            return false
+        }
+        let ledger = localPassLedger(pass.kind)
+        let previousUses = MacLockLedger.shared.data(forKey: ledger.usesKey)
+        let previousActive = MacLockLedger.shared.data(forKey: ledger.activeKey)
+        ledger.start(pass)
+        guard publishDesktopPolicy() else {
+            MacLockLedger.shared.set(previousUses, forKey: ledger.usesKey)
+            MacLockLedger.shared.set(previousActive, forKey: ledger.activeKey)
+            return false
+        }
+        let names = Dictionary(rules.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        BypassHistoryStore.record(BypassEvent.hallPass(pass, names: names), defaults: .standard, at: Date())
+        DesktopDiagnosticTrace.record(component: "policy", event: pass.kind == .peek ? "peek_started" : "hall_pass_started",
+                                      fields: ["group_count": pass.ruleIDs.count,
+                                               "minutes": Int(pass.boundedEnd.timeIntervalSince(pass.startedAt) / 60)])
+        objectWillChange.send()
+        return true
+    }
+
+    /// Ends the running pass of `kind` now (no refund) and republishes, so
+    /// the filter blocks again at once.
+    @discardableResult
+    func endLocalPass(_ kind: LocalPassKind) -> Bool {
+        guard !uiPreviewMode, localPassLedger(kind).end() != nil else { return false }
+        publishDesktopPolicy()
+        DesktopDiagnosticTrace.record(component: "policy", event: kind == .peek ? "peek_ended" : "hall_pass_ended")
+        objectWillChange.send()
+        return true
+    }
+
+    /// Republishes once a published pass has finished, so the policy stops
+    /// carrying it. The filter already stopped honouring it by time.
+    func republishFinishedLocalPasses() {
+        guard !uiPreviewMode, !publishedLocalPassIDs.isEmpty else { return }
+        let running = Set(runningLocalPasses.map(\.id))
+        guard running != publishedLocalPassIDs else { return }
+        publishDesktopPolicy()
+        objectWillChange.send()
+    }
+
+    /// Changes the synced hall-pass or peek setting.
+    @discardableResult
+    func updateLocalPassSettings(_ change: (inout CloudPreferencesDocument) -> Void) -> Bool {
+        guard !uiPreviewMode else { return false }
+        do {
+            var document = try store.load()
+            change(&document)
+            try store.save(document)
+            apply(try store.load())
+            syncStatus = "Settings saved"
+            return true
+        } catch {
+            syncStatus = "Sync failed"
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// For the native window: temporary access plus this Mac's hall pass and
+    /// peek, so a group they pause never reads as blocking there.
+    var nativeWindowAllowanceExpirations: [UUID: Date] {
+        var values = temporaryAllowanceExpirations
+        let locked = lockdownExpirations
+        for pass in runningLocalPasses {
+            for id in pass.ruleIDs where locked[id] == nil && allowsLocalPasses(for: id) {
+                values[id] = max(values[id] ?? pass.boundedEnd, pass.boundedEnd)
+            }
+        }
+        return values
     }
 }

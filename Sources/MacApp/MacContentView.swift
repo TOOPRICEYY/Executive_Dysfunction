@@ -142,7 +142,7 @@ struct MacContentView: View {
                 calendarRules: model.dashboardCalendarRules,
                 baselineRules: model.baselineRules,
                 retreats: model.retreats,
-                temporaryAllowances: model.temporaryAllowanceExpirations,
+                temporaryAllowances: model.nativeWindowAllowanceExpirations,
                 lockdownExpirations: model.lockdownExpirations,
                 enforcementGap: MacDashboardEnforcementGap.current(
                     blockingDisabled: model.enforcement.isBlockingDisabled,
