@@ -145,6 +145,16 @@ final class AppModel: ObservableObject {
             defaults: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard,
             local: { AppModel.cloudPolicy(for: SharedConfiguration.loadLockdownConfiguration()) }
         )
+        // Hall-pass and peek settings: an older build that drops them cannot
+        // reset them, and a loosening that skipped its week waits here.
+        cloudStore.hallPassResolver = LocalPassSettingsRetention.resolver(
+            key: LocalPassSettingsRetention.hallPassKey,
+            defaults: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard,
+            now: { CloudTrustedTime.now() })
+        cloudStore.peekResolver = LocalPassSettingsRetention.resolver(
+            key: LocalPassSettingsRetention.peekKey,
+            defaults: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard,
+            now: { CloudTrustedTime.now() })
         // An iPhone that already holds compiled rules was enforcing every group
         // before per-device selection existed; it keeps them and skips setup.
         deviceRules = DeviceRuleSelectionStore.loadOrCreate(
@@ -1759,5 +1769,91 @@ final class AppModel: ObservableObject {
             // existing lockdowns from reconciling with Screen Time.
             synchronize()
         }
+    }
+}
+
+// MARK: - Hall passes and peeks
+
+/// The iPhone host of hall passes and peeks. Use and the running pass live in
+/// the app group beside the unlock processes and backoff (out of the person's
+/// reach), never in iCloud, the shared temporary-access ledger, the session
+/// budget or backoff. One DeviceActivity monitor per running pass restores
+/// the shields at its end with the app closed.
+extension AppModel {
+    var hallPassSettings: CloudHallPassSettings { cloudDocument.effectiveHallPasses }
+    var peekSettings: CloudPeekSettings { cloudDocument.effectivePeeks }
+
+    func localPassLedger(_ kind: LocalPassKind) -> LocalPassLedger {
+        SharedConfiguration.localPassLedger(kind)
+    }
+
+    /// The pass of `kind` in force now, judged by wall and trusted time both.
+    func runningLocalPass(_ kind: LocalPassKind, at wall: Date = Date()) -> LocalPass? {
+        localPassLedger(kind).current(at: wall, trusted: ClockTamperGuard.shared.alternateDate(for: wall))
+    }
+
+    var runningLocalPasses: [LocalPass] { LocalPassKind.allCases.compactMap { runningLocalPass($0) } }
+
+    /// The rule this iPhone enforces (a synced loosening still waiting for
+    /// this device's unlock does not count yet).
+    func allowsLocalPasses(for ruleID: UUID) -> Bool {
+        rules.first { $0.id == ruleID }?.lockdownPolicy.effectiveAllowsHallPasses ?? false
+    }
+
+    var localPassStorageProblem: String? {
+        isAuthorized ? nil : "Allow Screen Time access first."
+    }
+
+    /// Records the use, lifts the shields and schedules the end monitor.
+    /// Undone (use refunded) if Screen Time will not schedule its end.
+    @discardableResult
+    func startLocalPass(_ source: LocalPass) -> Bool {
+        if let problem = localPassStorageProblem {
+            errorMessage = problem
+            return false
+        }
+        let title = source.kind.title.lowercased()
+        guard RuleScheduler.requiredActivityCount(for: deviceEnforcedRules) + 1 <= RuleScheduler.maximumConcurrentActivities else {
+            errorMessage = "No Screen Time monitor slot is free for the \(title)'s end (iOS allows \(RuleScheduler.maximumConcurrentActivities)). Remove or combine a time block first."
+            return false
+        }
+        var pass = source
+        // A usage limit already reached stays reached: its shield comes back
+        // at the end.
+        pass.restoreUsageRuleIDs = pass.ruleIDs.filter { EnforcementEngine.usageShieldIsConfigured(ruleID: $0) }
+        let ledger = localPassLedger(pass.kind)
+        let previousUses = ledger.storage.data(forKey: ledger.usesKey)
+        ledger.start(pass)
+        synchronize()
+        guard ledger.active()?.id == pass.id else {
+            ledger.storage.set(previousUses, forKey: ledger.usesKey)
+            if errorMessage == nil { errorMessage = "The \(title) could not start because Screen Time would not schedule its end." }
+            return false
+        }
+        let names = Dictionary(rules.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        BypassHistoryStore.record(BypassEvent.hallPass(pass, names: names),
+                                  defaults: SharedConfiguration.bypassHistoryDefaults, at: Date())
+        objectWillChange.send()
+        return true
+    }
+
+    /// Ends the running pass of `kind` now (no refund): shields come back at once.
+    @discardableResult
+    func endLocalPass(_ kind: LocalPassKind) -> Bool {
+        guard let pass = localPassLedger(kind).end() else { return false }
+        for rule in deviceEnforcedRules where rule.isEnabled && rule.usageLimitEnabled && pass.restoreUsageRuleIDs.contains(rule.id) {
+            EnforcementEngine.apply(rule, to: ManagedSettingsStore(named: MonitorDescriptor.usage(ruleID: rule.id).storeName))
+        }
+        synchronize()
+        objectWillChange.send()
+        return true
+    }
+
+    /// Changes the synced hall-pass or peek setting.
+    @discardableResult
+    func updateLocalPassSettings(_ change: (inout CloudPreferencesDocument) -> Void) -> Bool {
+        var document = cloudDocument
+        change(&document)
+        return commitArchitectureDocument(document, status: "Settings saved")
     }
 }

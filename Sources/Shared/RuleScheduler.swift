@@ -83,6 +83,7 @@ struct RuleScheduler {
         }.count
         return windowCount + (enabled.contains(where: \.usageLimitEnabled) ? 1 : 0) + allowanceCount
             + SharedConfiguration.loadTimedLockdowns().filter { $0.isActive(at: now) }.count
+            + SharedConfiguration.runningLocalPasses(at: now).count
     }
 
     func rebuildMonitoring(for rules: [BlockingRule]) -> [String] {
@@ -156,15 +157,44 @@ struct RuleScheduler {
         let windowJobs = enabledRules.flatMap { rule in
             rule.windows.map { (rule: rule, window: $0) }
         }
+        // A running hall pass or peek needs one monitor for its end, ahead of
+        // allowances: it was only granted with a slot free.
+        let localPasses = SharedConfiguration.runningLocalPasses(at: now)
         let capacity = ActivityMonitorCapacityPlan(
             maximumActivities: Self.maximumConcurrentActivities,
             occupiedActivities: occupiedActivityCount,
-            allowanceCount: allowances.count,
+            allowanceCount: localPasses.count + allowances.count,
             needsUsageActivity: !usageRules.isEmpty,
             windowCount: windowJobs.count
         )
-        let scheduledAllowances = Array(allowances.prefix(capacity.scheduledAllowanceCount))
-        let unscheduledAllowances = Array(allowances.dropFirst(capacity.scheduledAllowanceCount))
+        let localPassSlots = min(localPasses.count, capacity.scheduledAllowanceCount)
+        var admittedLocalPasses: [LocalPass] = []
+        for (index, pass) in localPasses.enumerated() {
+            do {
+                guard index < localPassSlots else {
+                    throw NSError(domain: "Holdfast.LocalPass", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                        "No Screen Time monitor slot is free for its end."])
+                }
+                let interval = Self.localPassMonitorInterval(for: pass, now: now)
+                try center.startMonitoring(
+                    MonitorDescriptor.localPass(kind: pass.kind, id: pass.id).activityName,
+                    during: DeviceActivitySchedule(intervalStart: Self.absoluteComponents(interval.start),
+                                                   intervalEnd: Self.absoluteComponents(interval.end), repeats: false)
+                )
+                admittedLocalPasses.append(pass)
+            } catch {
+                // Never leave shields off without the callback that restores
+                // them: end the pass and put its usage shields back now.
+                SharedConfiguration.localPassLedger(pass.kind).end()
+                for rule in enabledRules where rule.usageLimitEnabled && pass.restoreUsageRuleIDs.contains(rule.id) {
+                    EnforcementEngine.apply(rule, to: ManagedSettingsStore(named: MonitorDescriptor.usage(ruleID: rule.id).storeName))
+                }
+                errors.append("The \(pass.kind.title.lowercased()) was ended because Screen Time could not schedule its end: \(error.localizedDescription)")
+            }
+        }
+        let allowanceSlots = capacity.scheduledAllowanceCount - localPassSlots
+        let scheduledAllowances = Array(allowances.prefix(allowanceSlots))
+        let unscheduledAllowances = Array(allowances.dropFirst(allowanceSlots))
 
         if !unscheduledAllowances.isEmpty {
             for allowance in unscheduledAllowances {
@@ -275,6 +305,11 @@ struct RuleScheduler {
                 EnforcementEngine.suspend(rule)
             }
         }
+        // A hall pass or peek whose end is scheduled lifts its groups' time
+        // block and usage shields (never a lockdown's own store).
+        for rule in Self.localPassSuspensions(passes: admittedLocalPasses, rules: enabledRules, now: now) {
+            EnforcementEngine.suspend(rule)
+        }
 
         reconcileScheduledWindows(rules: rules, monitoredWindowIDs: monitoredWindowIDs)
         return (errors, unmonitoredRuleIDs)
@@ -306,6 +341,7 @@ struct RuleScheduler {
         var shielded: Set<String> = []
         for rule in rules {
             let isSuspended = SharedConfiguration.activeTimeAllowance(for: rule.id, at: now) != nil
+                || SharedConfiguration.isLocallyPaused(rule, at: now)
             for window in rule.windows {
                 let descriptor = MonitorDescriptor.window(
                     ruleID: rule.id,
@@ -391,6 +427,37 @@ struct RuleScheduler {
         let interval = Self.allowanceInterval(for: allowance, now: now)
         return DeviceActivitySchedule(intervalStart: Self.absoluteComponents(interval.start),
                                       intervalEnd: Self.absoluteComponents(interval.end), repeats: false)
+    }
+
+    /// The monitor for a hall pass's or peek's end. The end is exact; the
+    /// start reaches back so the interval is never shorter than the 15
+    /// minutes Screen Time is documented to require (a peek can be shorter).
+    static let minimumMonitorInterval: TimeInterval = 15 * 60
+
+    static func localPassMonitorInterval(for pass: LocalPass, now: Date) -> DateInterval {
+        let end = max(now, pass.boundedEnd)
+        return DateInterval(start: min(now, end.addingTimeInterval(-minimumMonitorInterval)), end: end)
+    }
+
+    /// The enabled rules a running pass suspends: in the pass, and still
+    /// allowing hall passes and peeks.
+    static func localPassSuspensions(passes: [LocalPass], rules: [BlockingRule], now: Date) -> [BlockingRule] {
+        rules.filter { rule in
+            rule.isEnabled && rule.lockdownPolicy.effectiveAllowsHallPasses
+                && passes.contains { $0.isActive(at: now) && $0.ruleIDs.contains(rule.id) }
+        }
+    }
+
+    /// What a pass's end puts back for one rule: the time blocks active now
+    /// and, when its usage shield was up, the usage store. Pure, for tests.
+    static func localPassRestoration(
+        pass: LocalPass,
+        rule: BlockingRule,
+        now: Date
+    ) -> (windowIDs: [UUID], usage: Bool) {
+        guard rule.isEnabled, pass.ruleIDs.contains(rule.id) else { return ([], false) }
+        return (rule.windows.filter { $0.isActive(at: now) }.map(\.id),
+                rule.usageLimitEnabled && pass.restoreUsageRuleIDs.contains(rule.id))
     }
 
     /// Never starts before the grant opens. `opensAt` is already a whole

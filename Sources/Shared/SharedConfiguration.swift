@@ -154,6 +154,40 @@ enum SharedConfiguration {
         return allowance
     }
 
+    // MARK: Hall passes and peeks (this device only, never synced)
+
+    /// The app group is out of the person's reach on iPhone, like the unlock
+    /// processes and backoff kept beside it.
+    static func localPassLedger(_ kind: LocalPassKind) -> LocalPassLedger {
+        LocalPassLedger(storage: defaults, kind: kind)
+    }
+
+    /// The hall pass and peek running at `date` (wall time; the app also
+    /// checks trusted time before it relies on one).
+    static func runningLocalPasses(at date: Date = Date()) -> [LocalPass] {
+        LocalPassKind.allCases.compactMap { localPassLedger($0).active() }.filter { $0.isActive(at: date) }
+    }
+
+    /// Whether a hall pass or peek keeps `rule`'s time-block and usage shields
+    /// off now. Only while its policy still allows them, so turning the
+    /// setting off ends the pause for that group at once. Lockdown shields
+    /// never ask this (`ignoringTemporaryAllowance`).
+    static func isLocallyPaused(_ rule: BlockingRule, at date: Date = Date()) -> Bool {
+        rule.lockdownPolicy.effectiveAllowsHallPasses
+            && runningLocalPasses(at: date).contains { $0.ruleIDs.contains(rule.id) }
+    }
+
+    /// A usage threshold reached under a pass: restore that shield at its end.
+    static func markLocalPassUsageRestore(ruleID: UUID, at date: Date = Date()) {
+        for kind in LocalPassKind.allCases {
+            let ledger = localPassLedger(kind)
+            guard var pass = ledger.active(), pass.isActive(at: date), pass.ruleIDs.contains(ruleID),
+                  !pass.restoreUsageRuleIDs.contains(ruleID) else { continue }
+            pass.restoreUsageRuleIDs.append(ruleID)
+            ledger.save(pass)
+        }
+    }
+
     static let shieldedWindowStoreNamesKey = "enforcement.shielded-window-stores.v1"
 
     /// The store names a time block shield was last written to. A shield is
@@ -192,6 +226,9 @@ enum MonitorDescriptor: Equatable {
     case usage(ruleID: UUID)
     case allowance(ruleID: UUID)
     case usageBatch
+    /// The end of this device's hall pass or peek: its `intervalDidEnd`
+    /// restores the shields with the app closed. One monitor per running pass.
+    case localPass(kind: LocalPassKind, id: UUID)
 
     var activityName: DeviceActivityName {
         switch self {
@@ -205,6 +242,8 @@ enum MonitorDescriptor: Equatable {
             DeviceActivityName("ed.x.\(ruleID.uuidString)")
         case .usageBatch:
             DeviceActivityName("ed.ub")
+        case let .localPass(kind, id):
+            DeviceActivityName("ed.\(kind == .hallPass ? "h" : "p").\(id.uuidString)")
         }
     }
 
@@ -215,7 +254,7 @@ enum MonitorDescriptor: Equatable {
     var ruleID: UUID? {
         switch self {
         case let .window(ruleID, _), let .usage(ruleID), let .allowance(ruleID): ruleID
-        case .usageBatch, .lockdown: nil
+        case .usageBatch, .lockdown, .localPass: nil
         }
     }
 
@@ -239,6 +278,9 @@ enum MonitorDescriptor: Equatable {
 
         if parts.count == 3, parts[1] == "x", let ruleID = UUID(uuidString: parts[2]) {
             return .allowance(ruleID: ruleID)
+        }
+        if parts.count == 3, parts[1] == "h" || parts[1] == "p", let id = UUID(uuidString: parts[2]) {
+            return .localPass(kind: parts[1] == "h" ? .hallPass : .peek, id: id)
         }
 
         guard parts[1] == "w",
