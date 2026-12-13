@@ -17,6 +17,20 @@ final class TimedLockdownSessionTests: XCTestCase {
         }
     }
 
+    func testScreenTimeResetRespectsImportedSessionWait() {
+        var session = TimedLockdownSession(rules: [], startedAt: now, endsAt: now.addingTimeInterval(604_800),
+                                          earlyExitPassage: "saved passage")
+        XCTAssertEqual(ScreenTimeResetGate.requirement(for: [ScreenTimeResetGate.hold(for: session)]), .passage(wordCount: 80))
+        for severity in ["delayed", "repeatedConfirmations"] {
+            session.sharedExitPolicy = CloudLockdownExitPolicy(severity: severity, unlockDelayDays: 3, passageWordCount: 120)
+            let hold = ScreenTimeResetGate.hold(for: session)
+            XCTAssertEqual(hold.passageWordCount, 120)
+            guard case .unlockFirst = ScreenTimeResetGate.requirement(for: [hold]) else {
+                return XCTFail("Reset must not skip the saved exit wait")
+            }
+        }
+    }
+
     func testLegacySessionStillUsesPassageOnlyExit() throws {
         let session = TimedLockdownSession(rules: [], startedAt: now, endsAt: now.addingTimeInterval(3600), earlyExitPassage: "a")
         XCTAssertEqual(session.exitConfiguration.passageWordCount, 80)

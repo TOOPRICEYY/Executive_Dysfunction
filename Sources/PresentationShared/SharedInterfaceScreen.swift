@@ -6,8 +6,9 @@ import UIKit
 
 /// The packaged web bundle is the same build as Windows. Only OS-owned
 /// surfaces are native: pickers, open/save panels, the share sheet and the
-/// Screen Time prompt. The native editors open only if the bundle is missing.
+/// Screen Time prompt. The native editors remain available if the bundle fails to load.
 struct SharedInterfaceScreen: View {
+    @State private var loadFailed = false
     @StateObject private var session: SharedInterfaceSession
     @AppStorage("executiveDysfunction.interfaceTheme") private var appearanceTheme = "light"
     init(model: SharedInterfaceNativeModel) {
@@ -16,9 +17,9 @@ struct SharedInterfaceScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let assets = Bundle.main.resourceURL?.appendingPathComponent("SharedUI"),
-               FileManager.default.fileExists(atPath: assets.appendingPathComponent("index.html").path) {
-                HoldfastWebView(assets: assets) { data in try await session.handle(data) }
+            if !loadFailed, let assets = Bundle.main.resourceURL?.appendingPathComponent("SharedUI"),
+               ["index.html", "app.js"].allSatisfy({ FileManager.default.isReadableFile(atPath: assets.appendingPathComponent($0).path) }) {
+                HoldfastWebView(assets: assets, onLoadFailure: { loadFailed = true }) { data in try await session.handle(data) }
                     #if os(iOS)
                     // The bundle pads for the status bar and home indicator itself
                     // (viewport-fit=cover), so it draws edge to edge. The keyboard
@@ -26,8 +27,9 @@ struct SharedInterfaceScreen: View {
                     .ignoresSafeArea(.container)
                     #endif
             } else {
-                ContentUnavailableView("Shared interface missing", systemImage: "exclamationmark.triangle",
-                    description: Text("Build SharedUI before packaging. Advanced native controls remain available; enforcement has not been changed."))
+                ContentUnavailableView("Holdfast couldn’t load", systemImage: "exclamationmark.triangle",
+                    description: Text("Your protection settings are unchanged. You can still open the native controls."))
+                if loadFailed { Button("Try again") { loadFailed = false } }
                 Button("Advanced native controls") { session.showAdvancedControls = true }
                     .padding()
             }
@@ -64,7 +66,7 @@ struct SharedInterfaceScreen: View {
                     }
             }
         }
-        .onDisappear { session.finishPicker(accept: false) }
+        .onDisappear { session.closePickers() }
         // The system share sheet decides where an exported report goes.
         .sheet(isPresented: Binding(get: { session.sharing != nil }, set: { if !$0 { session.sharing = nil; session.model.discardExportedDiagnostics() } })) {
             IOSShareSheet(items: session.sharing ?? [])

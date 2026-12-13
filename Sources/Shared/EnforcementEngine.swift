@@ -60,6 +60,7 @@ enum EnforcementEngine {
         return store.shield.applications != nil
             || store.shield.applicationCategories != nil
             || store.shield.webDomains != nil
+            || store.shield.webDomainCategories != nil
             || store.webContent.blockedByFilter != nil
     }
 

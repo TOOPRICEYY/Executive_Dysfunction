@@ -123,12 +123,20 @@ enum GroupNowStatus {
         allowanceUntil: Date? = nil,
         lockdownUntil: Date? = nil,
         accessOpensAt: Date? = nil,
+        usageShieldActive: Bool = false,
         calendar: Calendar = .current
     ) -> GroupNowState {
         if let lockdownUntil, lockdownUntil > now { return .lockdown(until: lockdownUntil) }
         guard isEnabled else { return .off }
         let horizon = now.addingTimeInterval(lookAhead)
-        let intervals = ScheduleTimeline.intervals(windows: windows, from: now, to: horizon, calendar: calendar)
+        var intervals = ScheduleTimeline.intervals(windows: windows, from: now, to: horizon, calendar: calendar)
+        // Match the daily monitor's 23:59 end, merging overlapping scheduled
+        // blocks. Only a shield already applied by the monitor counts.
+        if usageShieldActive, let day = calendar.dateInterval(of: .day, for: now) {
+            let reset = day.end.addingTimeInterval(-60)
+            intervals.append(.init(start: now, end: reset > now ? reset : day.end))
+            intervals = ScheduleTimeline.merge(intervals)
+        }
         if let allowanceUntil, allowanceUntil > now {
             return .paused(until: allowanceUntil)
         }

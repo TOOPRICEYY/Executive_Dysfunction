@@ -442,7 +442,7 @@ final class DesktopRemovalAuthorizationTests: XCTestCase {
         let third = DesktopBlockingDisableGate.makeChallenge(for: unlocked, hold: hold, priorUses: 2, at: now)
         XCTAssertEqual(third.requiredPassage.split(separator: " ").count, 240)
         // Nothing holding: no growth, persistent, the default length.
-        let plain = DesktopBlockingDisableGate.makeChallenge(for: unlocked, hold: .none, priorUses: 5, at: now)
+        let plain = DesktopBlockingDisableGate.makeChallenge(for: unlocked, hold: DesktopCommitmentHold.none, priorUses: 5, at: now)
         XCTAssertEqual(plain.mode, .persistent)
         XCTAssertEqual(plain.requiredPassage.split(separator: " ").count, 40)
         XCTAssertEqual(DesktopDisablePassageGrowth.wordCount(base: 300, priorUses: 40), TemporaryAllowanceBackoff.maximumWords)

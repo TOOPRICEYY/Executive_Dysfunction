@@ -10,15 +10,18 @@ import WebKit
 public struct HoldfastWebView {
     let assets: URL
     let preview: Bool
+    let onLoadFailure: (() -> Void)?
     let handle: (Data) async throws -> Data
 
-    public init(assets: URL, preview: Bool = false, handle: @escaping (Data) async throws -> Data) {
+    public init(assets: URL, preview: Bool = false, onLoadFailure: (() -> Void)? = nil,
+                handle: @escaping (Data) async throws -> Data) {
         self.assets = assets.standardizedFileURL
         self.preview = preview
+        self.onLoadFailure = onLoadFailure
         self.handle = handle
     }
 
-    public func makeCoordinator() -> Coordinator { Coordinator(assets: assets, preview: preview, handle: handle) }
+    public func makeCoordinator() -> Coordinator { Coordinator(assets: assets, preview: preview, onLoadFailure: onLoadFailure, handle: handle) }
 
     func makeWebView(coordinator: Coordinator) -> WKWebView {
         let config = WKWebViewConfiguration()
@@ -30,7 +33,9 @@ public struct HoldfastWebView {
         view.navigationDelegate = coordinator
         view.uiDelegate = coordinator
         view.allowsBackForwardNavigationGestures = false
-        #if os(iOS)
+        #if os(macOS)
+        view.setValue(false, forKey: "drawsBackground")
+        #elseif os(iOS)
         // Let the host's background show until the page paints (no white flash),
         // and leave the safe-area padding to the page, which uses env() insets.
         view.isOpaque = false
@@ -45,12 +50,15 @@ public struct HoldfastWebView {
     @MainActor
     public final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
         let indexURL: URL
+        let onLoadFailure: (() -> Void)?
         let handle: (Data) async throws -> Data
         var generation = 0
-        init(assets: URL, preview: Bool, handle: @escaping (Data) async throws -> Data) {
+        private var retried = false
+        init(assets: URL, preview: Bool, onLoadFailure: (() -> Void)?, handle: @escaping (Data) async throws -> Data) {
             var components = URLComponents(url: assets.appendingPathComponent("index.html"), resolvingAgainstBaseURL: false)!
             if preview { components.queryItems = [URLQueryItem(name: "preview", value: "1")] }
             self.indexURL = components.url!
+            self.onLoadFailure = onLoadFailure
             self.handle = handle
         }
         func trusted(_ url: URL?) -> Bool { url?.absoluteString == indexURL.absoluteString }
@@ -86,8 +94,32 @@ public struct HoldfastWebView {
                 _ = try? await view.evaluateJavaScript("window.holdfastReceive?.(\(json))")
             }
         }
+        private func recover(_ webView: WKWebView, error: Error? = nil) {
+            // Superseded loads and intentionally blocked navigation must not
+            // let a link replace the trusted interface with a recovery screen.
+            if let error = error as NSError?,
+               (error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled)
+                || (error.domain == "WebKitErrorDomain" && error.code == 102) { return }
+            generation += 1
+            if retried {
+                onLoadFailure?()
+                return
+            }
+            retried = true
+            webView.loadFileURL(indexURL, allowingReadAccessTo: indexURL.deletingLastPathComponent())
+        }
+
+        public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            recover(webView, error: error)
+        }
+        public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            recover(webView, error: error)
+        }
+        public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            recover(webView)
+        }
         public func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+                            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
             decisionHandler(action.targetFrame?.isMainFrame == true && trusted(action.request.url) ? .allow : .cancel)
         }
         public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { generation += 1 }
@@ -95,7 +127,7 @@ public struct HoldfastWebView {
                             for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
         public func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
                             initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
-                            decisionHandler: @escaping (WKPermissionDecision) -> Void) { decisionHandler(.deny) }
+                            decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void) { decisionHandler(.deny) }
     }
 }
 
@@ -106,6 +138,7 @@ extension HoldfastWebView: NSViewRepresentable {
     public static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
         coordinator.generation += 1
         view.configuration.userContentController.removeScriptMessageHandler(forName: "holdfast")
+        view.navigationDelegate = nil
         view.stopLoading()
     }
 }
@@ -116,6 +149,7 @@ extension HoldfastWebView: UIViewRepresentable {
     public static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
         coordinator.generation += 1
         view.configuration.userContentController.removeScriptMessageHandler(forName: "holdfast")
+        view.navigationDelegate = nil
         view.stopLoading()
     }
 }

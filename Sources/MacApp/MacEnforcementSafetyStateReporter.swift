@@ -10,8 +10,8 @@ enum MacEnforcementSafetyStateReporter {
     /// requesting activation. IP coverage is needed to audit selective bypasses.
     static func reportFilterPreferencesAndExit() -> Never {
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { Darwin.exit(70) }
-        let manager = NEFilterManager.shared()
-        manager.loadFromPreferences { error in
+        NEFilterManager.shared().loadFromPreferences { error in
+            let manager = NEFilterManager.shared()
             var report: [String: Any] = ["enabled": manager.isEnabled]
             if let error { report["error"] = error.localizedDescription }
             if let configuration = manager.providerConfiguration {

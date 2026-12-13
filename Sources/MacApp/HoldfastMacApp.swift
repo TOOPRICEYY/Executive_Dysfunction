@@ -26,7 +26,10 @@ struct HoldfastMacApp: App {
                 else { SharedInterfaceScreen(model: model) }
             }
                 .environmentObject(model)
-                .frame(minWidth: 1240, minHeight: 700)
+                .frame(minWidth: 720, minHeight: 560)
+                .onReceive(NotificationCenter.default.publisher(
+                    for: NSUbiquitousKeyValueStore.didChangeExternallyNotification
+                )) { _ in model.refresh() }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active { model.refresh() }
                 }

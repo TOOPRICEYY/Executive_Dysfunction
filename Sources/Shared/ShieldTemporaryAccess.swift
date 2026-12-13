@@ -32,14 +32,7 @@ enum ShieldTemporaryAccessCoordinator {
         rules: [BlockingRule],
         at now: Date = Date()
     ) -> [UUID] {
-        eligibleRuleIDs(
-            rules: rules,
-            at: now,
-            activeAllowanceRuleIDs: activeAllowanceRuleIDs(at: now, defaults: sharedDefaults),
-            currentlyEnforcedRuleIDs: currentlyEnforcedRuleIDs(in: rules)
-        ) { rule in
-            rule.selection.applicationTokens.contains(token)
-        }
+        eligibleRuleIDs(for: .init(application: token), rules: rules, at: now)
     }
 
     static func eligibleRuleIDs(
@@ -47,14 +40,7 @@ enum ShieldTemporaryAccessCoordinator {
         rules: [BlockingRule],
         at now: Date = Date()
     ) -> [UUID] {
-        eligibleRuleIDs(
-            rules: rules,
-            at: now,
-            activeAllowanceRuleIDs: activeAllowanceRuleIDs(at: now, defaults: sharedDefaults),
-            currentlyEnforcedRuleIDs: currentlyEnforcedRuleIDs(in: rules)
-        ) { rule in
-            rule.selection.webDomainTokens.contains(token)
-        }
+        eligibleRuleIDs(for: .init(webDomain: token), rules: rules, at: now)
     }
 
     static func eligibleRuleIDs(
@@ -62,14 +48,7 @@ enum ShieldTemporaryAccessCoordinator {
         rules: [BlockingRule],
         at now: Date = Date()
     ) -> [UUID] {
-        eligibleRuleIDs(
-            rules: rules,
-            at: now,
-            activeAllowanceRuleIDs: activeAllowanceRuleIDs(at: now, defaults: sharedDefaults),
-            currentlyEnforcedRuleIDs: currentlyEnforcedRuleIDs(in: rules)
-        ) { rule in
-            rule.selection.categoryTokens.contains(token)
-        }
+        eligibleRuleIDs(for: .init(category: token), rules: rules, at: now)
     }
 
     /// Saves one pending request. A later shield action intentionally replaces
@@ -158,6 +137,7 @@ enum ShieldTemporaryAccessCoordinator {
         at now: Date,
         activeAllowanceRuleIDs: Set<UUID> = [],
         currentlyEnforcedRuleIDs: Set<UUID>? = nil,
+        lockdownRuleIDs: Set<UUID> = [],
         targetIsSelected: (BlockingRule) -> Bool
     ) -> [UUID] {
         rules.compactMap { rule -> UUID? in
@@ -166,6 +146,7 @@ enum ShieldTemporaryAccessCoordinator {
             guard rule.isEnabled,
                   rule.lockdownPolicy.allowsTimeExtensions,
                   !activeAllowanceRuleIDs.contains(rule.id),
+                  !lockdownRuleIDs.contains(rule.id),
                   isCurrentlyEnforcing
             else { return nil }
             let selected = targetIsSelected(rule)
@@ -326,6 +307,13 @@ extension ShieldTemporaryAccessCoordinator {
         var application: ApplicationToken?
         var webDomain: WebDomainToken?
         var category: ActivityCategoryToken?
+
+        func isSelected(in rule: BlockingRule) -> Bool {
+            let selection = rule.selection
+            return application.map(selection.applicationTokens.contains) == true
+                || webDomain.map(selection.webDomainTokens.contains) == true
+                || category.map(selection.categoryTokens.contains) == true
+        }
     }
 
     private struct LockdownRecord: Decodable {
@@ -333,6 +321,22 @@ extension ShieldTemporaryAccessCoordinator {
         var rules: [BlockingRule]
         var startedAt: Date
         var endsAt: Date
+    }
+
+    private static func activeLockdowns(at now: Date, defaults: UserDefaults) -> [LockdownRecord] {
+        (defaults.data(forKey: "enforcement.timed-lockdowns.v1")
+            .flatMap { try? JSONDecoder().decode([LockdownRecord].self, from: $0) } ?? [])
+            .filter { $0.startedAt <= now && now < $0.endsAt }
+    }
+
+    static func eligibleRuleIDs(for item: ShieldedItem, rules: [BlockingRule], at now: Date = Date()) -> [UUID] {
+        guard item.application != nil || item.webDomain != nil || item.category != nil else { return [] }
+        return eligibleRuleIDs(
+            rules: rules, at: now,
+            activeAllowanceRuleIDs: activeAllowanceRuleIDs(at: now, defaults: sharedDefaults),
+            currentlyEnforcedRuleIDs: currentlyEnforcedRuleIDs(in: rules),
+            lockdownRuleIDs: Set(activeLockdowns(at: now, defaults: sharedDefaults).flatMap { $0.rules.map(\.id) })
+        ) { rule in item.isSelected(in: rule) }
     }
 
     /// Which groups' stores shield this item right now, read from the named
@@ -343,9 +347,7 @@ extension ShieldTemporaryAccessCoordinator {
     static func blockers(for item: ShieldedItem, at now: Date = Date()) -> [ShieldBlockerNaming.Blocker] {
         let defaults = sharedDefaults
         let rules = loadRules(defaults: defaults)
-        let lockdowns = (defaults.data(forKey: "enforcement.timed-lockdowns.v1")
-            .flatMap { try? JSONDecoder().decode([LockdownRecord].self, from: $0) } ?? [])
-            .filter { $0.startedAt <= now && now < $0.endsAt }
+        let lockdowns = activeLockdowns(at: now, defaults: defaults)
         var names: [UUID: String] = [:]
         for rule in lockdowns.flatMap(\.rules) { names[rule.id] = rule.name }
         for rule in rules { names[rule.id] = rule.name }
@@ -362,10 +364,7 @@ extension ShieldTemporaryAccessCoordinator {
         let enforcing = currentlyEnforcedRuleIDs(in: rules)
         let selected = rules.filter { rule in
             guard enforcing.contains(rule.id) else { return false }
-            let selection = rule.selection
-            let contains = item.application.map(selection.applicationTokens.contains) == true
-                || item.webDomain.map(selection.webDomainTokens.contains) == true
-                || item.category.map(selection.categoryTokens.contains) == true
+            let contains = item.isSelected(in: rule)
             return rule.enforcementMode == .fortressAllowList ? !contains : contains
         }
         // Which store shields is unknown here, so no usage-limit wording.

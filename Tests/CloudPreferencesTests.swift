@@ -1004,6 +1004,22 @@ extension CloudPreferencesTests {
 
     /// Audit round 2, finding 11: the Mac's last-known app-wide policy lives in
     /// a protected ledger; the resolver reads and writes only that ledger.
+    func testRetreatInheritsRetainedAppDefaultAfterCloudFieldDisappears() {
+        let ledger = InMemoryKeyValueLedger()
+        let strict = CloudRuleLockdownPreference(severity: "repeatedConfirmations", unlockDelayDays: 4,
+                                                passageWordCount: 140, confirmationWindowHours: 3)
+        let resolve = CloudAppDefaultRetention.resolver(defaults: ledger)
+        _ = resolve(.init(policy: strict, publisherID: UUID(), modifiedAt: Date()))
+        _ = resolve(nil)
+        let inherited = CloudAppDefaultRetention.retreatPolicy(in: ledger, fallback: CloudAppDefaultPolicy.unprotected)
+        let retreat = CloudRetreat(state: .active, modificationPolicy: .init(severity: "appDefault"))
+        let policy = CloudRetreatEarlyEndGate.policy(for: retreat, appDefault: inherited)
+        XCTAssertTrue(policy.repeatConfirmations)
+        XCTAssertEqual(policy.unlockDelayDays, 4)
+        XCTAssertEqual(policy.passageWordCount, 140)
+        XCTAssertEqual(policy.confirmationWindowHours, 3)
+    }
+
     func testAppDefaultRetentionUsesTheLedgerItIsGiven() throws {
         let ledger = InMemoryKeyValueLedger()
         let strict = CloudAppDefaultPolicy(policy: CloudRuleLockdownPreference(severity: "delayed"), publisherID: UUID(), modifiedAt: Date())

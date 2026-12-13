@@ -134,9 +134,9 @@ struct SharedInterfaceGroup: Codable {
                 guard let domain = BlockingTargetInput.domain(from: item.domain),
                       let index = targets.domains.firstIndex(where: { $0.domain == domain }) else { continue }
                 targets.domains[index] = CloudDomainPreference(domain: domain, category: item.category, source: item.source)
-                targets.websiteCategories.insert(item.category)
             }
         }
+        // Classification updates metadata without undoing a category deselection.
         // A website is enforced only while its category is on. Adding one turns
         // its category on, exactly as the native editors' add does, so a site
         // typed here is never silently left out on iPhone.
@@ -258,9 +258,10 @@ final class SharedInterfaceChallengeStore {
         strict: Bool = false,
         now: Date = Date(),
         lifetime: TimeInterval = 30 * 60,
+        expiresBy: Date? = nil,
         action: @escaping @MainActor (String) async throws -> Void
     ) -> (id: String, expiry: Date) {
-        let id = UUID().uuidString, expiry = now.addingTimeInterval(lifetime)
+        let id = UUID().uuidString, expiry = min(now.addingTimeInterval(lifetime), expiresBy ?? .distantFuture)
         entries = [id: Entry(passage: passage, revision: revision, expiry: expiry, strict: strict, action: action)]
         return (id, expiry)
     }
@@ -304,5 +305,75 @@ enum SharedInterfaceInstant {
     static func keepingStored(_ proposed: Date, stored: Date?) -> Date {
         guard let stored, abs(proposed.timeIntervalSince(stored)) < 1 else { return proposed }
         return stored
+    }
+}
+
+extension CloudRetreatChangePolicy {
+    func lockdownConfiguration(endingNoLaterThan ceiling: Date?) -> LockdownConfiguration {
+        var configuration = LockdownConfiguration()
+        configuration.isEnabled = requiresAuthorization
+        configuration.unlockDelayDays = unlockDelayDays
+        configuration.repeatConfirmations = repeatConfirmations
+        configuration.passageWordCount = passageWordCount
+        configuration.confirmationWindowHours = confirmationWindowHours
+        configuration.editWindowHours = editWindowHours
+        configuration.unlockCeiling = ceiling
+        return configuration
+    }
+}
+
+extension UnlockPhase {
+    /// A checkpoint passage must never restart an expired or cancelled wait.
+    var acceptsRetreatPassage: Bool {
+        switch self {
+        case .idle, .cancelled, .confirmationDue: true
+        case .waiting, .unlocked: false
+        }
+    }
+}
+
+extension CloudPreferencesDocument {
+    /// Compare the full owned definition, including native-only fields and
+    /// modification time. An absent group must still be absent on creation.
+    func matchesGroupRevision(_ id: UUID, baseline expected: CloudBaseline,
+                              appDefault: CloudRuleLockdownPreference) -> Bool {
+        baseline.modificationPolicy == expected.modificationPolicy
+            && effectiveAppDefault == appDefault
+            && baseline.blockingGroups.first { $0.id == id } == expected.blockingGroups.first { $0.id == id }
+    }
+}
+
+enum LockdownExitResult {
+    case ended, recorded, failed
+
+    static let pendingMessage = "Exit request recorded. The lockdown stays active until its delay and required confirmations are complete."
+}
+
+enum SharedInterfaceHistory {
+    /// BypassHistoryStore keeps events in ascending grant order.
+    static func rows(_ events: [BypassEvent], iso: (Date) -> String) -> [[String: String]] {
+        events.suffix(1_000).map { event in
+            var row = ["id": event.id.uuidString, "groupID": event.groupID.uuidString, "groupName": event.groupName,
+                "startedAt": iso(event.startedAt), "endsAt": iso(event.expiresAt),
+                "reason": event.intent == nil ? "unspecified" : event.intent == .consciousIntervention ? "conscious" : "edulgence"]
+            if let reflection = event.reflection, !reflection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                row["reflection"] = reflection
+            }
+            return row
+        }
+    }
+
+    /// Leave headroom under WebKit's 4 MiB limit even for large Unicode
+    /// reflections. Never truncate a reflection or the persisted history.
+    static func encodeReply(_ reply: [String: Any], budget: Int = 3_750_000) throws -> Data {
+        var reply = reply
+        var data = try JSONSerialization.data(withJSONObject: reply, options: .sortedKeys)
+        while data.count > budget, var snapshot = reply["snapshot"] as? [String: Any],
+              let events = snapshot["bypasses"] as? [[String: String]], !events.isEmpty {
+            snapshot["bypasses"] = Array(events.suffix(events.count / 2))
+            reply["snapshot"] = snapshot
+            data = try JSONSerialization.data(withJSONObject: reply, options: .sortedKeys)
+        }
+        return data
     }
 }

@@ -18,7 +18,7 @@ struct RuleScheduler {
     func startLockdown(_ session: TimedLockdownSession) throws {
         var sessions = SharedConfiguration.loadTimedLockdowns()
         guard Self.estimatedStoreCount(rules: SharedConfiguration.loadRules(),
-                                      sessions: sessions + [session], at: Date()) <= 50 else {
+                                      sessions: sessions + [session], at: session.startedAt) <= 50 else {
             throw NSError(domain: "Holdfast.Lockdown", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Screen Time's 50-store budget would be exceeded. Select fewer groups or combine time blocks before starting lockdown."
             ])
@@ -30,7 +30,7 @@ struct RuleScheduler {
                 MonitorDescriptor.lockdown(sessionID: session.id).activityName,
                 during: lockdownSchedule(session)
             )
-            session.reconcile()
+            session.reconcile(at: session.startedAt)
         } catch {
             session.clear()
             try? SharedConfiguration.saveTimedLockdowns(sessions.filter { $0.id != session.id })
@@ -95,7 +95,8 @@ struct RuleScheduler {
     /// blocking.
     func rebuildMonitoringReport(
         for rules: [BlockingRule],
-        appDefault: LockdownConfiguration = SharedConfiguration.loadLockdownConfiguration()
+        appDefault: LockdownConfiguration = SharedConfiguration.loadLockdownConfiguration(),
+        lockdownNow: Date = Date()
     ) -> (errors: [String], unmonitoredRuleIDs: Set<UUID>) {
         var errors: [String] = []
         let now = Date()
@@ -103,16 +104,16 @@ struct RuleScheduler {
         var preserved: Set<DeviceActivityName> = []
         let registeredLockdowns = Set(center.activities)
         var admittedSessions = sessions.filter {
-            $0.isActive(at: now) && registeredLockdowns.contains(MonitorDescriptor.lockdown(sessionID: $0.id).activityName)
+            $0.isActive(at: lockdownNow) && registeredLockdowns.contains(MonitorDescriptor.lockdown(sessionID: $0.id).activityName)
         }
         for session in sessions {
             let name = MonitorDescriptor.lockdown(sessionID: session.id).activityName
-            if session.isActive(at: now) {
+            if session.isActive(at: lockdownNow) {
                 do {
                     if !registeredLockdowns.contains(name) {
                         // An oversized incoming session must not clear smaller
                         // lockdowns that this device is already enforcing.
-                        guard Self.estimatedStoreCount(rules: rules, sessions: admittedSessions + [session], at: now) <= 50 else {
+                        guard Self.estimatedStoreCount(rules: rules, sessions: admittedSessions + [session], at: lockdownNow) <= 50 else {
                             throw NSError(domain: "Holdfast.Lockdown", code: 2, userInfo: [NSLocalizedDescriptionKey:
                                 "A shared lockdown exceeds this device's Screen Time store budget. Existing monitored lockdowns remain active."])
                         }
@@ -120,7 +121,7 @@ struct RuleScheduler {
                         admittedSessions.append(session)
                     }
                     preserved.insert(name)
-                    session.reconcile(at: now)
+                    session.reconcile(at: lockdownNow)
                 } catch {
                     // An unmonitored shield must not trap the device past its
                     // promised end. Keep the persisted intent for a later retry.
@@ -131,7 +132,7 @@ struct RuleScheduler {
                 session.clear()
             }
         }
-        try? SharedConfiguration.saveTimedLockdowns(sessions.filter { $0.endsAt > now })
+        try? SharedConfiguration.saveTimedLockdowns(sessions.filter { $0.endsAt > lockdownNow })
         let registeredActivities = center.activities
         let existing = registeredActivities.filter {
             $0.rawValue.hasPrefix(SharedConfiguration.managedActivityPrefix) && !preserved.contains($0)

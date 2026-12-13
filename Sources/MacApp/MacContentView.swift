@@ -85,11 +85,6 @@ struct MacContentView: View {
                 }
             }
         }
-        .onReceive(NotificationCenter.default.publisher(
-            for: NSUbiquitousKeyValueStore.didChangeExternallyNotification
-        )) { _ in
-            model.refresh()
-        }
         .alert("Action needed", isPresented: Binding(
             get: { model.errorMessage != nil },
             set: { if !$0 { model.errorMessage = nil } }

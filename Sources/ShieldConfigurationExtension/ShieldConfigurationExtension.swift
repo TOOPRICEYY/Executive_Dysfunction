@@ -5,35 +5,31 @@ import UIKit
 
 final class ShieldConfigurationExtension: ShieldConfigurationDataSource {
     override func configuration(shielding application: Application) -> ShieldConfiguration {
-        shield(for: eligibleRuleIDs(for: application),
-               item: .init(application: application.token))
+        shield(item: .init(application: application.token))
     }
 
     override func configuration(
         shielding application: Application,
         in category: ActivityCategory
     ) -> ShieldConfiguration {
-        shield(for: eligibleRuleIDs(for: application, in: category),
-               item: .init(application: application.token, category: category.token))
+        shield(item: .init(application: application.token, category: category.token))
     }
 
     override func configuration(shielding webDomain: WebDomain) -> ShieldConfiguration {
-        shield(for: eligibleRuleIDs(for: webDomain),
-               item: .init(webDomain: webDomain.token))
+        shield(item: .init(webDomain: webDomain.token))
     }
 
     override func configuration(
         shielding webDomain: WebDomain,
         in category: ActivityCategory
     ) -> ShieldConfiguration {
-        shield(for: eligibleRuleIDs(for: webDomain, in: category),
-               item: .init(webDomain: webDomain.token, category: category.token))
+        shield(item: .init(webDomain: webDomain.token, category: category.token))
     }
 
-    private func shield(
-        for eligibleRuleIDs: [UUID],
-        item: ShieldTemporaryAccessCoordinator.ShieldedItem
-    ) -> ShieldConfiguration {
+    private func shield(item: ShieldTemporaryAccessCoordinator.ShieldedItem) -> ShieldConfiguration {
+        let eligibleRuleIDs = ShieldTemporaryAccessCoordinator.eligibleRuleIDs(
+            for: item, rules: ShieldTemporaryAccessCoordinator.loadRules()
+        )
         let pendingRequest = ShieldTemporaryAccessCoordinator.loadPendingRequest(now: Date())
         let requestMatchesShield = pendingRequest.map {
             !Set($0.eligibleRuleIDs).isDisjoint(with: eligibleRuleIDs)
@@ -78,48 +74,6 @@ final class ShieldConfigurationExtension: ShieldConfigurationDataSource {
             secondaryButtonLabel: eligibleRuleIDs.isEmpty || requestMatchesShield
                 ? nil
                 : .init(text: "Request Temporary Access", color: .white)
-        )
-    }
-
-    private func eligibleRuleIDs(for application: Application) -> [UUID] {
-        guard let token = application.token else { return [] }
-        let rules = ShieldTemporaryAccessCoordinator.loadRules()
-        return ShieldTemporaryAccessCoordinator.eligibleRuleIDs(
-            forApplication: token,
-            rules: rules
-        )
-    }
-
-    private func eligibleRuleIDs(
-        for _: Application,
-        in category: ActivityCategory
-    ) -> [UUID] {
-        guard let token = category.token else { return [] }
-        let rules = ShieldTemporaryAccessCoordinator.loadRules()
-        return ShieldTemporaryAccessCoordinator.eligibleRuleIDs(
-            forCategory: token,
-            rules: rules
-        )
-    }
-
-    private func eligibleRuleIDs(for webDomain: WebDomain) -> [UUID] {
-        guard let token = webDomain.token else { return [] }
-        let rules = ShieldTemporaryAccessCoordinator.loadRules()
-        return ShieldTemporaryAccessCoordinator.eligibleRuleIDs(
-            forWebDomain: token,
-            rules: rules
-        )
-    }
-
-    private func eligibleRuleIDs(
-        for _: WebDomain,
-        in category: ActivityCategory
-    ) -> [UUID] {
-        guard let token = category.token else { return [] }
-        let rules = ShieldTemporaryAccessCoordinator.loadRules()
-        return ShieldTemporaryAccessCoordinator.eligibleRuleIDs(
-            forCategory: token,
-            rules: rules
         )
     }
 }

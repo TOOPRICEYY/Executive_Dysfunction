@@ -15,8 +15,7 @@ typealias SharedInterfaceNativeModel = AppModel
 @MainActor
 final class SharedInterfaceSession: ObservableObject {
     let model: SharedInterfaceNativeModel
-    /// Only the missing-bundle fallback opens the native controls now; every
-    /// function they held is in the shared screens.
+    /// Native controls remain available if the shared interface fails to load.
     @Published var showAdvancedControls = false
     /// Files the host offers through the system share sheet (iPhone diagnostics export).
     @Published var sharing: [URL]?
@@ -29,7 +28,7 @@ final class SharedInterfaceSession: ObservableObject {
     @Published var selection = FamilyActivitySelection()
     private var picker: CheckedContinuation<[String: Any], Error>?
     private var pickerGroup: UUID?
-    private var selections: [String: (UUID, FamilyActivitySelection)] = [:]
+    private var selections: [UUID: (token: String, selection: FamilyActivitySelection)] = [:]
     #endif
 
     init(model: SharedInterfaceNativeModel) { self.model = model }
@@ -44,7 +43,8 @@ final class SharedInterfaceSession: ObservableObject {
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
         return try JSONSerialization.jsonObject(with: encoder.encode(value)) as! [String: Any]
     }
-    private func iso(_ date: Date) -> String { ISO8601DateFormatter().string(from: date) }
+    private static let timestampFormatter = ISO8601DateFormatter()
+    private func iso(_ date: Date) -> String { Self.timestampFormatter.string(from: date) }
 
     /// Shown on a commitment trusted time still holds after its wall-clock end.
     static let heldPastEndSentence = "Still held: this device's clock is ahead of the time Holdfast can prove (after a restart, before network time confirmed it), so this ends later than the time shown, never earlier."
@@ -61,17 +61,13 @@ final class SharedInterfaceSession: ObservableObject {
         unlocksAt: Date,
         nextConfirmationAt: Date?
     ) -> String {
-        var message = "The retreat change policy is still waiting. "
         if let nextConfirmationAt {
-            message += "The next checkpoint is due by \(Self.readable(nextConfirmationAt)), and the edit window opens \(Self.readable(unlocksAt))."
-        } else {
-            message += "The edit window opens \(Self.readable(unlocksAt))."
+            return "Before editing or ending this Retreat, complete the next checkpoint. It opens \(Self.readable(nextConfirmationAt))."
         }
-        if let retreat = model.retreats.first(where: { $0.id == retreatID }),
-           unlocksAt >= retreat.plannedEnd {
-            message += " That is after this Retreat ends on its own (\(Self.readable(retreat.plannedEnd))), so it will finish before the window opens."
+        if let retreat = model.retreats.first(where: { $0.id == retreatID }), unlocksAt >= retreat.plannedEnd {
+            return "This Retreat ends on its own at \(Self.readable(retreat.plannedEnd)), before you can edit or end it early."
         }
-        return message
+        return "You can edit or end this Retreat at \(Self.readable(unlocksAt))."
     }
     private func revision() throws -> String {
         // Include native-only policy fields, not merely the view model. Sorting
@@ -89,7 +85,9 @@ final class SharedInterfaceSession: ObservableObject {
         }
         let document = CloudPreferencesDocument(activityGroups: model.activityGroups, baseline: model.baseline, retreats: model.retreats)
         var fingerprint = try object(document)
-        #if os(iOS)
+        #if os(macOS)
+        fingerprint["nativeAppDefault"] = try object(model.appliedAppDefault)
+        #else
         fingerprint["nativeAppDefault"] = try object(model.lockdownConfiguration)
         #endif
         let data = try JSONSerialization.data(withJSONObject: canonical(fingerprint), options: .sortedKeys)
@@ -133,15 +131,16 @@ final class SharedInterfaceSession: ObservableObject {
     }
     /// What the person is committing to, said before they type the passage,
     /// and a refusal up front when a request could not be granted anyway.
-    private func accessDetail(_ id: UUID, _ duration: TemporaryAccessDuration) throws -> String? {
+    private func accessDetail(_ id: UUID, _ duration: TemporaryAccessDuration, expiresBy: Date? = nil) throws -> String? {
         let wait = model.temporaryAccessWaitMinutes(for: id)
         let existing = livePause(id)
         let now = Date()
         if case let .refused(endsAt) = TimeAllowancePolicy.timing(existing: existing, duration: duration, waitMinutes: wait, now: now) {
             throw SharedInterfaceError("Access is already scheduled. Request more after it ends at \(endsAt.formatted(date: .omitted, time: .shortened)).")
         }
-        guard wait > 0 else { return nil }
-        let typing = "Type the passage. You have 30 minutes; a policy change invalidates it."
+        let typing = expiresBy.map { "Type the passage before the request expires at \(Self.readable($0)). A policy change invalidates it." }
+            ?? "Type the passage within 30 minutes. A policy change invalidates it."
+        guard wait > 0 else { return typing }
         if let existing, existing.isActive(at: now) {
             return "These \(duration.title) extend access already scheduled to end at \(existing.expiresAt.formatted(date: .omitted, time: .shortened)). \(typing)"
         }
@@ -175,6 +174,7 @@ final class SharedInterfaceSession: ObservableObject {
     private func coverageHolders(
         liveRules: [CloudRulePreference],
         baselineIDs: Set<UUID>,
+        usageShields: Set<UUID>,
         now: Date
     ) -> [UUID: GroupCoverage.Holder] {
         var subjects: [GroupCoverage.Subject] = []
@@ -183,7 +183,7 @@ final class SharedInterfaceSession: ObservableObject {
             let state = GroupNowStatus.evaluate(
                 isEnabled: rule.isEnabled, windows: rule.windows, now: now,
                 allowanceUntil: pause(rule.id), lockdownUntil: model.lockdownExpirations[rule.id],
-                accessOpensAt: accessOpens(rule.id)
+                accessOpensAt: accessOpens(rule.id), usageShieldActive: usageShields.contains(rule.id)
             )
             subjects.append(GroupCoverage.Subject(
                 id: rule.id,
@@ -260,6 +260,7 @@ final class SharedInterfaceSession: ObservableObject {
     private func accessOverlapGroups(
         liveRules: [CloudRulePreference],
         baselineIDs: Set<UUID>,
+        usageShields: Set<UUID>,
         blockingConfirmed: Bool,
         now: Date
     ) -> [AccessOverlap.Group<OverlapToken>] {
@@ -268,10 +269,10 @@ final class SharedInterfaceSession: ObservableObject {
             let state = GroupNowStatus.evaluate(
                 isEnabled: rule.isEnabled, windows: rule.windows, now: now,
                 allowanceUntil: pause(rule.id), lockdownUntil: model.lockdownExpirations[rule.id],
-                accessOpensAt: accessOpens(rule.id)
+                accessOpensAt: accessOpens(rule.id), usageShieldActive: usageShields.contains(rule.id)
             )
             #if os(iOS)
-            let monitored = !model.monitorBudgetUnmonitored.contains(rule.id)
+            let monitored = usageShields.contains(rule.id) || !model.monitorBudgetUnmonitored.contains(rule.id)
             #else
             let monitored = true
             #endif
@@ -369,6 +370,7 @@ final class SharedInterfaceSession: ObservableObject {
     }
     func snapshot() throws -> [String: Any] {
         let now = Date()
+        let trustedNow = CloudTrustedTime.now()
         #if os(macOS)
         let platform = "macos"
         let detail = FilterEnforcementSummary.description(for: model.enforcementHealth)
@@ -423,7 +425,7 @@ final class SharedInterfaceSession: ObservableObject {
                 + (controller.activationSafetyRequiresRestart ? " The safety lock also holds it off until you reset enforcement or restart this Mac." : "")
         }
         let gateState = model.enforcementActionState
-        let hold = model.commitmentHold(at: now)
+        let hold = model.commitmentHold()
         let removalTerms = DesktopRemovalGate.terms(for: hold)
         let pendingRemoval = controller.pendingRemovalRequest
         let offered: [[String: Any]] = DesktopEnforcementActionGate.offeredActions(in: gateState).map { action in
@@ -495,12 +497,17 @@ final class SharedInterfaceSession: ObservableObject {
         // Groups in force only through a running Retreat or a lockdown: shown, never edited here.
         #if os(macOS)
         let liveRules = model.dashboardActiveRules
+        let usageShields = Set<UUID>()
         #else
         let liveRules = model.dashboardBlockingRules
+        let usageShields = Set(model.rules.compactMap { rule -> UUID? in
+            guard rule.isEnabled, rule.usageLimitEnabled, EnforcementEngine.usageShieldIsConfigured(ruleID: rule.id) else { return nil }
+            return rule.id
+        })
         #endif
         let baselineIDs = Set(model.baseline.blockingGroups.map(\.id))
-        let coverage = coverageHolders(liveRules: liveRules, baselineIDs: baselineIDs, now: now)
-        let overlapGroups = accessOverlapGroups(liveRules: liveRules, baselineIDs: baselineIDs,
+        let coverage = coverageHolders(liveRules: liveRules, baselineIDs: baselineIDs, usageShields: usageShields, now: now)
+        let overlapGroups = accessOverlapGroups(liveRules: liveRules, baselineIDs: baselineIDs, usageShields: usageShields,
                                                 blockingConfirmed: blockingConfirmed, now: now)
         let groups: [[String: Any]] = try model.baseline.blockingGroups.map { original in
             let group = original.owningTargets(from: model.activityGroups, containerPolicy: model.baseline.modificationPolicy)
@@ -523,7 +530,7 @@ final class SharedInterfaceSession: ObservableObject {
             // its schedule says.
             let state = onDevice ? GroupNowStatus.evaluate(isEnabled: group.isEnabled, windows: group.timeWindow.effectiveBlockingSlots(), now: now,
                 allowanceUntil: pause(group.id), lockdownUntil: model.lockdownExpirations[group.id],
-                accessOpensAt: accessOpens(group.id)) : .off
+                accessOpensAt: accessOpens(group.id), usageShieldActive: usageShields.contains(group.id)) : .off
             let hasWebTargets = !(group.targets?.domains.isEmpty ?? true) || !(group.targets?.websiteCategories.isEmpty ?? true)
             #if os(macOS)
             let hasDeviceTargets = hasWebTargets || !(group.targets?.macApplicationIdentifiers.isEmpty ?? true)
@@ -541,7 +548,7 @@ final class SharedInterfaceSession: ObservableObject {
             }
             #if os(iOS)
             // A time block Screen Time gave no monitor is never shielded.
-            let overBudget = onDevice && model.monitorBudgetUnmonitored.contains(group.id)
+            let overBudget = onDevice && !usageShields.contains(group.id) && model.monitorBudgetUnmonitored.contains(group.id)
             #else
             let overBudget = false
             #endif
@@ -607,7 +614,7 @@ final class SharedInterfaceSession: ObservableObject {
         let retreatGroups: [[String: Any]] = liveRules.filter { !baselineIDs.contains($0.id) && seenLive.insert($0.id).inserted }.map { rule in
             let state = GroupNowStatus.evaluate(isEnabled: rule.isEnabled, windows: rule.windows, now: now,
                 allowanceUntil: pause(rule.id), lockdownUntil: model.lockdownExpirations[rule.id],
-                accessOpensAt: accessOpens(rule.id))
+                accessOpensAt: accessOpens(rule.id), usageShieldActive: usageShields.contains(rule.id))
             summaryGroups.append(.init(name: rule.name, state: state, isEnforced: blockingConfirmed))
             var value: [String: Any] = ["id": rule.id.uuidString, "name": rule.name,
                     "now": nowObject(state, now: now, coveredBy: coverage[rule.id]),
@@ -615,6 +622,8 @@ final class SharedInterfaceSession: ObservableObject {
                     "lock": Self.policyKinds[rule.lockdown.severity] ?? "inherited",
                     "delayDays": min(365, max(0, rule.lockdown.unlockDelayDays)),
                     "targets": HoldfastPresentation.targets(rule: rule)]
+            if let until = pause(rule.id) { value["suspendedUntil"] = iso(until) }
+            if let opens = accessOpens(rule.id) { value["accessOpensAt"] = iso(opens) }
             if let overlap = alsoBlockedBy(id: rule.id, rule: rule, group: nil,
                                            isAllowList: rule.enforcementMode == "fortressAllowList", among: overlapGroups) {
                 value["alsoBlockedBy"] = overlap
@@ -646,7 +655,7 @@ final class SharedInterfaceSession: ObservableObject {
              "state": r.state == .endedEarly ? "cancelled" : r.state.rawValue,
              "version": r.currentVersionNumber, "groupNames": r.currentVersion?.blockingGroups.map(\.name) ?? [],
              "changePolicyLabel": r.modificationPolicy.severity, "canRequestEnd": r.state == .active]
-            let editable = Self.isEditable(r, now: now)
+            let editable = Self.isEditable(r, now: trustedNow)
             value["canEdit"] = editable
             if r.state == .active, r.plannedEnd <= now, r.plannedEnd > CloudTrustedTime.now() {
                 value["detail"] = Self.heldPastEndSentence
@@ -664,17 +673,14 @@ final class SharedInterfaceSession: ObservableObject {
             }
             return value
         }
-        let events: [[String: Any]] = BypassHistoryStore.read(defaults: historyDefaults).document.events.map { event in
-            return ["id": event.id.uuidString, "groupID": event.groupID.uuidString, "groupName": event.groupName,
-                "startedAt": iso(event.startedAt), "endsAt": iso(event.expiresAt), "reason": event.intent == nil ? "unspecified" : event.intent == .consciousIntervention ? "conscious" : "edulgence"]
-        }
+        let events = SharedInterfaceHistory.rows(BypassHistoryStore.read(defaults: historyDefaults).document.events, iso: iso)
         var capabilities = ["editGroups", "temporaryAccess", "pickApplications", "retreats", "lockdown", "diagnostics", "enforcementControl",
             "appearance", "presets", "lockdownForm", "diagnosticsReport", "retreatForm", "groupDetails", "cancelUnlock", "retreatChanges",
             "recreateRetreat", "diagnosticsExport", "syncNow", "deviceRules"]
         #if os(macOS)
         capabilities += ["lockdownPolicy", "debugTrace", "otherTargets"]
         #else
-        capabilities += ["protection", "accessRequests", "classifyWebsites"]
+        capabilities += ["protection", "accessRequests", "classifyWebsites", "dailyLimit"]
         #endif
         var result: [String: Any] = ["schema": 1, "revision": try revision(), "platform": platform,
             "capabilities": capabilities,
@@ -683,6 +689,9 @@ final class SharedInterfaceSession: ObservableObject {
             "sync": ["state": Self.syncState(sync), "detail": sync], "groups": groups, "retreats": retreats, "bypasses": events, "lockdown": NSNull(),
             "summary": ["headline": summary.headline, "next": summary.nextLine(now: now) ?? NSNull()] as [String: Any],
             "retreatGroups": retreatGroups, "schedule": ["days": scheduleDays(now: now)], "presets": presets]
+        if let message = model.errorMessage, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            result["errorMessage"] = message
+        }
         let selection = model.deviceRules
         result["deviceRules"] = [
             "deviceName": Self.deviceName,
@@ -708,7 +717,7 @@ final class SharedInterfaceSession: ObservableObject {
                         "passageWordCount": SharedInterfaceGroup.clamp(lock.passageWordCount, LockdownConfiguration.passageWordRange),
                         "confirmationWindowHours": SharedInterfaceGroup.clamp(lock.confirmationWindowHours, LockdownConfiguration.confirmationWindowRange),
                         "editWindowHours": SharedInterfaceGroup.clamp(lock.editWindowHours, LockdownConfiguration.editWindowRange),
-                        "unlock": lock.isEnabled ? unlockObject(model.currentUnlockPhase(now: now)) : ["phase": "unlocked"] as [String: Any]] as [String: Any],
+                        "unlock": lock.isEnabled ? unlockObject(model.currentUnlockPhase(now: trustedNow)) : ["phase": "unlocked"] as [String: Any]] as [String: Any],
             "pendingSync": !model.pendingCloudRuleIDs.isEmpty]
         if let request = pendingAccessRequest(now: now) {
             var value: [String: Any] = ["id": request.id.uuidString, "groupIDs": request.eligibleRuleIDs.map(\.uuidString)]
@@ -732,9 +741,9 @@ final class SharedInterfaceSession: ObservableObject {
         }
         return result
     }
-    private func issue(title: String, passage: String, detail: String? = nil, strict: Bool = false,
+    private func issue(title: String, passage: String, detail: String? = nil, strict: Bool = false, expiresBy: Date? = nil,
                        action: @escaping @MainActor (String) async throws -> Void) throws -> [String: Any] {
-        let issued = challenges.issue(passage: passage, revision: try revision(), strict: strict, action: action)
+        let issued = challenges.issue(passage: passage, revision: try revision(), strict: strict, expiresBy: expiresBy, action: action)
         var challenge: [String: Any] = ["id": issued.id, "title": title, "passage": passage, "expiresAt": iso(issued.expiry),
             "detail": detail ?? "Type the passage. You have 30 minutes; a change to these settings in the meantime invalidates it."]
         if strict { challenge["strict"] = true }
@@ -789,7 +798,7 @@ final class SharedInterfaceSession: ObservableObject {
         guard !name.isEmpty, name.count <= 120 else { throw SharedInterfaceError("Enter a retreat name of at most 120 characters.") }
         guard goal.count <= 2_000 else { throw SharedInterfaceError("Keep the purpose under 2,000 characters.") }
         guard sentEnd > sentStart else { throw SharedInterfaceError("The retreat has to end after it starts.") }
-        let now = Date()
+        let now = CloudTrustedTime.now()
         var existing: CloudRetreat?
         if let value = r["id"] {
             guard let text = value as? String, let id = UUID(uuidString: text),
@@ -867,13 +876,21 @@ final class SharedInterfaceSession: ObservableObject {
         }
     }
     #endif
+    private func handleExit(_ result: LockdownExitResult) throws {
+        switch result {
+        case .ended: break
+        case .recorded: challengeResultMessage = LockdownExitResult.pendingMessage
+        case .failed: throw SharedInterfaceError(model.errorMessage ?? "The lockdown could not be ended.")
+        }
+    }
+
     private func ensure(_ success: Bool) throws {
         if !success { throw SharedInterfaceError(model.errorMessage ?? "The native policy did not authorize this change.") }
     }
     func handle(_ data: Data) async throws -> Data {
         guard let c = try JSONSerialization.jsonObject(with: data) as? [String: Any], let type = c["type"] as? String else { throw SharedInterfaceError("Invalid command.") }
         let reply = try await perform(type, c)
-        return try JSONSerialization.data(withJSONObject: reply, options: .sortedKeys)
+        return try SharedInterfaceHistory.encodeReply(reply)
     }
     private func perform(_ type: String, _ c: [String: Any]) async throws -> [String: Any] {
         if type == "snapshot" { return ["snapshot": try snapshot()] }
@@ -963,7 +980,7 @@ final class SharedInterfaceSession: ObservableObject {
             let panel = NSSavePanel()
             panel.title = "Export Holdfast Debug Trace"
             panel.nameFieldStringValue = "Holdfast-debug-trace-\(Int(Date().timeIntervalSince1970)).jsonl"
-            panel.allowedContentTypes = [.json]
+            panel.allowedContentTypes = [UTType(filenameExtension: "jsonl", conformingTo: .plainText) ?? .plainText]
             guard await panel.begin() == .OK, let url = panel.url else { return ["message": "Export cancelled."] }
             let data = try DesktopDiagnosticTrace.exportedData()
             try data.write(to: url, options: [.atomic])
@@ -989,6 +1006,13 @@ final class SharedInterfaceSession: ObservableObject {
             return ["snapshot": try snapshot()]
         }
         #endif
+        #if os(iOS)
+        if type == "discardGroupSelection" {
+            guard let text = c["groupID"] as? String, let id = UUID(uuidString: text) else { throw SharedInterfaceError("Invalid group.") }
+            selections[id] = nil
+            return [:]
+        }
+        #endif
         if type == "pickApplications" {
             guard let text = c["groupID"] as? String, let id = UUID(uuidString: text) else { throw SharedInterfaceError("Invalid group.") }
             #if os(macOS)
@@ -1001,7 +1025,8 @@ final class SharedInterfaceSession: ObservableObject {
             return ["applications": Array(Set(identifiers)).sorted()]
             #else
             guard picker == nil else { throw SharedInterfaceError("The application picker is already open.") }
-            pickerGroup = id; selection = owned(id).map(model.selectionForBlockingGroup) ?? FamilyActivitySelection()
+            pickerGroup = id
+            selection = selections[id]?.selection ?? owned(id).map(model.selectionForBlockingGroup) ?? FamilyActivitySelection()
             return try await withCheckedThrowingContinuation { continuation in picker = continuation; pickingApplications = true }
             #endif
         }
@@ -1053,13 +1078,13 @@ final class SharedInterfaceSession: ObservableObject {
             guard let session = model.activeLockdownSessions.first(where: { $0.id == id }) else { throw SharedInterfaceError("That lockdown is no longer running.") }
             return try issue(title: "End lockdown early", passage: session.earlyExitPassage) { [weak self] typed in
                 guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
-                try ensure(model.endLockdownSession(id: id, passage: typed))
+                try handleExit(model.submitLockdownExit(id: id, passage: typed))
             }
             #else
             guard let session = model.activeTimedLockdowns.first(where: { $0.id == id }) else { throw SharedInterfaceError("That lockdown is no longer running.") }
             return try issue(title: "End lockdown early", passage: session.earlyExitPassage) { [weak self] typed in
                 guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
-                try ensure(model.endTimedLockdown(session, passage: typed))
+                try handleExit(model.submitTimedLockdownExit(session, passage: typed))
             }
             #endif
         }
@@ -1136,7 +1161,7 @@ final class SharedInterfaceSession: ObservableObject {
                 // A refused install only sets the controller's own error. Without
                 // this the button would appear to do nothing.
                 if model.enforcement.isBlockingDisabled, model.enforcement.activationSafetyRequiresRestart {
-                    throw SharedInterfaceError("The web filter is safety locked after a failed start, so it was not turned on. Open Advanced controls and press Reset Enforcement Without Restart, or restart this Mac, then try again.")
+                    throw SharedInterfaceError("The web filter is safety locked after a failed start, so it was not turned on. Choose “Reset enforcement without restart” in the web filter controls, or restart this Mac, then try again.")
                 }
                 if model.enforcement.isBlockingDisabled, let reason = model.enforcement.deliveryError {
                     throw SharedInterfaceError(reason)
@@ -1165,7 +1190,7 @@ final class SharedInterfaceSession: ObservableObject {
             }
             else {
                 // Holdfast never switches Screen Time off itself; iOS owns that.
-                return ["message": "Screen Time access stays on while Holdfast is blocking. To stop it, remove Holdfast under Settings › Screen Time on this iPhone, or use Reset Screen Time restrictions in Settings › Diagnostics here."]
+                return ["message": "Screen Time access stays on while Holdfast is blocking. To stop it, remove Holdfast under Settings › Screen Time on this iPhone, or use Reset Screen Time restrictions in Settings › Protection › Recovery here."]
             }
             #endif
         } else if type == "installPreset" {
@@ -1190,26 +1215,33 @@ final class SharedInterfaceSession: ObservableObject {
                 }
             }
             else {
-                // The phase already knows when the window opens; saying only
-                // "still waiting" leaves no way to tell a request that is
-                // progressing from one that will never come due.
-                switch phase {
-                case let .waiting(unlocksAt, nextConfirmationAt):
+                if case let .waiting(unlocksAt, nextConfirmationAt) = phase {
                     throw SharedInterfaceError(waitingMessage(
                         retreatID: id, unlocksAt: unlocksAt, nextConfirmationAt: nextConfirmationAt
                     ))
-                case let .confirmationDue(_, deadline, checkpoint, total):
-                    throw SharedInterfaceError(
-                        "Checkpoint \(checkpoint) of \(total) is due by \(Self.readable(deadline)). "
-                        + "Request the end again before then to type it."
-                    )
-                default: break
                 }
-                return try issue(title: finish ? "End retreat early" : "Unlock retreat changes", passage: CommitmentPassage.generate(wordCount: policy.passageWordCount)) { [weak self] _ in
+                guard phase.acceptsRetreatPassage else {
+                    throw SharedInterfaceError("Check the current Retreat status before editing or ending it.")
+                }
+                var title = finish ? "End retreat early" : "Unlock retreat changes"
+                var detail: String?
+                var expiresBy: Date?
+                if case let .confirmationDue(_, deadline, checkpoint, total) = phase {
+                    // The passage store uses wall time, but checkpoint
+                    // deadlines are judged by trusted time.
+                    expiresBy = Date().addingTimeInterval(deadline.timeIntervalSince(CloudTrustedTime.now()))
+                    title = "Confirm checkpoint \(checkpoint) of \(total)"
+                    detail = "Complete this checkpoint by \(Self.readable(deadline)). The passage expires after 30 minutes or when the checkpoint closes, whichever comes first."
+                }
+                return try issue(title: title, passage: CommitmentPassage.generate(wordCount: policy.passageWordCount), detail: detail, expiresBy: expiresBy) { [weak self] _ in
                     guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
-                    guard model.retreatChangePolicy(for: id) == policy else { throw SharedInterfaceError("The retreat policy changed. Request a new passage.", endsChallenge: true) }
-                    if case .confirmationDue = model.retreatUnlockPhase(for: id) { model.confirmRetreatUnlock(id) }
+                    guard model.retreatChangePolicy(for: id) == policy,
+                          model.retreatUnlockPhase(for: id) == phase else {
+                        throw SharedInterfaceError("The Retreat or its checkpoint changed. Request a new passage.", endsChallenge: true)
+                    }
+                    if case .confirmationDue = phase { model.confirmRetreatUnlock(id) }
                     else { model.startRetreatUnlock(id) }
+                    if let error = model.errorMessage { throw SharedInterfaceError(error, endsChallenge: true) }
                     try ensureStarted(model.retreatUnlockPhase(for: id))
                     if finish, case .unlocked = model.retreatUnlockPhase(for: id), !model.finishRetreat(id) {
                         // The unlock is open now; ending needs no passage from here.
@@ -1239,12 +1271,19 @@ final class SharedInterfaceSession: ObservableObject {
             let group = try dto.merging(into: owned(dto.id))
             #if os(iOS)
             if let token = dto.selectionToken {
-                guard let (id, selection) = selections[token], id == dto.id else { throw SharedInterfaceError("The selection expired. Open the system picker again.") }
-                try ensure(model.saveBlockingGroup(group, selection: selection)); selections.removeValue(forKey: token)
+                guard let staged = selections[dto.id], staged.token == token else { throw SharedInterfaceError("The selection expired. Open the system picker again.") }
+                try ensure(model.saveBlockingGroup(group, selection: staged.selection))
             } else { try ensure(model.saveBlockingGroup(group)) }
+            selections[dto.id] = nil
             #else
             try ensure(model.saveBlockingGroup(group))
             #endif
+        } else if type == "cancelTemporaryAccess" {
+            guard let text = c["groupID"] as? String, let id = UUID(uuidString: text),
+                  owned(id) != nil || model.rules.contains(where: { $0.id == id }) else {
+                throw SharedInterfaceError("This group no longer exists.")
+            }
+            try ensure(model.cancelTemporaryPause(for: id))
         } else if let reply = try await performProtection(type, c) {
             return reply
         } else {
@@ -1252,8 +1291,6 @@ final class SharedInterfaceSession: ObservableObject {
             switch type {
             case "deleteGroup":
                 try ensure(model.deleteBlockingGroup(group))
-            case "cancelTemporaryAccess":
-                try ensure(model.cancelTemporaryPause(for: id))
             case "cancelGroupUnlock":
                 // Only ever re-locks: abandoning an unlock or closing its window.
                 #if os(macOS)
@@ -1418,7 +1455,7 @@ final class SharedInterfaceSession: ObservableObject {
                 throw SharedInterfaceError(reason)
             case let .passage(words):
                 return try issue(title: "Clear all Screen Time restrictions", passage: CommitmentPassage.generate(wordCount: words),
-                    detail: "Something is locked right now, so clearing every restriction needs this passage typed exactly. Nothing is blocked until Screen Time access is granted again, and the reset is recorded in your bypass history.") { [weak self] _ in
+                    detail: "Something is locked right now, so clearing every restriction requires typing this passage. Nothing is blocked until Screen Time access is granted again, and the reset is recorded in your bypass history.") { [weak self] _ in
                     guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
                     guard model.screenTimeResetRequirement() == requirement else {
                         throw SharedInterfaceError("What is locked changed. Request the reset again.", endsChallenge: true)
@@ -1437,13 +1474,23 @@ final class SharedInterfaceSession: ObservableObject {
             }
             guard let request = pendingAccessRequest(now: Date()), request.id == requestID, request.eligibleRuleIDs.contains(groupID),
                   request.duration == nil || request.duration == duration else {
-                throw SharedInterfaceError("This request expired or no longer matches that group.")
+                throw SharedInterfaceError("This request expired or no longer matches that group.", endsChallenge: true)
+            }
+            guard model.lockdownExpirations[groupID] == nil,
+                  model.availableTemporaryAccessDurations(for: groupID).contains(duration) else {
+                throw SharedInterfaceError("This group cannot grant that temporary allowance.")
             }
             let intent: BypassEvent.Intent = reason == "conscious" ? .consciousIntervention : .eDulgance
             let words = model.timeAllowancePassageWordCount(for: groupID, duration: duration)
-            let detail = try accessDetail(groupID, duration)
-            return try issue(title: "Temporary access", passage: CommitmentPassage.generate(wordCount: words), detail: detail) { [weak self] _ in
+            let detail = try accessDetail(groupID, duration, expiresBy: request.expiresAt)
+            return try issue(title: "Temporary access", passage: CommitmentPassage.generate(wordCount: words),
+                             detail: detail, expiresBy: request.expiresAt) { [weak self] _ in
                 guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
+                guard pendingAccessRequest(now: Date())?.id == requestID,
+                      model.lockdownExpirations[groupID] == nil,
+                      model.availableTemporaryAccessDurations(for: groupID).contains(duration) else {
+                    throw SharedInterfaceError("The request expired or access is no longer available.", endsChallenge: true)
+                }
                 guard model.timeAllowancePassageWordCount(for: groupID, duration: duration) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
                 try ensure(model.grantPendingTemporaryAccess(requestID: requestID, for: groupID, duration: duration,
                     verifiedWordCount: words, intent: intent, reflection: answer))
@@ -1457,14 +1504,18 @@ final class SharedInterfaceSession: ObservableObject {
         #endif
     }
     #if os(iOS)
+    func closePickers() {
+        finishPicker(accept: false)
+        selections.removeAll()
+    }
+
     func finishPicker(accept: Bool) {
+        defer { selection = FamilyActivitySelection() }
         guard let continuation = picker, let id = pickerGroup else { return }
         picker = nil; pickerGroup = nil; pickingApplications = false
         if accept {
-            selections = selections.filter { $0.value.0 != id }
-            let token = UUID().uuidString; selections[token] = (id, selection)
-            // The system picker opened on the saved selection, so what it
-            // returns is the whole new selection, not an addition to it.
+            let token = UUID().uuidString
+            selections[id] = (token, selection)
             continuation.resume(returning: ["applications": [], "replaces": true, "selectionToken": token,
                 "applicationSummary": "\(selection.applicationTokens.count) apps · \(selection.categoryTokens.count) categories · \(selection.webDomainTokens.count) Screen Time websites"])
         } else { continuation.resume(returning: ["message": "Selection cancelled."]) }
