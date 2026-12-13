@@ -11,6 +11,7 @@ struct WfpReplaceResult {
     DWORD errorCode;
     const wchar_t* stage;
     unsigned long filtersAdded;
+    std::vector<std::u16string> failedPaths;
 };
 
 class WfpNetworkEnforcer {

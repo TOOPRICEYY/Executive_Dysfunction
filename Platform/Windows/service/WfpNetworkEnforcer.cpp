@@ -64,11 +64,27 @@ DWORD DeleteOwnedFilters(HANDLE engine) {
     return failure;
 }
 
-DWORD AddApplicationBlock(HANDLE engine, const wchar_t* path, const GUID& layer, UINT64& id) {
-    FWP_BYTE_BLOB* appIdentifier = nullptr;
-    DWORD result = ::FwpmGetAppIdFromFileName0(path, &appIdentifier);
-    if (result != ERROR_SUCCESS) return result;
+struct ScopedAppId {
+    FWP_BYTE_BLOB* blob = nullptr;
+    ScopedAppId() = default;
+    explicit ScopedAppId(FWP_BYTE_BLOB* value) : blob(value) {}
+    ScopedAppId(const ScopedAppId&) = delete;
+    ScopedAppId& operator=(const ScopedAppId&) = delete;
+    ScopedAppId(ScopedAppId&& other) noexcept : blob(other.blob) { other.blob = nullptr; }
+    ScopedAppId& operator=(ScopedAppId&& other) noexcept {
+        if (this != &other) {
+            if (blob) ::FwpmFreeMemory0(reinterpret_cast<void**>(&blob));
+            blob = other.blob;
+            other.blob = nullptr;
+        }
+        return *this;
+    }
+    ~ScopedAppId() {
+        if (blob) ::FwpmFreeMemory0(reinterpret_cast<void**>(&blob));
+    }
+};
 
+DWORD AddApplicationBlock(HANDLE engine, FWP_BYTE_BLOB* appIdentifier, const GUID& layer, UINT64& id) {
     FWPM_FILTER_CONDITION0 condition{};
     condition.fieldKey = FWPM_CONDITION_ALE_APP_ID;
     condition.matchType = FWP_MATCH_EQUAL;
@@ -86,22 +102,20 @@ DWORD AddApplicationBlock(HANDLE engine, const wchar_t* path, const GUID& layer,
     filter.action.type = FWP_ACTION_BLOCK;
     filter.weight.type = FWP_EMPTY;
 
-    result = ::FwpmFilterAdd0(engine, &filter, nullptr, &id);
-    ::FwpmFreeMemory0(reinterpret_cast<void**>(&appIdentifier));
-    return result;
+    return ::FwpmFilterAdd0(engine, &filter, nullptr, &id);
 }
 } // namespace
 
 WfpReplaceResult RemoveAllOwnedWfpFilters() {
     HANDLE engine = nullptr;
     DWORD result = ::FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, nullptr, &engine);
-    if (result != ERROR_SUCCESS) return {false, result, L"engine-open", 0};
+    if (result != ERROR_SUCCESS) return {false, result, L"engine-open", 0, {}};
     result = ::FwpmTransactionBegin0(engine, 0);
     if (result == ERROR_SUCCESS) result = DeleteOwnedFilters(engine);
     if (result == ERROR_SUCCESS) result = ::FwpmTransactionCommit0(engine);
     else ::FwpmTransactionAbort0(engine);
     ::FwpmEngineClose0(engine);
-    return {result == ERROR_SUCCESS, result, L"recover-owned-filters", 0};
+    return {result == ERROR_SUCCESS, result, L"recover-owned-filters", 0, {}};
 }
 
 WfpNetworkEnforcer::~WfpNetworkEnforcer() {
@@ -120,6 +134,28 @@ bool WfpNetworkEnforcer::Healthy() const {
 }
 
 WfpReplaceResult WfpNetworkEnforcer::Replace(const std::vector<std::u16string>& paths) {
+    // Resolve every executable's WFP application ID before starting a transaction.
+    // A single missing or unresolvable path is reported and skipped without
+    // aborting or tearing down active filters for any other application.
+    struct ResolvedApplication {
+        std::u16string path;
+        ScopedAppId appId;
+    };
+    std::vector<ResolvedApplication> resolved;
+    std::vector<std::u16string> failedPaths;
+    resolved.reserve(paths.size());
+    for (const auto& path : paths) {
+        const std::wstring native(path.begin(), path.end());
+        FWP_BYTE_BLOB* blob = nullptr;
+        const DWORD appIdResult = ::FwpmGetAppIdFromFileName0(native.c_str(), &blob);
+        if (appIdResult == ERROR_SUCCESS && blob) {
+            resolved.push_back({path, ScopedAppId(blob)});
+        } else {
+            if (blob) ::FwpmFreeMemory0(reinterpret_cast<void**>(&blob));
+            failedPaths.push_back(path);
+        }
+    }
+
     DWORD result = ERROR_SUCCESS;
     if (!engine_) {
         // Register stable audit ownership using a non-dynamic administrative
@@ -130,21 +166,23 @@ WfpReplaceResult WfpNetworkEnforcer::Replace(const std::vector<std::u16string>& 
             result = EnsureProviderAndSubLayer(setup);
             ::FwpmEngineClose0(setup);
         }
-        if (result != ERROR_SUCCESS) return {false, result, L"provider-sublayer", 0};
+        if (result != ERROR_SUCCESS) return {false, result, L"provider-sublayer", 0, std::move(failedPaths)};
         FWPM_SESSION0 session{};
         session.flags = FWPM_SESSION_FLAG_DYNAMIC;
         session.displayData.name = const_cast<wchar_t*>(L"Holdfast recoverable application blocks");
         result = ::FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, &session, &engine_);
-        if (result != ERROR_SUCCESS) return {false, result, L"dynamic-engine-open", 0};
+        if (result != ERROR_SUCCESS) return {false, result, L"dynamic-engine-open", 0, std::move(failedPaths)};
     }
     const wchar_t* stage = L"transaction-begin";
     result = ::FwpmTransactionBegin0(engine_, 0);
     if (result != ERROR_SUCCESS) {
-        // Expiry/clear must not retain the previous blocks when a session can
-        // no longer start transactions. Drop the dynamic session and retry
-        // with a fresh handle on the next service tick.
-        ::FwpmEngineClose0(engine_); engine_ = nullptr; filters_.clear();
-        return {false, result, stage, 0};
+        // Expiry/clear must not retain stale blocks when a session can no longer
+        // start transactions. When non-empty blocks remain desired, only close the
+        // session if it is actually broken; otherwise keep active filters intact.
+        if (paths.empty() || !Healthy()) {
+            ::FwpmEngineClose0(engine_); engine_ = nullptr; filters_.clear();
+        }
+        return {false, result, stage, static_cast<unsigned long>(filters_.size()), std::move(failedPaths)};
     }
     stage = L"delete-previous-dynamic-filters";
     for (UINT64 id : filters_) {
@@ -153,28 +191,37 @@ WfpReplaceResult WfpNetworkEnforcer::Replace(const std::vector<std::u16string>& 
         result = ERROR_SUCCESS;
     }
     std::vector<UINT64> added;
-    stage = L"resolve-or-add-application";
-    for (const auto& path : paths) {
-        if (result != ERROR_SUCCESS) break;
-        const std::wstring native(path.begin(), path.end());
-        for (const GUID* layer : {&FWPM_LAYER_ALE_AUTH_CONNECT_V4, &FWPM_LAYER_ALE_AUTH_CONNECT_V6}) {
-            UINT64 id = 0;
-            result = AddApplicationBlock(engine_, native.c_str(), *layer, id);
-            if (result != ERROR_SUCCESS) break;
-            added.push_back(id);
-        }
-    }
     if (result == ERROR_SUCCESS) {
-        stage = L"transaction-commit";
+        stage = L"add-application-filters";
+        for (const auto& entry : resolved) {
+            UINT64 v4Id = 0;
+            const DWORD v4Result = AddApplicationBlock(engine_, entry.appId.blob, FWPM_LAYER_ALE_AUTH_CONNECT_V4, v4Id);
+            if (v4Result != ERROR_SUCCESS) {
+                failedPaths.push_back(entry.path);
+                continue;
+            }
+            UINT64 v6Id = 0;
+            const DWORD v6Result = AddApplicationBlock(engine_, entry.appId.blob, FWPM_LAYER_ALE_AUTH_CONNECT_V6, v6Id);
+            if (v6Result != ERROR_SUCCESS) {
+                ::FwpmFilterDeleteById0(engine_, v4Id);
+                failedPaths.push_back(entry.path);
+                continue;
+            }
+            added.push_back(v4Id);
+            added.push_back(v6Id);
+        }
+        stage = failedPaths.empty() ? L"transaction-commit" : L"transaction-commit-partial";
         result = ::FwpmTransactionCommit0(engine_);
     }
     if (result != ERROR_SUCCESS) {
-        ::FwpmTransactionAbort0(engine_);
-        // A broken BFE/RPC session is not recoverable by keeping its handle.
-        // Closing also removes our previous filters, avoiding stale blocking.
-        ::FwpmEngineClose0(engine_); engine_ = nullptr; filters_.clear();
-        return {false, result, stage, 0};
+        const DWORD abortResult = ::FwpmTransactionAbort0(engine_);
+        // Never drop already-active filters when a transaction aborts cleanly and
+        // the dynamic session is still healthy (unless clearing all blocks).
+        if (paths.empty() || abortResult != ERROR_SUCCESS || !Healthy()) {
+            ::FwpmEngineClose0(engine_); engine_ = nullptr; filters_.clear();
+        }
+        return {false, result, stage, static_cast<unsigned long>(filters_.size()), std::move(failedPaths)};
     }
     filters_ = std::move(added);
-    return {true, ERROR_SUCCESS, stage, static_cast<unsigned long>(filters_.size())};
+    return {true, ERROR_SUCCESS, stage, static_cast<unsigned long>(filters_.size()), std::move(failedPaths)};
 }

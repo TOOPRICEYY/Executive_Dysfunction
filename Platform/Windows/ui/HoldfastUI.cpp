@@ -1,15 +1,22 @@
 // Native window, origin boundary and read-only status adapter only.
 // Screens, forms, themes and interactions all live in /SharedUI.
 #include <windows.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <wrl.h>
 #include <WebView2.h>
 #include <nlohmann/json.hpp>
+#include <algorithm>
+#include <atomic>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
-#include <ctime>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 #include "WorkspaceClient.h"
 
 using Microsoft::WRL::Callback;
@@ -21,49 +28,167 @@ constexpr auto origin = L"https://holdfast.invalid/index.html";
 ComPtr<ICoreWebView2Controller> controller;
 ComPtr<ICoreWebView2> webview;
 fs::path executableDirectory;
+fs::path smokeOutputPath;
+bool explicitSmokePath = false;
 bool smokeTest = false, gotSnapshot = false;
 bool workspaceConnected = false;
+bool windowClosing = false;
 unsigned smokeTicks = 0;
 HWND mainWindow = nullptr;
 constexpr UINT replyMessage = WM_APP + 1;
+constexpr UINT pickApplicationsMessage = WM_APP + 2;
+
+struct WorkerEntry {
+    std::thread thread;
+    std::atomic<bool> done{false};
+};
+std::vector<std::unique_ptr<WorkerEntry>> workers;
+std::mutex snapshotMutex;
+Json lastKnownSnapshot;
+
 std::string Utf8(const std::wstring& value);
+
+void ReapFinishedWorkers() {
+    auto it = workers.begin();
+    while (it != workers.end()) {
+        if ((*it)->done.load()) {
+            if ((*it)->thread.joinable()) (*it)->thread.join();
+            it = workers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void DrainPendingMessages() {
+    MSG pending{};
+    while (PeekMessageW(&pending, nullptr, replyMessage, pickApplicationsMessage, PM_REMOVE)) {
+        if (pending.message == replyMessage) {
+            delete reinterpret_cast<Json*>(pending.lParam);
+        } else if (pending.message == pickApplicationsMessage) {
+            delete reinterpret_cast<std::string*>(pending.lParam);
+        }
+    }
+}
+
+void JoinAllWorkers() {
+    for (auto& entry : workers) {
+        if (entry && entry->thread.joinable()) entry->thread.join();
+    }
+    workers.clear();
+}
+
+std::string Utf8(const std::wstring& value) {
+    if (value.empty()) return {};
+    const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (length <= 0) throw std::runtime_error("Invalid UTF-16 text.");
+    std::string result(static_cast<size_t>(length), '\0');
+    const int written = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), result.data(), length, nullptr, nullptr);
+    if (written != length) throw std::runtime_error("Failed to encode UTF-8 text.");
+    return result;
+}
+
+std::wstring Wide(const std::string& value) {
+    if (value.empty()) return {};
+    const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
+    if (length <= 0) throw std::runtime_error("Invalid UTF-8 text.");
+    std::wstring result(static_cast<size_t>(length), L'\0');
+    const int written = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), result.data(), length);
+    if (written != length) throw std::runtime_error("Failed to decode UTF-8 text.");
+    return result;
+}
+
+bool TryWriteTextFile(const fs::path& path, const std::string& content) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.flush();
+    return static_cast<bool>(out);
+}
+
+void WriteSmokeReport(const Json& report) {
+    const std::string payload = report.dump();
+    const fs::path target = smokeOutputPath.empty() ? (executableDirectory / L"ui-smoke.json") : smokeOutputPath;
+    if (TryWriteTextFile(target, payload)) return;
+    if (!explicitSmokePath) {
+        std::error_code ec;
+        const auto fallback = fs::temp_directory_path(ec) / L"holdfast-ui-smoke.json";
+        if (!ec) TryWriteTextFile(fallback, payload);
+    }
+}
+
+bool ReadSharedFile(const fs::path& path, size_t maxBytes, std::string& out) {
+    // Share delete access so atomic MoveFileExW replacements from the service
+    // never fail with a sharing violation while the UI samples status.json.
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || static_cast<unsigned long long>(size.QuadPart) > maxBytes) {
+        CloseHandle(file);
+        return false;
+    }
+    std::string buffer(static_cast<size_t>(size.QuadPart), '\0');
+    size_t offset = 0;
+    while (offset < buffer.size()) {
+        DWORD read = 0;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(buffer.size() - offset, 65536));
+        if (!ReadFile(file, buffer.data() + offset, chunk, &read, nullptr)) {
+            CloseHandle(file);
+            return false;
+        }
+        if (read == 0) break;
+        offset += read;
+    }
+    CloseHandle(file);
+    buffer.resize(offset);
+    out = std::move(buffer);
+    return true;
+}
 
 Json PickApplications() {
     ComPtr<IFileOpenDialog> dialog;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) throw std::runtime_error("Cannot open application picker.");
-    DWORD options; dialog->GetOptions(&options);
-    dialog->SetOptions(options | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
-    COMDLG_FILTERSPEC filter{L"Windows applications", L"*.exe"}; dialog->SetFileTypes(1, &filter);
-    dialog->SetTitle(L"Choose applications whose networking Holdfast will block");
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))) || !dialog)
+        throw std::runtime_error("Cannot open application picker.");
+    DWORD options = 0;
+    if (FAILED(dialog->GetOptions(&options)))
+        throw std::runtime_error("Cannot read application picker options.");
+    if (FAILED(dialog->SetOptions(options | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST)))
+        throw std::runtime_error("Cannot configure application picker.");
+    COMDLG_FILTERSPEC filter{L"Windows applications", L"*.exe"};
+    if (FAILED(dialog->SetFileTypes(1, &filter)))
+        throw std::runtime_error("Cannot set application picker filter.");
+    if (FAILED(dialog->SetTitle(L"Choose applications whose networking Holdfast will block")))
+        throw std::runtime_error("Cannot set application picker title.");
     const auto selected = dialog->Show(mainWindow);
     if (selected == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return {{"message", "Application selection cancelled."}};
     if (FAILED(selected)) throw std::runtime_error("Application picker failed.");
-    ComPtr<IShellItemArray> items; dialog->GetResults(&items); DWORD count; items->GetCount(&count);
+    ComPtr<IShellItemArray> items;
+    if (FAILED(dialog->GetResults(&items)) || !items)
+        throw std::runtime_error("Could not read selected applications.");
+    DWORD count = 0;
+    if (FAILED(items->GetCount(&count)))
+        throw std::runtime_error("Could not count selected applications.");
     Json paths = Json::array();
     for (DWORD i = 0; i < count; ++i) {
-        ComPtr<IShellItem> item; items->GetItemAt(i, &item); PWSTR path = nullptr;
-        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) { paths.push_back(Utf8(path)); CoTaskMemFree(path); }
+        ComPtr<IShellItem> item;
+        if (FAILED(items->GetItemAt(i, &item)) || !item) continue;
+        PWSTR path = nullptr;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+            paths.push_back(Utf8(path));
+            CoTaskMemFree(path);
+        }
     }
     return {{"applications", paths}};
 }
 
-std::string Utf8(const std::wstring& value) {
-    const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
-    std::string result(length, '\0');
-    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), result.data(), length, nullptr, nullptr);
-    return result;
-}
-std::wstring Wide(const std::string& value) {
-    const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
-    std::wstring result(length, L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), result.data(), length);
-    return result;
-}
 fs::path KnownFolder(REFKNOWNFOLDERID id) {
     PWSTR value = nullptr;
-    if (FAILED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &value))) throw std::runtime_error("Known folder unavailable");
+    if (FAILED(SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &value)) || !value) throw std::runtime_error("Known folder unavailable");
     fs::path result(value); CoTaskMemFree(value); return result;
 }
+
 bool ServiceRunning() {
     auto manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!manager) return false;
@@ -74,53 +199,107 @@ bool ServiceRunning() {
     if (service) CloseServiceHandle(service); CloseServiceHandle(manager);
     return running;
 }
-Json Snapshot() {
+
+Json DisconnectedSnapshot(const std::string& reason) {
+    const bool running = ServiceRunning();
     Json snapshot = {
         {"schema", 1}, {"revision", "windows-unavailable"}, {"platform", "windows"}, {"capabilities", Json::array()},
-        {"enforcement", {{"state", "unknown"}, {"title", "Service status unavailable"},
-            {"detail", "The shared interface is connected. Group editing and website filtering are not connected to the Windows host yet."}}},
+        {"workspaceUnavailable", true},
+        {"enforcement", {
+            {"state", running ? "error" : "unknown"},
+            {"title", running ? "Workspace service unavailable" : "Application service is stopped"},
+            {"detail", reason + " The Holdfast workspace service could not be reached. No settings were changed."}
+        }},
         {"sync", {{"state", "unavailable"}, {"detail", "Apple cross-device sync is not connected to this Windows build."}}},
         {"groups", Json::array()}, {"retreats", Json::array()}, {"bypasses", Json::array()}, {"lockdown", nullptr}
     };
+    {
+        std::lock_guard lock(snapshotMutex);
+        if (lastKnownSnapshot.is_object()) {
+            if (lastKnownSnapshot.contains("groups") && lastKnownSnapshot["groups"].is_array()) {
+                snapshot["groups"] = lastKnownSnapshot["groups"];
+            }
+            if (lastKnownSnapshot.contains("bypasses") && lastKnownSnapshot["bypasses"].is_array()) {
+                snapshot["bypasses"] = lastKnownSnapshot["bypasses"];
+            }
+            if (lastKnownSnapshot.contains("enforcementEnabled") && lastKnownSnapshot["enforcementEnabled"].is_boolean()) {
+                snapshot["enforcementEnabled"] = lastKnownSnapshot["enforcementEnabled"];
+            }
+        }
+    }
     try {
         auto statusPath = KnownFolder(FOLDERID_ProgramData) / L"Holdfast" / L"status.json";
-        if (!fs::exists(statusPath) || fs::file_size(statusPath) > 65536) return snapshot;
-        std::ifstream stream(statusPath); auto status = Json::parse(stream);
+        std::string text;
+        if (!ReadSharedFile(statusPath, 65536, text)) return snapshot;
+        auto status = Json::parse(text);
         const auto revision = status.at("revision").get<unsigned long long>();
         const auto phase = status.at("phase").get<std::string>();
         const auto updated = status.at("updatedAtUnixSeconds").get<long long>();
         const auto now = static_cast<long long>(std::time(nullptr));
         snapshot["revision"] = std::to_string(revision);
-        const bool running = ServiceRunning();
         const bool fresh = updated <= now + 2 && updated >= now - 10;
         auto& enforcement = snapshot["enforcement"];
         if (!running) {
-            enforcement["state"] = "disabled"; enforcement["title"] = "Application service is stopped";
+            enforcement["state"] = "unknown";
+            enforcement["title"] = "Application service is stopped";
         } else if (!fresh) {
-            enforcement["state"] = "unknown"; enforcement["title"] = "Waiting for fresh service status";
-        } else if (phase == "idle") {
-            enforcement["state"] = "disabled"; enforcement["title"] = "Application blocking is idle";
-        } else if (phase == "enforcing" && status.value("errorCode", 0) == 0) {
-            enforcement["state"] = "active"; enforcement["title"] = "Application-network filters active";
+            enforcement["state"] = "unknown";
+            enforcement["title"] = "Waiting for fresh service status";
         } else {
-            enforcement["state"] = "error"; enforcement["title"] = "Application service needs attention";
+            enforcement["state"] = "error";
+            enforcement["title"] = "Workspace connection unavailable";
         }
-        enforcement["detail"] = "Service phase: " + phase + ". Reported filters: " + std::to_string(status.at("filters").get<unsigned>())
-            + ". This is application-network enforcement only; websites, group editing and sync are not connected yet.";
+        enforcement["detail"] = reason + " Service phase: " + phase + ". Reported filters: "
+            + std::to_string(status.at("filters").get<unsigned>())
+            + ". No settings were changed.";
     } catch (...) { /* Never infer active enforcement from corrupt or inaccessible state. */ }
     return snapshot;
 }
+
 void Fail(const wchar_t* message) {
-    if (smokeTest) { std::ofstream(executableDirectory / "ui-smoke.json") << Json({{"ok", false}, {"error", Utf8(message)}}).dump(); }
-    else MessageBoxW(mainWindow, message, L"Holdfast", MB_OK | MB_ICONERROR);
+    if (smokeTest) {
+        std::string errorText = "UI startup failed.";
+        try { errorText = Utf8(message); } catch (...) {}
+        WriteSmokeReport(Json({{"ok", false}, {"error", errorText}}));
+    } else {
+        MessageBoxW(mainWindow, message, L"Holdfast", MB_OK | MB_ICONERROR);
+    }
     PostQuitMessage(1);
 }
+
+void ParseCommandLine() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring arg(argv[i]);
+        if (arg == L"--smoke-test") {
+            smokeTest = true;
+            if (i + 1 < argc && argv[i + 1][0] != L'-') {
+                smokeOutputPath = fs::path(argv[++i]);
+                explicitSmokePath = true;
+            }
+        } else if (arg.starts_with(L"--smoke-test=")) {
+            smokeTest = true;
+            smokeOutputPath = fs::path(arg.substr(13));
+            explicitSmokePath = !smokeOutputPath.empty();
+        }
+    }
+    LocalFree(argv);
+}
+
 void Attach(ICoreWebView2Controller* created) {
-    controller = created; controller->get_CoreWebView2(&webview);
-    RECT bounds; GetClientRect(mainWindow, &bounds); controller->put_Bounds(bounds);
-    ComPtr<ICoreWebView2Settings> settings; webview->get_Settings(&settings);
-    settings->put_AreDevToolsEnabled(FALSE); settings->put_AreDefaultContextMenusEnabled(FALSE);
-    settings->put_AreHostObjectsAllowed(FALSE); settings->put_IsStatusBarEnabled(FALSE);
+    controller = created;
+    if (FAILED(controller->get_CoreWebView2(&webview)) || !webview) {
+        Fail(L"Holdfast could not initialize its shared interface view.");
+        return;
+    }
+    RECT bounds{}; GetClientRect(mainWindow, &bounds); controller->put_Bounds(bounds);
+    ComPtr<ICoreWebView2Settings> settings;
+    if (SUCCEEDED(webview->get_Settings(&settings)) && settings) {
+        settings->put_AreDevToolsEnabled(FALSE); settings->put_AreDefaultContextMenusEnabled(FALSE);
+        settings->put_AreHostObjectsAllowed(FALSE); settings->put_IsStatusBarEnabled(FALSE);
+    }
     ComPtr<ICoreWebView2_3> mapping;
     if (FAILED(webview.As(&mapping)) || FAILED(mapping->SetVirtualHostNameToFolderMapping(
         L"holdfast.invalid", (executableDirectory / L"SharedUI").c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY))) {
@@ -154,88 +333,129 @@ void Attach(ICoreWebView2Controller* created) {
             const auto id = request.at("id").get<std::string>();
             if (id.size() != 36) return S_OK;
             if (request.at("command").at("type") == "pickApplications") {
-                Json reply{{"version",1},{"id",id},{"ok",true}};
-                try { reply["result"] = PickApplications(); }
-                catch(const std::exception& error) { reply["ok"] = false; reply["error"] = error.what(); }
-                webview->PostWebMessageAsJson(Wide(reply.dump()).c_str());
+                // Defer modal file dialog out of WebMessageReceived to obey WebView2 re-entrancy rules.
+                auto* requestId = new std::string(id);
+                if (!PostMessageW(mainWindow, pickApplicationsMessage, 0, reinterpret_cast<LPARAM>(requestId))) delete requestId;
                 return S_OK;
             }
+            ReapFinishedWorkers();
             const HWND target = mainWindow;
-            std::thread([request, target, id] {
+            auto entry = std::make_unique<WorkerEntry>();
+            WorkerEntry* rawEntry = entry.get();
+            entry->thread = std::thread([request, target, id, rawEntry] {
                 Json reply;
-                try { reply = CallWorkspace(request); reply["workspaceConnected"] = true; }
-                catch(const std::exception& error) {
-                    if(request.at("command").at("type") == "snapshot") {
-                        auto snapshot = Snapshot();
-                        snapshot["enforcement"]["detail"] = std::string(error.what()) + " The installed service must include the workspace backend. No settings were changed.";
-                        reply = {{"version",1},{"id",id},{"ok",true},{"result",{{"snapshot",snapshot}}}};
-                    } else reply = {{"version",1},{"id",id},{"ok",false},{"error",error.what()}};
+                try {
+                    reply = CallWorkspace(request);
+                    reply["workspaceConnected"] = true;
+                    if (reply.value("ok", false) && reply.contains("result") && reply["result"].contains("snapshot")) {
+                        std::lock_guard lock(snapshotMutex);
+                        lastKnownSnapshot = reply["result"]["snapshot"];
+                    }
+                } catch (const std::exception& error) {
+                    if (request.at("command").at("type") == "snapshot") {
+                        auto snapshot = DisconnectedSnapshot(error.what());
+                        reply = {{"version", 1}, {"id", id}, {"ok", true}, {"result", {{"snapshot", std::move(snapshot)}}}};
+                    } else {
+                        reply = {{"version", 1}, {"id", id}, {"ok", false}, {"error", error.what()}};
+                    }
                 }
-                auto result = new Json(std::move(reply));
-                if(!PostMessageW(target, replyMessage, 0, reinterpret_cast<LPARAM>(result))) delete result;
-            }).detach();
+                auto* result = new Json(std::move(reply));
+                if (!PostMessageW(target, replyMessage, 0, reinterpret_cast<LPARAM>(result))) delete result;
+                rawEntry->done.store(true);
+            });
+            workers.push_back(std::move(entry));
         } catch (...) { /* Malformed requests have no native side effects. */ }
         return S_OK;
     }).Get(), &token);
     webview->Navigate(origin);
 }
+
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    if (message == replyMessage) {
-        std::unique_ptr<Json> reply(reinterpret_cast<Json*>(lparam));
-        if (webview) {
-            if(reply->value("ok",false) && reply->contains("result") && (*reply)["result"].contains("snapshot")) {
-                gotSnapshot = true; workspaceConnected = reply->value("workspaceConnected",false);
+    if (message == pickApplicationsMessage) {
+        std::unique_ptr<std::string> id(reinterpret_cast<std::string*>(lparam));
+        if (webview && !windowClosing) {
+            Json reply{{"version", 1}, {"id", *id}, {"ok", true}};
+            try { reply["result"] = PickApplications(); }
+            catch (const std::exception& error) { reply["ok"] = false; reply["error"] = error.what(); }
+            if (webview && !windowClosing) {
+                try { webview->PostWebMessageAsJson(Wide(reply.dump()).c_str()); } catch (...) {}
             }
-            reply->erase("workspaceConnected"); webview->PostWebMessageAsJson(Wide(reply->dump()).c_str());
         }
         return 0;
     }
-    if (message == WM_SIZE && controller) { RECT bounds; GetClientRect(window, &bounds); controller->put_Bounds(bounds); return 0; }
+    if (message == replyMessage) {
+        std::unique_ptr<Json> reply(reinterpret_cast<Json*>(lparam));
+        ReapFinishedWorkers();
+        if (webview && !windowClosing) {
+            if (reply->value("ok", false) && reply->contains("result") && (*reply)["result"].contains("snapshot")) {
+                gotSnapshot = true; workspaceConnected = reply->value("workspaceConnected", false);
+            }
+            reply->erase("workspaceConnected");
+            try { webview->PostWebMessageAsJson(Wide(reply->dump()).c_str()); } catch (...) {}
+        }
+        return 0;
+    }
+    if (message == WM_SIZE && controller) { RECT bounds{}; GetClientRect(window, &bounds); controller->put_Bounds(bounds); return 0; }
     if (message == WM_TIMER && smokeTest) {
         if (++smokeTicks > 20) { KillTimer(window, 1); Fail(L"The shared UI did not render and acknowledge its host within 20 seconds."); }
         else if (gotSnapshot && webview) {
-            webview->ExecuteScript(L"document.querySelector('h1')?.textContent === 'Status' && !document.querySelector('[role=alert]')",
+            webview->ExecuteScript(L"Boolean(document.querySelector('[data-holdfast-ready=\"1\"]')) && !document.querySelector('[role=alert]')",
                 Callback<ICoreWebView2ExecuteScriptCompletedHandler>([window](HRESULT result, LPCWSTR json) -> HRESULT {
                     if (SUCCEEDED(result) && json && std::wstring(json) == L"true") {
                         KillTimer(window, 1);
-                        std::ofstream(executableDirectory / "ui-smoke.json") << Json({{"ok", true}, {"sharedUIRendered", true}, {"nativeSnapshotAcknowledged", true}, {"workspaceConnected", workspaceConnected}, {"noMutationsPerformed", true}}).dump();
+                        WriteSmokeReport(Json({{"ok", true}, {"sharedUIRendered", true}, {"nativeSnapshotAcknowledged", true}, {"workspaceConnected", workspaceConnected}, {"noMutationsPerformed", true}}));
                         PostMessageW(window, WM_CLOSE, 0, 0);
                     } return S_OK;
                 }).Get());
         } return 0;
     }
-    if (message == WM_DESTROY) { if (controller) controller->Close(); PostQuitMessage(0); return 0; }
+    if (message == WM_DESTROY) {
+        windowClosing = true;
+        if (smokeTest) KillTimer(window, 1);
+        if (controller) controller->Close();
+        PostQuitMessage(0);
+        return 0;
+    }
     return DefWindowProcW(window, message, wparam, lparam);
 }
 }
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
-    smokeTest = std::wstring(arguments) == L"--smoke-test";
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
+    ParseCommandLine();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
     wchar_t module[32768]{}; GetModuleFileNameW(nullptr, module, 32768); executableDirectory = fs::path(module).parent_path();
-    if (!fs::exists(executableDirectory / L"SharedUI" / L"index.html")) { Fail(L"The shared interface assets are missing. Rebuild or reinstall the complete UI package."); return 1; }
+    if (!fs::exists(executableDirectory / L"SharedUI" / L"index.html")) {
+        Fail(L"The shared interface assets are missing. Rebuild or reinstall the complete UI package.");
+        CoUninitialize();
+        return 1;
+    }
     WNDCLASSW windowClass{}; windowClass.lpfnWndProc = WindowProc; windowClass.hInstance = instance;
     windowClass.lpszClassName = L"HoldfastSharedUI"; windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     windowClass.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101)); RegisterClassW(&windowClass);
-    mainWindow = CreateWindowExW(0, windowClass.lpszClassName, L"Holdfast — Shared interface development", WS_OVERLAPPEDWINDOW,
+    mainWindow = CreateWindowExW(0, windowClass.lpszClassName, L"Holdfast", WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1280, 900, nullptr, nullptr, instance, nullptr);
-    if (!mainWindow) return 1;
+    if (!mainWindow) { CoUninitialize(); return 1; }
     ShowWindow(mainWindow, show);
     try {
         auto profile = KnownFolder(FOLDERID_LocalAppData) / L"Holdfast" / L"SharedUI-WebView2";
         const auto result = CreateCoreWebView2EnvironmentWithOptions(nullptr, profile.c_str(), nullptr,
             Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([](HRESULT hr, ICoreWebView2Environment* environment) -> HRESULT {
                 if (FAILED(hr) || !environment) { Fail(L"WebView2 could not start. Install or repair Microsoft's Evergreen WebView2 Runtime."); return S_OK; }
+                if (windowClosing || !mainWindow) return S_OK;
                 environment->CreateCoreWebView2Controller(mainWindow,
                     Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>([](HRESULT result, ICoreWebView2Controller* created) -> HRESULT {
+                        if (windowClosing) { if (created) created->Close(); return S_OK; }
                         if (FAILED(result) || !created) Fail(L"Holdfast could not create its shared interface window."); else Attach(created);
                         return S_OK;
                     }).Get());
                 return S_OK;
             }).Get());
-        if (FAILED(result)) { Fail(L"WebView2 is unavailable. Install Microsoft's Evergreen WebView2 Runtime."); return 1; }
-    } catch (...) { Fail(L"Holdfast's local interface profile could not be opened."); return 1; }
+        if (FAILED(result)) { Fail(L"WebView2 is unavailable. Install Microsoft's Evergreen WebView2 Runtime."); CoUninitialize(); return 1; }
+    } catch (...) { Fail(L"Holdfast's local interface profile could not be opened."); CoUninitialize(); return 1; }
     if (smokeTest) SetTimer(mainWindow, 1, 1000, nullptr);
     MSG message{}; while (GetMessageW(&message, nullptr, 0, 0) > 0) { TranslateMessage(&message); DispatchMessageW(&message); }
+    DrainPendingMessages();
+    JoinAllWorkers();
+    DrainPendingMessages();
     webview.Reset(); controller.Reset(); CoUninitialize(); return static_cast<int>(message.wParam);
 }

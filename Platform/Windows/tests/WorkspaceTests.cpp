@@ -29,6 +29,8 @@ bool Blocked(const Workspace& w, int64_t now) { return w.ActiveApplications(now,
 Json Snap(const Workspace& w, int64_t now) { return w.Snapshot(now, 2, 600).at("groups")[0]; }
 bool Mentions(const Json& text, const std::string& part) { return text.get<std::string>().find(part) != std::string::npos; }
 template<class F> bool RejectsWith(F fn, const std::string& part) { try { fn(); } catch (const std::exception& e) { return std::string(e.what()).find(part) != std::string::npos; } return false; }
+template<class F> bool RejectsChallengeEnded(F fn) { try { fn(); } catch (const ChallengeEndedError&) { return true; } catch (...) { return false; } return false; }
+template<class F> bool RejectsRetryable(F fn) { try { fn(); } catch (const ChallengeEndedError&) { return false; } catch (const std::exception&) { return true; } return false; }
 // One enforced group with the given wait; the saver keeps `disk` current.
 struct Fixture {
     Json disk = Workspace::Empty();
@@ -72,13 +74,13 @@ void WaitTests() {
         Check(Mentions(c.at("detail"), "Access opens " + std::to_string(wait) + " minutes after you finish the passage, then lasts 30 minutes."), "challenge states the wait");
         auto reply = Submit(f.w, c, t);
         const int64_t opens = t + wait * 60, until = opens + 1800;
-        Check(reply.at("message").get<std::string>() == "Temporary access opens at " + ISOTime(opens) + " and lasts until " + ISOTime(until) + ".", "grant reply names the opening");
+        Check(reply.at("message").get<std::string>() == "Temporary access opens in " + std::to_string(wait) + " minutes and lasts 30 minutes.", "grant reply states wait and duration clearly");
         Check(f.pause().at("opensAt") == opens && f.pause().at("until") == until && f.pause().at("total") == 30, "pending pause recorded");
         Check(f.disk.at("history")[0].at("startedAt").get<std::string>() == ISOTime(opens) && f.disk.at("history")[0].at("endsAt").get<std::string>() == ISOTime(until), "history spans opensAt to until");
         auto g = Snap(f.w, t);
         Check(Blocked(f.w, t) && g.at("status") == "blocking", "still blocked right after the passage");
         Check(g.at("accessOpensAt").get<std::string>() == ISOTime(opens) && !g.contains("suspendedUntil"), "pending snapshot has accessOpensAt only");
-        Check(g.at("now").at("state") == "waiting" && g.at("now").at("changesAt").get<std::string>() == ISOTime(opens) && Mentions(g.at("now").at("headline"), "Access opens at " + ISOTime(opens)), "pending snapshot is waiting");
+        Check(g.at("now").at("state") == "waiting" && g.at("now").at("changesAt").get<std::string>() == ISOTime(opens) && Mentions(g.at("now").at("headline"), "Access opens in " + std::to_string(wait) + " minutes"), "pending snapshot is waiting");
         Check(Blocked(f.w, opens - 1) && !Snap(f.w, opens - 1).contains("suspendedUntil"), "blocked one second before opening");
         g = Snap(f.w, opens);
         Check(!Blocked(f.w, opens) && g.at("status") == "suspended" && g.at("suspendedUntil").get<std::string>() == ISOTime(until)
@@ -96,13 +98,13 @@ void WaitTests() {
     {
         Fixture f(10, t); Submit(f.w, Request(f.w, 10, t), t);                 // opens t+600, until t+1200
         auto c = Request(f.w, 10, t + 300);
-        Check(Mentions(c.at("detail"), "extend access already scheduled to end at " + ISOTime(t + 1200)), "stacking detail names the end");
+        Check(Mentions(c.at("detail"), "extend your scheduled temporary access"), "stacking detail explains extension");
         Submit(f.w, c, t + 300);                                                 // new opening t+900 <= t+1200
         Check(f.pause().at("opensAt") == t + 600 && f.pause().at("until") == t + 1800 && f.pause().at("total") == 20 && f.pause().at("grants") == 2, "pending stack keeps opensAt and extends until");
         Check(Blocked(f.w, t + 599) && !Blocked(f.w, t + 600) && !Blocked(f.w, t + 1799) && Blocked(f.w, t + 1800), "stacked access is one contiguous window");
-        Check(RejectsWith([&]{ Request(f.w, 10, t + 1500); }, "Access is already scheduled. Request more after it ends at " + ISOTime(t + 1800)), "gap refused before issuing a passage");
+        Check(RejectsWith([&]{ Request(f.w, 10, t + 1500); }, "Access is already scheduled. Request more after it ends in 5 minutes."), "gap refused before issuing a passage");
         auto late = Request(f.w, 10, t + 1100);                                  // t+1700 <= t+1800 when requested
-        Check(RejectsWith([&]{ Submit(f.w, late, t + 1300); }, "Access is already scheduled"), "gap re-checked when the passage is accepted");
+        Check(RejectsWith([&]{ Submit(f.w, late, t + 1300); }, "Access is already scheduled") && RejectsChallengeEnded([&]{ Submit(f.w, late, t + 1300); }), "gap re-checked when the passage is accepted");
         Check(f.pause().at("until") == t + 1800 && f.pause().at("grants") == 2, "refused stack leaves the pause unchanged");
     }
     // Wait 0 keeps today's behaviour.
@@ -110,7 +112,7 @@ void WaitTests() {
         Fixture f(0, t); auto c = Request(f.w, 10, t);
         Check(!Mentions(c.at("detail"), "Access opens"), "no wait wording without a wait");
         auto reply = Submit(f.w, c, t);
-        Check(reply.at("message").get<std::string>() == "Temporary access granted until " + ISOTime(t + 600) + ".", "zero wait reply unchanged");
+        Check(reply.at("message").get<std::string>() == "Temporary access granted for 10 minutes.", "zero wait reply states granted duration");
         Check(!Blocked(f.w, t) && Snap(f.w, t).at("suspendedUntil").get<std::string>() == ISOTime(t + 600) && !Snap(f.w, t).contains("accessOpensAt"), "zero wait opens immediately");
         Submit(f.w, Request(f.w, 10, t + 300), t + 300);
         Check(f.pause().at("opensAt") == t && f.pause().at("until") == t + 1200 && f.disk.at("history")[1].at("startedAt").get<std::string>() == ISOTime(t + 300), "zero wait stacks as before");
@@ -224,6 +226,104 @@ void CheckpointTests() {
     Check(disk.at("unlocks").at("test").at("started") == late && disk.at("unlocks").at("test").at("confirmations") == 0, "closed window restarts the unlock");
     Check(Snap(w, late).at("unlock").at("phase") == "waiting", "restarted unlock waits again");
     Check(Snap(w, late + 2 * 86400 + 1).at("unlock").at("phase") == "cancelled" && Snap(w, late + 2 * 86400 + 1).at("canEdit") == false, "missed checkpoint lapses");
+    // Completing the final checkpoint near the end of its confirmation window still yields a full 24h edit window.
+    {
+        Json disk2; Workspace w2(Workspace::Empty(), [&](const Json& value){ disk2 = value; });
+        Run(w2, {{"type", "saveGroup"}, {"group", g}}, t);
+        auto unlock2 = [&](int64_t now){ return Submit(w2, Run(w2, {{"type", "requestGroupUnlock"}, {"groupID", "test"}}, now).at("challenge"), now); };
+        unlock2(t);
+        const int64_t nearDeadline = t + 2 * 86400 - 10;
+        const auto doneReply = unlock2(nearDeadline);
+        Check(doneReply.at("message").get<std::string>() == "Editing is unlocked for 24 hours.", "final checkpoint reply states unlocked without stale reopen copy");
+        Check(Snap(w2, nearDeadline).at("unlock").at("phase") == "unlocked" && Snap(w2, nearDeadline).at("canEdit") == true, "unlocked at late final checkpoint");
+        Check(Snap(w2, t + 2 * 86400 + 100).at("unlock").at("phase") == "unlocked" && Snap(w2, t + 2 * 86400 + 100).at("canEdit") == true, "edit window extends past old fixed boundary");
+        Check(Snap(w2, nearDeadline + 86400 - 1).at("canEdit") == true, "still unlocked at 24h - 1s from completion");
+        Check(Snap(w2, nearDeadline + 86400).at("unlock").at("phase") == "idle" && Snap(w2, nearDeadline + 86400).at("canEdit") == false, "edit window closes 24h after completion");
+    }
+}
+void HardeningTests() {
+    int64_t t = 9000000;
+    // 1. temporaryPolicy.maximumMinutes accepts 1..480 (aligned with SharedUI).
+    {
+        Json sink; Workspace w(Workspace::Empty(), [&](const Json& value){ sink = value; });
+        for (int validMax : {1, 5, 10, 480}) {
+            auto g = Group(); g["id"] = "m" + std::to_string(validMax); g["temporaryPolicy"]["maximumMinutes"] = validMax;
+            Run(w, {{"type", "saveGroup"}, {"group", g}}, t);
+        }
+        for (int badMax : {0, -5, 481}) {
+            auto g = Group(); g["id"] = "bad"; g["temporaryPolicy"]["maximumMinutes"] = badMax;
+            Reject([&]{ Run(w, {{"type", "saveGroup"}, {"group", g}}, t); }, "out-of-range maximumMinutes rejected");
+        }
+    }
+    // 2. Group name length validated by UTF-16 code units, not raw UTF-8 bytes.
+    {
+        Json sink; Workspace w(Workspace::Empty(), [&](const Json& value){ sink = value; });
+        std::string accents120;
+        for (int i = 0; i < 120; ++i) accents120 += "\xC3\xA9"; // U+00E9, 2 UTF-8 bytes = 1 UTF-16 unit
+        auto g = Group(); g["name"] = accents120;
+        Run(w, {{"type", "saveGroup"}, {"group", g}}, t);
+        Check(sink.at("groups")[0].at("name").get<std::string>() == accents120, "120 multi-byte Unicode chars accepted");
+        g["id"] = "too-long"; g["name"] = accents120 + "a";
+        Reject([&]{ Run(w, {{"type", "saveGroup"}, {"group", g}}, t); }, "121 Unicode chars rejected");
+        g["id"] = "bad-utf8"; g["name"] = std::string("bad\xFFname");
+        Reject([&]{ Run(w, {{"type", "saveGroup"}, {"group", g}}, t); }, "invalid UTF-8 rejected");
+    }
+    // 3. startMinutes == endMinutes covers a full 24h on day d without wrapping into day d+1.
+    {
+        auto fullDay = Group();
+        fullDay["schedule"]["slots"] = {{{"id", "eq"}, {"weekdays", {2}}, {"startMinutes", 540}, {"endMinutes", 540}}};
+        Check(Workspace::Scheduled(fullDay, 2, 0) && Workspace::Scheduled(fullDay, 2, 540) && Workspace::Scheduled(fullDay, 2, 1439), "equal start/end covers all of day 2");
+        Check(!Workspace::Scheduled(fullDay, 3, 0) && !Workspace::Scheduled(fullDay, 3, 539), "equal start/end does not wrap into day 3");
+        fullDay["schedule"]["slots"] = {{{"id", "zero"}, {"weekdays", {7}}, {"startMinutes", 0}, {"endMinutes", 0}}};
+        Check(Workspace::Scheduled(fullDay, 7, 0) && Workspace::Scheduled(fullDay, 7, 1439) && !Workspace::Scheduled(fullDay, 1, 0), "0..0 covers all of Saturday only");
+    }
+    // 4. Pre-validate remaining pause budget before issuing a passage.
+    {
+        Fixture f(0, t); // maximumMinutes = 60
+        Submit(f.w, Request(f.w, 30, t), t);
+        Check(RejectsWith([&]{ Request(f.w, 60, t); }, "exceed its saved maximum"), "over-budget duration rejected before issuing passage");
+        // Within remaining budget (30 + 30 <= 60) still succeeds.
+        Submit(f.w, Request(f.w, 30, t), t);
+        Check(f.pause().at("total") == 60, "remaining budget grant succeeds");
+    }
+    // 5. ApplyChallenge accepts challenge.words >= requiredWords when a live pause expires while typing.
+    {
+        auto g = WaitGroup(0); g["temporaryPolicy"]["resetDays"] = nullptr;
+        Fixture f(g, t);
+        Submit(f.w, Request(f.w, 10, t), t); // live pause until t + 600; next passage escalates to 40 words
+        auto escalated = Request(f.w, 10, t + 100);
+        Check(Words(escalated) == 40, "escalated passage issued while pause is live");
+        // Live pause expires while user is typing (t + 700 > t + 600), so required words drop back to 20.
+        Submit(f.w, escalated, t + 700);
+        Check(f.pause().at("until") == t + 700 + 600 && f.pause().at("total") == 10, "longer passage accepted after live pause expired");
+    }
+    // 6. ChallengeEndedError distinction: wrong passage is retryable; expired/consumed/revision-invalidated ends challenge.
+    {
+        Fixture f(0, t);
+        auto c = Request(f.w, 10, t);
+        Check(RejectsRetryable([&]{ Run(f.w, {{"type", "submitChallenge"}, {"challengeID", c.at("id")}, {"typed", "wrong words"}}, t); }), "wrong passage is retryable");
+        // Same challenge still works after a typo.
+        Submit(f.w, c, t);
+        // Replaying consumed challenge sets challengeEnded.
+        Check(RejectsChallengeEnded([&]{ Submit(f.w, c, t); }), "consumed challenge throws ChallengeEndedError");
+        // Expired challenge sets challengeEnded.
+        auto expiring = Request(f.w, 10, t);
+        Check(RejectsChallengeEnded([&]{ Submit(f.w, expiring, t + 30 * 60 + 1); }), "expired challenge throws ChallengeEndedError");
+        // Revision change invalidates challenge with ChallengeEndedError.
+        auto revChallenge = Request(f.w, 10, t);
+        auto stricter = WaitGroup(10);
+        Run(f.w, {{"type", "saveGroup"}, {"group", stricter}}, t);
+        Check(RejectsChallengeEnded([&]{ Submit(f.w, revChallenge, t); }), "revision-invalidated challenge throws ChallengeEndedError");
+    }
+    // 7. No stale "Reopen the group before saving" copy in unlock replies.
+    {
+        Fixture f(0, t);
+        auto unlockChallenge = Run(f.w, {{"type", "requestGroupUnlock"}, {"groupID", "test"}}, t).at("challenge");
+        auto unlockReply = Submit(f.w, unlockChallenge, t);
+        Check(!Mentions(unlockReply.at("message"), "Reopen"), "unlock reply omits stale Reopen copy");
+        auto alreadyReply = Run(f.w, {{"type", "requestGroupUnlock"}, {"groupID", "test"}}, t);
+        Check(!Mentions(alreadyReply.at("message"), "Reopen"), "already-unlocked reply omits stale Reopen copy");
+    }
 }
 void LongDurationTests() {
     // Single requests of 2, 4 and 8 hours, always within the group's own maximum and remaining budget.
@@ -309,12 +409,12 @@ int main() {
               "snapshot shows escalated next passage rather than twenty-word base");
         Check(disk.at("history").size()==1 && disk.at("backoff").at("test").at("grants")==1, "history durable after grant");
         Reject([&]{run({{"type","submitChallenge"},{"challengeID",challenge.at("id")},{"typed",challenge.at("passage")}});}, "replay rejected");
-        auto next = run({{"type","requestTemporaryAccess"},{"groupID","test"},{"minutes",60},{"reason","edulgence"}}).at("challenge");
-        Reject([&]{run({{"type","submitChallenge"},{"challengeID",next.at("id")},{"typed",next.at("passage")}});}, "cumulative maximum checked on grant");
+        Reject([&]{run({{"type","requestTemporaryAccess"},{"groupID","test"},{"minutes",60},{"reason","edulgence"}});}, "cumulative maximum pre-checked before issuing passage");
+        auto expiring = run({{"type","requestTemporaryAccess"},{"groupID","test"},{"minutes",30},{"reason","edulgence"}}).at("challenge");
         now += 601;
         Check(workspace.ActiveApplications(now,2,600).size()==1, "pause expires without renderer");
         now += 1200;
-        Reject([&]{run({{"type","submitChallenge"},{"challengeID",next.at("id")},{"typed",next.at("passage")}});}, "expired passage rejected");
+        Check(RejectsChallengeEnded([&]{run({{"type","submitChallenge"},{"challengeID",expiring.at("id")},{"typed",expiring.at("passage")}});}), "expired passage rejected with challengeEnded");
         auto unlock = run({{"type","requestGroupUnlock"},{"groupID","test"}}).at("challenge");
         run({{"type","submitChallenge"},{"challengeID",unlock.at("id")},{"typed",unlock.at("passage")}});
         Check(workspace.Snapshot(now,2,600).at("groups")[0].at("canEdit")==true, "passage unlock opens window");
@@ -344,6 +444,7 @@ int main() {
         ContractTests();
         CheckpointTests();
         LongDurationTests();
+        HardeningTests();
         std::cout << checks << " workspace checks passed\n";
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

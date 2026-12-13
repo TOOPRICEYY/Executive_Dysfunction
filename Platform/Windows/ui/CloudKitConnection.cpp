@@ -114,14 +114,16 @@ bool CloudKitConnection::IsAppleSignInURL(const std::string& url) {
 Json CloudKitConnection::Request(const std::string& endpoint, const std::string& token, const Json* payload) {
     const auto deadline = GetTickCount64() + 45000;
     InternetHandle session(WinHttpOpen(L"Holdfast-CloudKit-Development/1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0));
-    WinHttpSetTimeouts(session.value, 10000, 10000, 10000, 15000);
+    if (!WinHttpSetTimeouts(session.value, 10000, 10000, 10000, 15000))
+        throw std::runtime_error("Cannot configure CloudKit timeouts.");
     InternetHandle connection(WinHttpConnect(session.value, L"api.apple-cloudkit.com", INTERNET_DEFAULT_HTTPS_PORT, 0));
     auto path = std::string("/database/1/iCloud.com.GabrielPrice.Holdfast/development/private/") + endpoint + "?ckAPIToken="
         + Encode(config_.at("apiToken").get<std::string>());
     if (!token.empty()) path += "&ckWebAuthToken=" + Encode(token);
     InternetHandle request(WinHttpOpenRequest(connection.value, payload ? L"POST" : L"GET", Wide(path).c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
     DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects));
+    if (!WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)))
+        throw std::runtime_error("Cannot enforce CloudKit redirect policy.");
     // TLS certificate validation stays enabled. Credentials never go to a redirected host.
     auto requestBody = payload ? payload->dump() : std::string();
     if (!WinHttpSendRequest(request.value, L"Origin: https://holdfast.invalid\r\nAccept: application/json\r\nContent-Type: application/json\r\n", DWORD(-1),
@@ -139,7 +141,11 @@ Json CloudKitConnection::Request(const std::string& endpoint, const std::string&
         if (body.size() + read > 128 * 1024) throw std::runtime_error("CloudKit response was too large.");
         body.append(buffer, read);
     }
-    auto result = Json::parse(body);
+    auto result = Json::parse(body, nullptr, false);
+    if (result.is_discarded() || !result.is_object()) {
+        // Preserve HTTP status for diagnostics even when the server/proxy returns a non-JSON error body.
+        result = Json{{"serverErrorCode", "NON_JSON_RESPONSE"}};
+    }
     result["_httpStatus"] = status;
     return result;
 }
@@ -252,7 +258,9 @@ Json CloudKitConnection::InspectTestRecord(const std::string& name) {
 void CloudKitConnection::Persist(const Json& credential) {
     auto text = credential.dump();
     DATA_BLOB input{DWORD(text.size()), reinterpret_cast<BYTE*>(text.data())}, output{};
-    if (!CryptProtectData(&input, L"Holdfast CloudKit development", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output))
+    const BOOL protectedOk = CryptProtectData(&input, L"Holdfast CloudKit development", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output);
+    SecureZeroMemory(text.data(), text.size());
+    if (!protectedOk)
         throw std::runtime_error("Windows could not protect the iCloud session.");
     const auto pending = credentialPath_.wstring() + L".pending";
     HANDLE file = CreateFileW(pending.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
@@ -261,9 +269,10 @@ void CloudKitConnection::Persist(const Json& credential) {
         && written == output.cbData && FlushFileBuffers(file);
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     SecureZeroMemory(output.pbData, output.cbData); LocalFree(output.pbData);
-    SecureZeroMemory(text.data(), text.size());
-    if (!saved || !MoveFileExW(pending.c_str(), credentialPath_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    if (!saved || !MoveFileExW(pending.c_str(), credentialPath_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(pending.c_str());
         throw std::runtime_error("The protected iCloud session could not be saved.");
+    }
     credential_ = credential;
 }
 

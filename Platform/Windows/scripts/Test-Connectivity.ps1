@@ -1,6 +1,6 @@
 #Requires -RunAsAdministrator
 [CmdletBinding()]
-param([string]$Url = 'https://www.microsoft.com/', [switch]$CrashTest, [switch]$MalformedPolicyTest)
+param([string]$Url = 'https://example.com/', [switch]$CrashTest, [switch]$MalformedPolicyTest)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($CrashTest -and $MalformedPolicyTest) { throw 'Choose either crash recovery or malformed-policy expiry, not both.' }
@@ -13,7 +13,7 @@ $probe = Join-Path $root 'NetworkProbe.exe'
 $reportPath = Join-Path $data ('test-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.json')
 $report = [ordered]@{ startedAt = [DateTime]::UtcNow.ToString('o'); url = $Url; crashTest = [bool]$CrashTest; malformedPolicyTest = [bool]$MalformedPolicyTest; checks = @(); success = $false }
 function Probe([string]$Executable, [string]$Family) {
-    & $Executable $Family --noproxy '*' --connect-timeout 2 --max-time 3 --silent --output NUL $Url
+    & $Executable $Family --head --noproxy '*' --connect-timeout 2 --max-time 3 --silent --output NUL $Url
     return $LASTEXITCODE
 }
 function Record([string]$Name, [bool]$Pass, $Detail) {
@@ -121,6 +121,7 @@ try {
         $report['cleanupError'] = $_.Exception.Message
     }
     if (!$cleanupSucceeded) { $report.success = $false }
+    if (Test-Path $probe) { Remove-Item $probe -Force -ErrorAction SilentlyContinue }
     # Do not terminate the watchdog on failed cleanup; it is still a recovery path.
     if ($cleanupSucceeded -and $watchdog -and !$watchdog.HasExited) { Stop-Process -Id $watchdog.Id -ErrorAction SilentlyContinue }
     $report['finishedAt'] = [DateTime]::UtcNow.ToString('o')

@@ -46,7 +46,7 @@ other saved change, applies them.
 
 ## 3. State on disk
 
-`%ProgramData%\Holdfast` (SYSTEM/Administrators full control, Users read):
+`%ProgramData%\Holdfast` (SYSTEM and Administrators full control):
 `workspace.json` (atomic replace), `workspace.json.bak` (the last good copy,
 used if `workspace.json` cannot be loaded), `policy.bin`, `status.json`,
 `enforcement.log` (rotated at 1 MiB). The workspace file is capped at 4 MiB;
@@ -57,7 +57,7 @@ bypass history is trimmed oldest-first to about 1 MiB.
 - A save that loosens a group (fewer targets, shorter windows, weaker lock,
   more or easier temporary access, shorter wait) needs the group unlocked.
 - Temporary access: 10, 30, 60, 120, 240 or 480 minutes within the group's
-  session maximum (10–480) and its remaining session budget. The passage
+  session maximum (1–480) and its remaining session budget. The passage
   doubles with each grant in a live session, and with `resetDays` grows with
   each grant in that period. A request longer than an hour (120, 240 or
   480 minutes) needs twice that one-hour passage, capped at 38,400 words; each request still

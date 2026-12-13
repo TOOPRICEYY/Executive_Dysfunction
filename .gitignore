@@ -8,3 +8,9 @@ Diagnostics/
 *.xcresult
 Holdfast UI Preview.command
 Claude outputs/
+Platform/Windows/build-*/
+Platform/Windows/package-*/
+cloudkit-development.json
+*.p8
+*.provisionprofile
+SharedUI/test-results/

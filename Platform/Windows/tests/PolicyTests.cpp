@@ -61,6 +61,11 @@ int main() {
         Check(kept == std::vector<std::u16string>{u"c:\\apps\\a.exe", u"c:\\apps\\b.exe"}, "unresolvable path dropped, others still enforced");
         Check(rejected == std::vector<std::u16string>{u"c:\\apps\\gone.exe"}, "unresolvable path reported");
         Check(holdfast::ResolvablePaths({}, [](const std::u16string&) { return false; }, rejected).empty() && rejected.empty(), "empty input clears the report");
+        p = Policy(); p.issuedAtUnixSeconds = 0; Check(!Valid(p), "zero issuedAtUnixSeconds rejected");
+        const std::vector<std::u16string> multi{u"c:\\apps\\1.exe", u"c:\\apps\\missing1.exe", u"c:\\apps\\2.exe", u"c:\\apps\\missing2.exe"};
+        const auto multiKept = holdfast::ResolvablePaths(multi, [](const std::u16string& path) { return path.find(u"missing") == std::u16string::npos; }, rejected);
+        Check(multiKept == std::vector<std::u16string>{u"c:\\apps\\1.exe", u"c:\\apps\\2.exe"}, "multiple missing paths dropped without affecting valid ones");
+        Check(rejected == std::vector<std::u16string>{u"c:\\apps\\missing1.exe", u"c:\\apps\\missing2.exe"}, "all missing paths reported in order");
         std::cout << assertions << " policy checks passed\n";
         return 0;
     } catch (const std::exception& e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }

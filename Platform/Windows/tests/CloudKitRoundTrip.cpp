@@ -19,5 +19,9 @@ int main(int argc, char** argv) {
     } catch (...) { result = {{"state", "error"}, {"settingsSyncEnabled", false}, {"enforcementChanged", false}}; }
     std::ofstream(directory / (argc == 1 ? L"roundtrip-status.json" : L"record-inspection-status.json")) << result.dump(2);
     CoUninitialize();
-    return result.value("state", "") == "roundTripPassed" ? 0 : 1;
+    const auto state = result.value("state", "");
+    const bool ok = argc == 1
+        ? state == "roundTripPassed"
+        : (state == "testRecordAbsent" || state == "testRecordExists");
+    return ok ? 0 : 1;
 }

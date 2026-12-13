@@ -22,6 +22,8 @@ fs::path localDirectory;
 HWND window = nullptr;
 bool probeOnly = false, authenticating = false, awaitingCallback = false;
 constexpr UINT completedMessage = WM_APP + 71;
+constexpr UINT blockedNavMessage = WM_APP + 72;
+std::thread worker;
 std::string Utf8(const wchar_t* value) {
     const int count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, -1, nullptr, 0, nullptr, nullptr);
     if (count <= 0) return {};
@@ -44,17 +46,20 @@ void Report(const Json& result) {
     std::ofstream(localDirectory / L"connection-status.json", std::ios::trunc) << safe.dump(2);
 }
 void Dispatch(const std::string& callback = {}) {
+    if (worker.joinable()) worker.join();
     const auto current = connection; const HWND target = window;
-    std::thread([current, target, callback] {
+    worker = std::thread([current, target, callback] {
         Json result;
         try { result = callback.empty() ? current->Check() : current->Authenticate(callback); }
-        catch (const std::exception&) {
+        catch (const nlohmann::json::exception&) {
             // Library/JSON errors can contain response fragments. Do not log them.
             result = {{"state", "error"}, {"error", "The iCloud connection could not be verified. No blocking settings were changed."}};
+        } catch (const std::exception& error) {
+            result = {{"state", "error"}, {"error", error.what()}};
         }
         auto message = new Json(std::move(result));
         if (!PostMessageW(target, completedMessage, 0, reinterpret_cast<LPARAM>(message))) delete message;
-    }).detach();
+    });
 }
 bool ConsumeCallback(const std::string& url) {
     if (!CloudKitConnection::IsCallback(url)) return false;
@@ -93,6 +98,8 @@ void Attach(ICoreWebView2Controller* created, const std::wstring& signIn) {
                 host = Utf8(hostname.c_str());
             }
             Report({{"state", "blockedNavigation"}, {"blockedHost", host}});
+            auto* blockedHost = new std::string(host);
+            if (!PostMessageW(window, blockedNavMessage, 0, reinterpret_cast<LPARAM>(blockedHost))) delete blockedHost;
         }
         return S_OK;
     }).Get(), &token);
@@ -140,14 +147,33 @@ void SignIn(const std::string& url) {
             }
             environment->CreateCoreWebView2Controller(window,
                 Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>([destination](HRESULT error, ICoreWebView2Controller* created) -> HRESULT {
-                    if (FAILED(error) || !created) { PostMessageW(window, WM_CLOSE, 0, 0); return S_OK; }
+                    if (FAILED(error) || !created) {
+                        Report({{"state", "error"}, {"error", "Holdfast could not create the Apple sign-in window."}});
+                        if (!probeOnly) MessageBoxW(window, L"Holdfast could not create the Apple sign-in window.", L"Holdfast", MB_OK | MB_ICONERROR);
+                        PostMessageW(window, WM_CLOSE, 0, 0); return S_OK;
+                    }
                     Attach(created, destination); return S_OK;
                 }).Get());
             return S_OK;
         }).Get());
-    if (FAILED(started)) PostMessageW(window, WM_CLOSE, 0, 0);
+    if (FAILED(started)) {
+        Report({{"state", "error"}, {"error", "Microsoft WebView2 could not start for Apple sign-in."}});
+        if (!probeOnly) MessageBoxW(window, L"Microsoft WebView2 could not start for Apple sign-in.", L"Holdfast", MB_OK | MB_ICONERROR);
+        PostMessageW(window, WM_CLOSE, 0, 0);
+    }
 }
 LRESULT CALLBACK WindowProc(HWND target, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == blockedNavMessage) {
+        std::unique_ptr<std::string> host(reinterpret_cast<std::string*>(lparam));
+        const std::wstring title = L"Holdfast — Blocked navigation to " + Wide(*host);
+        SetWindowTextW(target, title.c_str());
+        if (!probeOnly) {
+            const std::wstring body = L"Holdfast blocked a sign-in redirect to an unapproved host (" + Wide(*host)
+                + L"). Only approved Apple sign-in hosts are allowed.";
+            MessageBoxW(target, body.c_str(), L"Holdfast — Navigation blocked", MB_OK | MB_ICONWARNING);
+        }
+        return 0;
+    }
     if (message == completedMessage) {
         std::unique_ptr<Json> result(reinterpret_cast<Json*>(lparam));
         Report(*result);
@@ -159,8 +185,12 @@ LRESULT CALLBACK WindowProc(HWND target, UINT message, WPARAM wparam, LPARAM lpa
         // sign-in deadline overwrite a verified connection while it is open.
         KillTimer(target, 1);
         const bool success = result->value("state", "") == "connected";
+        std::wstring errorDetail = L"Apple sign-in could not be verified. No settings or blocking rules were changed. Close this window and try again.";
+        if (!success && result->contains("error") && result->at("error").is_string() && !result->at("error").get<std::string>().empty()) {
+            errorDetail = Wide(result->at("error").get<std::string>());
+        }
         MessageBoxW(target, success ? L"Apple confirmed the Windows iCloud development connection.\n\nNo groups have been imported or published. Settings sync is not enabled yet, and blocking was not changed."
-            : L"Apple sign-in could not be verified. No settings or blocking rules were changed. Close this window and try again.",
+            : errorDetail.c_str(),
             L"Holdfast — iCloud development test", MB_OK | (success ? MB_ICONINFORMATION : MB_ICONERROR));
         PostMessageW(target, WM_CLOSE, 0, 0); return 0;
     }
@@ -194,6 +224,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int show) {
         Dispatch();
         MSG message{};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) { TranslateMessage(&message); DispatchMessageW(&message); }
+        if (worker.joinable()) worker.join();
+        MSG pending{};
+        while (PeekMessageW(&pending, nullptr, completedMessage, blockedNavMessage, PM_REMOVE)) {
+            if (pending.message == completedMessage) delete reinterpret_cast<Json*>(pending.lParam);
+            else if (pending.message == blockedNavMessage) delete reinterpret_cast<std::string*>(pending.lParam);
+        }
         view.Reset(); controller.Reset(); connection.reset(); CoUninitialize();
         return 0;
     } catch (...) {
