@@ -122,7 +122,7 @@ struct IOSBlockingGroupEditor: View {
                 PassageEntryView(
                     title: "Disable Temporarily",
                     explanation: pausePassageExplanation,
-                    wordCount: model.timeAllowancePassageWordCount(for: group.id),
+                    wordCount: model.timeAllowancePassageWordCount(for: group.id, duration: pauseDuration),
                     onVerified: { count in
                         if model.grantTimeAllowance(for: group.id, duration: pauseDuration, verifiedWordCount: count, intent: pauseIntent) {
                             pauseIntent = nil
@@ -195,9 +195,9 @@ struct IOSBlockingGroupEditor: View {
                             Text(duration.title.uppercased()).tag(duration)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
                     BypassIntentPicker(selection: $pauseIntent)
-                    Text("Requires a \(model.timeAllowancePassageWordCount(for: group.id))-word passage. " + TemporaryAllowanceBackoff.description(resetDays: rule.lockdownPolicy.temporaryAllowanceResetDays))
+                    Text("\(pauseDuration.title) needs a \(model.timeAllowancePassageWordCount(for: group.id, duration: pauseDuration))-word passage. " + TemporaryAllowanceBackoff.description(resetDays: rule.lockdownPolicy.temporaryAllowanceResetDays))
                         .font(.system(.caption2, design: .default, weight: .medium))
                         .foregroundStyle(.secondary)
                     Button(activePause == nil ? "DISABLE TEMPORARILY" : "EXTEND PAUSE") {

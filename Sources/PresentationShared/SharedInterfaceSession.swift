@@ -1289,19 +1289,19 @@ final class SharedInterfaceSession: ObservableObject {
                 let intent: BypassEvent.Intent = reason == "conscious" ? .consciousIntervention : .eDulgance
                 #if os(macOS)
                 guard model.allowsTemporaryPause(for: id), model.availablePauseDurations(for: id).contains(duration) else { throw SharedInterfaceError("This group cannot grant that temporary allowance.") }
-                let words = model.pausePassageWordCount(for: id)
+                let words = model.pausePassageWordCount(for: id, duration: duration)
                 #else
                 guard model.lockdownExpirations[id] == nil, model.availableTemporaryAccessDurations(for: id).contains(duration) else { throw SharedInterfaceError("This group cannot grant that temporary allowance.") }
-                let words = model.timeAllowancePassageWordCount(for: id)
+                let words = model.timeAllowancePassageWordCount(for: id, duration: duration)
                 #endif
                 let detail = try accessDetail(id, duration)
                 return try issue(title: "Temporary access", passage: CommitmentPassage.generate(wordCount: words), detail: detail) { [weak self] _ in
                     guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
                     #if os(macOS)
-                    guard model.pausePassageWordCount(for: id) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
+                    guard model.pausePassageWordCount(for: id, duration: duration) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
                     try ensure(model.grantTemporaryPause(for: id, duration: duration, verifiedWordCount: words, intent: intent, reflection: answer))
                     #else
-                    guard model.timeAllowancePassageWordCount(for: id) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
+                    guard model.timeAllowancePassageWordCount(for: id, duration: duration) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
                     try ensure(model.grantTimeAllowance(for: id, duration: duration, verifiedWordCount: words, intent: intent, reflection: answer))
                     #endif
                 }
@@ -1440,11 +1440,11 @@ final class SharedInterfaceSession: ObservableObject {
                 throw SharedInterfaceError("This request expired or no longer matches that group.")
             }
             let intent: BypassEvent.Intent = reason == "conscious" ? .consciousIntervention : .eDulgance
-            let words = model.timeAllowancePassageWordCount(for: groupID)
+            let words = model.timeAllowancePassageWordCount(for: groupID, duration: duration)
             let detail = try accessDetail(groupID, duration)
             return try issue(title: "Temporary access", passage: CommitmentPassage.generate(wordCount: words), detail: detail) { [weak self] _ in
                 guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
-                guard model.timeAllowancePassageWordCount(for: groupID) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
+                guard model.timeAllowancePassageWordCount(for: groupID, duration: duration) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
                 try ensure(model.grantPendingTemporaryAccess(requestID: requestID, for: groupID, duration: duration,
                     verifiedWordCount: words, intent: intent, reflection: answer))
             }

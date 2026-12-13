@@ -5,6 +5,8 @@ import SwiftUI
 /// The passage is generated once when the sheet opens and its length comes from
 /// the group's own policy, doubling for each pause already taken in the session.
 /// That escalation is the friction: a first pause is cheap, a fourth is not.
+/// A pause longer than an hour needs twice the passage, so choosing one
+/// replaces the passage with the longer one before anything is typed.
 struct MacTemporaryPauseSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var model: MacAppModel
@@ -35,7 +37,11 @@ struct MacTemporaryPauseSheet: View {
                     Text(option.title).tag(option)
                 }
             }
-            .pickerStyle(.segmented)
+            // Eight choices do not fit a segmented control at this width.
+            .pickerStyle(.menu)
+            .onChange(of: duration) { _, _ in regeneratePassageIfNeeded() }
+            Text("\(duration.title) needs a \(model.pausePassageWordCount(for: ruleID, duration: duration))-word passage.")
+                .font(.caption.weight(.semibold))
             BypassIntentPicker(selection: $intent)
             BypassReflectionField(prompt: reflectionPrompt, answer: $reflection)
 
@@ -97,8 +103,18 @@ struct MacTemporaryPauseSheet: View {
         // Generated once per sheet: regenerating on each keystroke would make
         // the passage impossible to type.
         requiredPassage = CommitmentPassage.generate(
-            wordCount: model.pausePassageWordCount(for: ruleID)
+            wordCount: model.pausePassageWordCount(for: ruleID, duration: duration)
         )
+    }
+
+    /// Only when the chosen duration needs a different length: switching
+    /// between, say, 10 and 30 minutes keeps what has been typed.
+    private func regeneratePassageIfNeeded() {
+        let required = model.pausePassageWordCount(for: ruleID, duration: duration)
+        guard CommitmentPassage.normalizedWords(in: requiredPassage).count != required else { return }
+        requiredPassage = CommitmentPassage.generate(wordCount: required)
+        typedPassage = ""
+        showsMismatch = false
     }
 
     private func confirm() {

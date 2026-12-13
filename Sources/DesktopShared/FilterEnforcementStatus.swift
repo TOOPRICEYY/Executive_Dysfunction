@@ -14,6 +14,9 @@ struct BlockPageRuleStatus: Codable, Equatable, Identifiable {
     var policyFingerprint: String
     var requiresAppForTemporaryAccess: Bool? = nil
     var maximumTemporaryAccessMinutes: Int? = nil
+    /// The longest block-page pause this filter accepts (see
+    /// `BlockPageRuleDescriptor.longestPauseMinutes`).
+    var longestPauseMinutes: Int? = nil
 }
 
 /// Structured proof that the macOS provider has finished applying the exact
@@ -105,7 +108,8 @@ struct FilterEnforcementStatus: Codable, Equatable {
                 passageWordCount: rule.lockdown.effectiveTemporaryAccessPassageWordCount,
                 policyFingerprint: policy.temporaryPauseFingerprint(for: rule.id),
                 requiresAppForTemporaryAccess: !forced.contains(rule.id) && rule.lockdown.permitsAnyTemporaryAccess && rule.lockdown.needsNativeTemporaryAccess,
-                maximumTemporaryAccessMinutes: rule.lockdown.effectiveMaximumTemporaryAccessMinutes
+                maximumTemporaryAccessMinutes: rule.lockdown.effectiveMaximumTemporaryAccessMinutes,
+                longestPauseMinutes: BlockPagePauseDuration.longestMinutes
             )
         }
         blockPageRules = pageRules.isEmpty ? nil : pageRules

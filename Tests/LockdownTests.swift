@@ -14,7 +14,7 @@ final class LockdownTests: XCTestCase {
         XCTAssertFalse(allowance.isDueForMonitorEnd(at: boundary))
     }
     func testTemporaryAccessOffersOneMinuteThroughAnHour() {
-        XCTAssertEqual(TemporaryAccessDuration.allCases.map(\.rawValue), [1, 5, 10, 30, 60])
+        XCTAssertEqual(TemporaryAccessDuration.allCases.map(\.rawValue), [1, 5, 10, 30, 60, 120, 240, 480])
         XCTAssertEqual(TemporaryAccessDuration.thirtyMinutes.seconds, 30 * 60)
         XCTAssertEqual(TemporaryAccessDuration.oneMinute.seconds, 60)
     }
@@ -536,13 +536,46 @@ extension LockdownTests {
         XCTAssertEqual(TemporaryAccessDuration.oneMinute.minutes, 1)
         XCTAssertEqual(TemporaryAccessDuration.oneMinute.title, "1 minute")
         XCTAssertEqual(TemporaryAccessDuration.fiveMinutes.title, "5 minutes")
-        XCTAssertEqual(TemporaryAccessDuration.allCases.map(\.minutes), [1, 5, 10, 30, 60])
+        XCTAssertEqual(TemporaryAccessDuration.allCases.map(\.minutes), [1, 5, 10, 30, 60, 120, 240, 480])
+        XCTAssertEqual(TemporaryAccessDuration.twoHours.title, "2 hours")
+        XCTAssertEqual(TemporaryAccessDuration.eightHours.title, "8 hours")
+        XCTAssertEqual(TemporaryAccessDuration.sixtyMinutes.title, "60 minutes")
     }
 
     /// Apple's shield has exactly three secondary submenu slots, so that path
     /// cannot grow with the duration list.
     func testShieldSubmenuStillHasExactlyThreeSlots() {
         XCTAssertEqual(TemporaryAccessDuration.shieldSubmenuOptions.count, 3)
+        XCTAssertEqual(TemporaryAccessDuration.shieldSubmenuOptions.map(\.title), ["30 minutes", "60 minutes", "2 hours"])
+    }
+
+    func testOfferedDurationsFollowTheMaximumAndRemainingBudget() {
+        XCTAssertEqual(TimeAllowancePolicy.offeredDurations(afterMinutes: 0, maximumMinutes: 480).map(\.minutes),
+                       [1, 5, 10, 30, 60, 120, 240, 480])
+        XCTAssertEqual(TimeAllowancePolicy.offeredDurations(afterMinutes: 0, maximumMinutes: 240).map(\.minutes),
+                       [1, 5, 10, 30, 60, 120, 240])
+        XCTAssertEqual(TimeAllowancePolicy.offeredDurations(afterMinutes: 0, maximumMinutes: 90).map(\.minutes),
+                       [1, 5, 10, 30, 60])
+        // Five hours already spent this session (here or on another device).
+        XCTAssertEqual(TimeAllowancePolicy.offeredDurations(afterMinutes: 300, maximumMinutes: 480).map(\.minutes),
+                       [1, 5, 10, 30, 60, 120])
+        XCTAssertTrue(TimeAllowancePolicy.offeredDurations(afterMinutes: 480, maximumMinutes: 480).isEmpty)
+    }
+
+    func testLongRequestsNeedTwiceTheOneHourPassageUpToTheCap() {
+        let oneHourAfterTwoGrants = TimeAllowancePolicy.passageWordCount(base: 40, incrementsAlreadyGranted: 2)
+        XCTAssertEqual(oneHourAfterTwoGrants, 160)
+        XCTAssertEqual(TimeAllowancePolicy.passageWordCount(oneHour: oneHourAfterTwoGrants, for: .sixtyMinutes), 160)
+        for duration in [TemporaryAccessDuration.twoHours, .fourHours, .eightHours] {
+            XCTAssertEqual(TimeAllowancePolicy.passageWordCount(oneHour: 40, for: duration), 80)
+            XCTAssertEqual(TimeAllowancePolicy.passageWordCount(oneHour: oneHourAfterTwoGrants, for: duration), 320)
+        }
+        // Backoff growth feeds the same one-hour figure.
+        let backoff = TemporaryAllowanceBackoff.wordCount(base: 30,
+            history: .init(startedAt: Date(), grants: 3), resetDays: 7, at: Date())
+        XCTAssertEqual(TimeAllowancePolicy.passageWordCount(oneHour: backoff, for: .fourHours), 240)
+        XCTAssertEqual(TimeAllowancePolicy.passageWordCount(oneHour: 25_000, for: .eightHours), TimeAllowancePolicy.maximumPassageWords)
+        XCTAssertEqual(TimeAllowancePolicy.passageWordCount(oneHour: 38_400, for: .twoHours), 38_400)
     }
 
     /// The ladder exists so eight hours stays a few presses away; every rung
@@ -819,6 +852,32 @@ extension LockdownTests {
                        DateInterval(start: opensAt, end: expiresAt))
         let decoded = try JSONDecoder().decode(RuleTimeAllowance.self, from: JSONEncoder().encode(allowance))
         XCTAssertEqual(decoded.opensAt, opensAt)
+    }
+
+    /// Eight hours after a full-day wait: one absolute, non-repeating Screen
+    /// Time interval from the opening to eight hours later, crossing midnight.
+    func testEightHourAllowanceAfterAWaitSchedulesOneIntervalFromItsOpening() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000.4)
+        let timing = TimeAllowancePolicy.timing(existing: nil, duration: .eightHours, waitMinutes: 1_440, now: now)
+        guard case let .scheduled(opensAt, expiresAt) = timing else { return XCTFail("Expected a schedule") }
+        XCTAssertEqual(opensAt, Date(timeIntervalSince1970: 1_800_086_401))
+        XCTAssertEqual(expiresAt.timeIntervalSince(opensAt), 8 * 3_600)
+        let allowance = RuleTimeAllowance(ruleID: UUID(), expiresAt: expiresAt, totalMinutesGranted: 480,
+                                          grantCount: 1, restoreUsageShield: false, opensAt: opensAt)
+        let interval = RuleScheduler.allowanceInterval(for: allowance, now: now)
+        XCTAssertEqual(interval, DateInterval(start: opensAt, end: expiresAt))
+        XCTAssertEqual(interval.duration, 8 * 3_600)
+        // Once open, the interval runs from now to the same end.
+        let midway = opensAt.addingTimeInterval(3 * 3_600)
+        XCTAssertEqual(RuleScheduler.allowanceInterval(for: allowance, now: midway), DateInterval(start: midway, end: expiresAt))
+        // Whole-date components, so an interval crossing midnight keeps its day.
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let lateStart = try XCTUnwrap(Calendar(identifier: .gregorian).date(from: DateComponents(
+            timeZone: zone, year: 2026, month: 12, day: 13, hour: 20)))
+        let start = RuleScheduler.absoluteComponents(lateStart, timeZone: zone)
+        let end = RuleScheduler.absoluteComponents(lateStart.addingTimeInterval(8 * 3_600), timeZone: zone)
+        XCTAssertEqual([start.day, start.hour], [13, 20])
+        XCTAssertEqual([end.day, end.hour], [14, 4])
     }
 
     func testRecordWithoutOpeningIsOpenSinceGrantAsBefore() throws {

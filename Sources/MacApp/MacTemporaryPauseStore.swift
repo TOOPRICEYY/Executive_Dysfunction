@@ -133,13 +133,23 @@ enum MacTemporaryPauseStore {
         guard rule.lockdown.allowsTimeExtensions else { return [] }
         let spent = (active(for: rule.id, at: now, defaults: defaults)?.totalMinutesGranted ?? 0)
             + max(0, otherDeviceMinutes)
-        return TemporaryAccessDuration.allCases.filter {
-            TimeAllowancePolicy.canGrant(
-                $0,
-                afterMinutes: spent,
-                maximumMinutes: rule.lockdown.effectiveMaximumTemporaryAccessMinutes
-            )
-        }
+        return TimeAllowancePolicy.offeredDurations(
+            afterMinutes: spent,
+            maximumMinutes: rule.lockdown.effectiveMaximumTemporaryAccessMinutes)
+    }
+
+    /// The passage a pause of `duration` costs: the one-hour passage below,
+    /// twice that for longer than an hour.
+    static func passageWordCount(
+        for rule: DesktopEnforcementRule,
+        duration: TemporaryAccessDuration,
+        at now: Date,
+        defaults: any KeyValueLedger,
+        otherDeviceGrants: Int = 0
+    ) -> Int {
+        TimeAllowancePolicy.passageWordCount(
+            oneHour: passageWordCount(for: rule, at: now, defaults: defaults, otherDeviceGrants: otherDeviceGrants),
+            for: duration)
     }
 
     /// The passage this pause costs. The first in a session uses the rule's own

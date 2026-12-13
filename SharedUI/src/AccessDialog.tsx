@@ -8,6 +8,7 @@ import { Modal } from "./components.tsx";
 import {
   minutesText,
   offeredDurations,
+  passageLengthText,
   temporaryPassageDescription,
 } from "./temporary-passage.ts";
 
@@ -136,6 +137,9 @@ export function AccessDialog({
               <p data-access-timing>
                 {temporaryPassageDescription(group, chosen)}
               </p>
+              {chosen !== undefined && (
+                <p data-access-passage>{passageLengthText(group, chosen)}</p>
+              )}
             </>
           )}
           <fieldset>

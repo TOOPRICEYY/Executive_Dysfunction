@@ -11,7 +11,9 @@ including when backoff could eventually overtake the edit passage.
 
 ## Session rules without backoff
 
-A grant lasts 1, 5, 10, 30 or 60 minutes. Grants in one contiguous session add up to at most the group's session maximum, 1 to 480 minutes. The first grant in a session uses the group's access passage (20–300 words); each further grant in the same session doubles it, capped at 128× the base (`TimeAllowancePolicy.passageWordCount` in `Sources/Shared/Lockdown.swift`). The session and its counter end when the allowance expires.
+A grant lasts 1, 5, 10, 30 or 60 minutes, or 2, 4 or 8 hours. Only durations within the group's session maximum (1 to 480 minutes) and what is left of the current session, counting other devices' spend, are offered. Grants in one contiguous session add up to at most that maximum. The first grant in a session uses the group's access passage (20–300 words); each further grant in the same session doubles it, capped at 128× the base (`TimeAllowancePolicy.passageWordCount` in `Sources/Shared/Lockdown.swift`). The session and its counter end when the allowance expires.
+
+A grant longer than an hour needs twice the passage a one-hour grant would need at that moment, session doubling and backoff included, capped at 38,400 words (`TimeAllowancePolicy.passageWordCount(oneHour:for:)`, `longAccessPassageMultiplier`). It still counts as one grant for the doubling and the backoff. The host computes and checks this length itself on every platform; the access dialog states it before the passage is shown. On the Mac block page an hour or less shares one passage and 2, 4 or 8 hours share a second, twice as long; the helper offers the longer ones only when the filter reports that it accepts them, and an older filter refuses a block-page pause over an hour.
 
 ## Backoff
 

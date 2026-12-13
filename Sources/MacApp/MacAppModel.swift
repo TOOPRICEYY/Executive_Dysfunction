@@ -1312,6 +1312,19 @@ final class MacAppModel: ObservableObject {
         )
     }
 
+    /// The passage a pause of `duration` needs now. Longer than an hour costs
+    /// more (`TimeAllowancePolicy.passageWordCount(oneHour:for:)`).
+    func pausePassageWordCount(for ruleID: UUID, duration: TemporaryAccessDuration, at now: Date = Date()) -> Int {
+        guard let rule = desktopRule(for: ruleID) else { return 0 }
+        return MacTemporaryPauseStore.passageWordCount(
+            for: rule, duration: duration, at: now, defaults: MacLockLedger.shared,
+            otherDeviceGrants: rule.lockdown.temporaryAllowanceResetDays.map {
+                otherDeviceAllowanceGrants(for: ruleID, resetDays: $0, at: now)
+            } ?? 0
+        )
+    }
+
+    /// The passage a pause of an hour or less needs now.
     func pausePassageWordCount(for ruleID: UUID, at now: Date = Date()) -> Int {
         guard let rule = desktopRule(for: ruleID) else { return 0 }
         return MacTemporaryPauseStore.passageWordCount(
@@ -1440,8 +1453,11 @@ final class MacAppModel: ObservableObject {
             errorMessage = "This Blocking Group is no longer part of the published policy."
             return false
         }
-        if rule.lockdown.temporaryAllowanceResetDays != nil || rule.lockdown.temporaryAccessPassageWordCount != nil,
-           verifiedWordCount != pausePassageWordCount(for: ruleID, at: now) {
+        // A pause longer than an hour always proves its longer passage, so no
+        // caller can grant one for the price of a short one.
+        if rule.lockdown.temporaryAllowanceResetDays != nil || rule.lockdown.temporaryAccessPassageWordCount != nil
+            || duration.isLong,
+           verifiedWordCount != pausePassageWordCount(for: ruleID, duration: duration, at: now) {
             errorMessage = "The required passage changed. Reopen temporary access and type the new passage."
             return false
         }

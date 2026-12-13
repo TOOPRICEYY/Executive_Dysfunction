@@ -342,9 +342,11 @@ struct DesktopLockdownPolicy: Codable, Equatable {
         temporaryAllowanceResetDays != nil
             || effectiveTemporaryAccessPassageWordCount != min(300, max(20, passageWordCount))
             || effectiveTemporaryAccessWaitMinutes > 0
-            // The block page offers up to an hour; a smaller session maximum
-            // is enforced by the native path (DesktopPauseBound).
-            || effectiveMaximumTemporaryAccessMinutes < BlockPagePauseDuration.longestMinutes
+            // The block page always offers up to an hour; a smaller session
+            // maximum is enforced by the native path (DesktopPauseBound).
+            // Longer block-page pauses are offered and bounded by the maximum
+            // itself, so they do not raise this threshold.
+            || effectiveMaximumTemporaryAccessMinutes < BlockPagePauseDuration.legacyLongestSeconds / 60
     }
 
     var permitsAnyTemporaryAccess: Bool {

@@ -611,6 +611,18 @@ final class AppModel: ObservableObject {
         return allowance
     }
 
+    /// The passage a request of `duration` needs now. A request longer than
+    /// an hour costs more (`TimeAllowancePolicy.passageWordCount(oneHour:for:)`).
+    func timeAllowancePassageWordCount(
+        for ruleID: UUID,
+        duration: TemporaryAccessDuration,
+        now: Date = Date()
+    ) -> Int {
+        TimeAllowancePolicy.passageWordCount(
+            oneHour: timeAllowancePassageWordCount(for: ruleID, now: now), for: duration)
+    }
+
+    /// The passage a request of an hour or less needs now.
     func timeAllowancePassageWordCount(for ruleID: UUID, now: Date = Date()) -> Int {
         guard let rule = rules.first(where: { $0.id == ruleID }) else { return 40 }
         let base = rule.lockdownPolicy.temporaryAccessPassageWordCount
@@ -731,8 +743,11 @@ final class AppModel: ObservableObject {
             return false
         }
 
-        if rule.lockdownPolicy.temporaryAllowanceResetDays != nil || rule.lockdownPolicy.temporaryAccessPassageWordCount != nil,
-           verifiedWordCount != timeAllowancePassageWordCount(for: ruleID, now: now) {
+        // A request longer than an hour always proves its longer passage, so
+        // no caller can grant one for the price of a short one.
+        if rule.lockdownPolicy.temporaryAllowanceResetDays != nil || rule.lockdownPolicy.temporaryAccessPassageWordCount != nil
+            || duration.isLong,
+           verifiedWordCount != timeAllowancePassageWordCount(for: ruleID, duration: duration, now: now) {
             errorMessage = "The required passage changed. Reopen temporary access and type the new passage."
             return false
         }
@@ -803,13 +818,9 @@ final class AppModel: ObservableObject {
               rule.lockdownPolicy.allowsTimeExtensions else { return [] }
         let minutesGranted = (liveTimeAllowance(for: ruleID, now: now)?.totalMinutesGranted ?? 0)
             + otherDeviceAllowanceMinutes(for: ruleID, now: now)
-        return TemporaryAccessDuration.allCases.filter {
-            TimeAllowancePolicy.canGrant(
-                $0,
-                afterMinutes: minutesGranted,
-                maximumMinutes: rule.lockdownPolicy.effectiveMaximumTemporaryAccessMinutes
-            )
-        }
+        return TimeAllowancePolicy.offeredDurations(
+            afterMinutes: minutesGranted,
+            maximumMinutes: rule.lockdownPolicy.effectiveMaximumTemporaryAccessMinutes)
     }
 
     func refreshPendingTemporaryAccessRequest(now: Date = Date()) {

@@ -426,7 +426,7 @@ struct MacBlockingGroupEditor: View {
                             isShowingPause = true
                         }
                         .buttonStyle(MacBrutalButtonStyle(.danger))
-                        Text("Requires a \(model.pausePassageWordCount(for: group.id))-word passage. " + model.pausePassageExplanation(for: group.id))
+                        Text("Requires a \(model.pausePassageWordCount(for: group.id))-word passage, twice that for more than an hour. " + model.pausePassageExplanation(for: group.id))
                             .font(.system(.caption2, design: .default, weight: .medium))
                             .foregroundStyle(.secondary)
                     }

@@ -10,8 +10,9 @@ tests and migration requirements. Group editing, schedules, passage-protected
 changes, temporary access/backoff, intent/reflection history and global control
 are connected. The rules the service enforces are summarized in `SPEC.md`:
 
-- Temporary access is granted for 10, 30 or 60 minutes within the group's
-  session maximum. With a wait (`waitMinutes`, 0–1440) access opens only after
+- Temporary access is granted for 10, 30, 60, 120, 240 or 480 minutes within
+  the group's session maximum. A request longer than an hour needs twice the
+  one-hour passage (capped at 38,400 words). With a wait (`waitMinutes`, 0–1440) access opens only after
   the wait; the group keeps blocking until then (`now.state` "waiting",
   `accessOpensAt`), a pending grant can be cancelled without a passage, and
   shortening the wait is a loosening that needs an unlock. The snapshot lists

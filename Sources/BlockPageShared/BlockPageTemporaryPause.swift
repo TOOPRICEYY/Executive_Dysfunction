@@ -13,6 +13,10 @@ struct BlockPageRuleDescriptor: Codable, Equatable, Identifiable, Sendable {
     /// The group's session maximum. Optional so an older filter's status
     /// still decodes; absent means the daemon only checks single grants.
     var maximumTemporaryAccessMinutes: Int? = nil
+    /// The longest single block-page pause the reporting filter accepts.
+    /// Absent from an older filter, which refuses anything over an hour, so
+    /// the helper then offers an hour at most.
+    var longestPauseMinutes: Int? = nil
 }
 
 enum BlockPageRuleMatcher {
@@ -97,15 +101,32 @@ struct BlockPageTemporaryPause: Codable, Equatable, Sendable {
 }
 
 enum BlockPagePauseDuration {
-    static let allowedSeconds = [60, 300, 600, 1_800, 3_600]
+    static let allowedSeconds = [60, 300, 600, 1_800, 3_600, 7_200, 14_400, 28_800]
     static var longestMinutes: Int { (allowedSeconds.max() ?? 3_600) / 60 }
+    /// What a filter or helper from before longer pauses accepted. A filter
+    /// that does not report `longestPauseMinutes` is held to this.
+    static let legacyLongestSeconds = 3_600
+    /// A pause longer than an hour needs this many times the group's passage
+    /// (the same rule as `TimeAllowancePolicy.longAccessPassageMultiplier`).
+    static let longPassageMultiplier = 2
+    static let maximumPassageWords = 300 * longPassageMultiplier
 
-    /// Durations a group may still be granted now: within its maximum, and
-    /// within what is left of an unbroken session.
-    static func offeredSeconds(maximumMinutes: Int?, sessionStartedAt: Date?, at now: Date) -> [Int] {
-        guard let maximumMinutes else { return allowedSeconds }
+    static func isLong(_ seconds: Int) -> Bool { seconds > legacyLongestSeconds }
+
+    /// The passage a pause of `seconds` needs on the block page.
+    static func passageWordCount(base: Int, seconds: Int) -> Int {
+        isLong(seconds) ? min(maximumPassageWords, base * longPassageMultiplier) : base
+    }
+
+    /// Durations a group may still be granted now: within its maximum, within
+    /// what is left of an unbroken session, and no longer than the filter
+    /// accepts (`longestMinutes` absent: an older filter, an hour at most).
+    static func offeredSeconds(maximumMinutes: Int?, sessionStartedAt: Date?, longestMinutes: Int? = nil, at now: Date) -> [Int] {
+        let longest = longestMinutes.map { $0 * 60 } ?? legacyLongestSeconds
+        let supported = allowedSeconds.filter { $0 <= longest }
+        guard let maximumMinutes else { return supported.filter { !isLong($0) } }
         let ceiling = (sessionStartedAt ?? now).addingTimeInterval(TimeInterval(maximumMinutes) * 60)
-        return allowedSeconds.filter { now.addingTimeInterval(TimeInterval($0)) <= ceiling }
+        return supported.filter { now.addingTimeInterval(TimeInterval($0)) <= ceiling }
     }
 
     static func label(for seconds: Int) -> String? {
@@ -115,6 +136,9 @@ enum BlockPagePauseDuration {
         case 600: "10 minutes"
         case 1_800: "30 minutes"
         case 3_600: "60 minutes"
+        case 7_200: "2 hours"
+        case 14_400: "4 hours"
+        case 28_800: "8 hours"
         default: nil
         }
     }

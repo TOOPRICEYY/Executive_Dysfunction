@@ -267,8 +267,40 @@ final class DesktopPauseBoundTests: XCTestCase {
     }
 
     func testBlockPageOffersOnlyDurationsLeftInTheSession() {
-        XCTAssertEqual(BlockPagePauseDuration.offeredSeconds(maximumMinutes: nil, sessionStartedAt: nil, at: now), BlockPagePauseDuration.allowedSeconds)
+        XCTAssertEqual(BlockPagePauseDuration.offeredSeconds(maximumMinutes: nil, sessionStartedAt: nil, at: now), [60, 300, 600, 1_800, 3_600])
         XCTAssertEqual(BlockPagePauseDuration.offeredSeconds(maximumMinutes: 60, sessionStartedAt: now.addingTimeInterval(-50 * 60), at: now), [60, 300, 600])
         XCTAssertEqual(BlockPagePauseDuration.offeredSeconds(maximumMinutes: 60, sessionStartedAt: now.addingTimeInterval(-60 * 60), at: now), [])
+    }
+
+    /// The helper offers more than an hour only when the filter reports that
+    /// it accepts it; an older filter reports nothing and gets an hour at most.
+    func testBlockPageOffersLongPausesOnlyToAFilterThatAcceptsThem() {
+        XCTAssertEqual(BlockPagePauseDuration.offeredSeconds(maximumMinutes: 480, sessionStartedAt: nil, at: now),
+                       [60, 300, 600, 1_800, 3_600])
+        XCTAssertEqual(BlockPagePauseDuration.offeredSeconds(maximumMinutes: 480, sessionStartedAt: nil, longestMinutes: 480, at: now),
+                       [60, 300, 600, 1_800, 3_600, 7_200, 14_400, 28_800])
+        XCTAssertEqual(BlockPagePauseDuration.offeredSeconds(maximumMinutes: 120, sessionStartedAt: nil, longestMinutes: 480, at: now),
+                       [60, 300, 600, 1_800, 3_600, 7_200])
+        // Three hours into an eight-hour session: four hours still fit, eight do not.
+        XCTAssertEqual(BlockPagePauseDuration.offeredSeconds(maximumMinutes: 480, sessionStartedAt: now.addingTimeInterval(-3 * 3_600),
+                                                             longestMinutes: 480, at: now).last, 14_400)
+        XCTAssertEqual(BlockPagePauseDuration.label(for: 28_800), "8 hours")
+        XCTAssertEqual(BlockPagePauseDuration.passageWordCount(base: 40, seconds: 3_600), 40)
+        XCTAssertEqual(BlockPagePauseDuration.passageWordCount(base: 40, seconds: 14_400), 80)
+        XCTAssertEqual(BlockPagePauseDuration.passageWordCount(base: 300, seconds: 28_800), 600)
+    }
+
+    func testFourHourBlockPagePauseIsClampedByATwoHourMaximum() {
+        var policy = makePolicy(pausedUntil: nil)
+        policy.rules[0].lockdown.maximumTimeExtensionHours = 2
+        policy.rules[0].lockdown.maximumTemporaryAccessMinutes = 120
+        XCTAssertFalse(policy.rules[0].lockdown.needsNativeTemporaryAccess)
+        let long = blockPagePause(policy, grantedAt: now, seconds: 14_400)
+        XCTAssertTrue(long.isStructurallyValid())
+        XCTAssertEqual(policy.validatedTemporaryPauseExpirations(from: [long], at: now.addingTimeInterval(60))[policy.rules[0].id],
+                       now.addingTimeInterval(2 * 3_600))
+        // Not one of the offered durations: refused outright.
+        XCTAssertFalse(blockPagePause(policy, grantedAt: now, seconds: 5_400).isStructurallyValid())
+        XCTAssertFalse(blockPagePause(policy, grantedAt: now, seconds: 36_000).isStructurallyValid())
     }
 }

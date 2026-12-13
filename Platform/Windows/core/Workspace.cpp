@@ -127,8 +127,13 @@ void TrimHistory(Json& history) {
         history.erase(history.begin());
     }
 }
-// The temporary-access durations this host accepts (shared contract: minutes).
-constexpr int kDurations[]{10, 30, 60};
+// The temporary-access durations this host accepts (shared contract: minutes), each still
+// within the group's maximum (at most 480) and its remaining session budget.
+constexpr int kDurations[]{10, 30, 60, 120, 240, 480};
+// Longest passage ever issued, as on Apple.
+constexpr int kMaximumPassageWords = 38400;
+// A request longer than an hour (120, 240 or 480 minutes) needs this many one-hour passages.
+constexpr int kLongAccessPassageMultiplier = 2;
 // Synthetic group for the global disable, as on Apple ("all blocks").
 constexpr const char* kAllApplicationsGroupID = "00000000-0000-0000-0000-00000000E0E0";
 Json Phase(const char* phase, int64_t at = 0) {
@@ -268,7 +273,7 @@ bool Workspace::Unlocked(const Json& group, int64_t now) const {
     if (now < end || now >= end + 86400) return false;
     return policy.at("kind") != "checkpoints" || unlock.at("confirmations").get<int>() >= Delay(policy);
 }
-int Workspace::PassageWords(const Json& group, int64_t now) const {
+int Workspace::PassageWords(const Json& group, int64_t now, int minutes) const {
     const auto id = group.at("id").get<std::string>(); const auto& policy = group.at("temporaryPolicy");
     int factor = 1;
     if (PauseLive(document_, id, now)) factor = 1 << std::min(11, document_.at("pauses").at(id).at("grants").get<int>());
@@ -277,7 +282,10 @@ int Workspace::PassageWords(const Json& group, int64_t now) const {
         if (now < history.at("started").get<int64_t>() + policy.at("resetDays").get<int64_t>() * 86400)
             factor = std::max(factor, std::min(1920, history.at("grants").get<int>()) + 1);
     }
-    return std::min(38400, policy.at("words").get<int>() * factor);
+    const int oneHour = std::min(kMaximumPassageWords, policy.at("words").get<int>() * factor);
+    // An hour or less needs the one-hour passage; any longer request needs a fixed multiple of it.
+    if (minutes <= 60) return oneHour;
+    return std::min(kMaximumPassageWords, oneHour * kLongAccessPassageMultiplier);
 }
 Json Workspace::Challenge(const Json& command, int words, int64_t now, const std::string& title, const std::string& detail) {
     static constexpr const char* vocabulary[]{"river", "attention", "quiet", "return", "choice", "ground", "breathe", "time", "steady", "notice", "space", "patient", "present", "enough", "kind", "begin"};
@@ -324,8 +332,9 @@ Json Workspace::ApplyChallenge(const Json& command, int64_t now) {
     } else if (type == "requestTemporaryAccess") {
         const auto groupID = action.at("groupID").get<std::string>(); const auto& group = Group(groupID);
         Require(group.at("temporaryPolicy").at("allowed").get<bool>(), "Temporary access is no longer allowed.");
-        Require(PassageWords(group, now) == challenge.at("words"), "Passage length changed. Request a new passage.");
-        const int minutes = action.at("minutes"); const int wait = WaitMinutes(group.at("temporaryPolicy"));
+        const int minutes = action.at("minutes");
+        Require(PassageWords(group, now, minutes) == challenge.at("words"), "Passage length changed. Request a new passage.");
+        const int wait = WaitMinutes(group.at("temporaryPolicy"));
         const auto existing = next["pauses"].value(groupID, Json::object()); const bool continuing = PauseLive(document_, groupID, now);
         // Time passes while typing: re-check that the wait would not leave a gap after the scheduled access.
         const int64_t previous = PauseUntil(document_, groupID), opening = now + static_cast<int64_t>(wait) * 60;
@@ -403,7 +412,7 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
             std::string detail;
             if (wait > 0) detail = live ? "These " + Minutes(minutes) + " extend access already scheduled to end at " + ISOTime(scheduled) + "."
                 : "Access opens " + Minutes(wait) + " after you finish the passage, then lasts " + Minutes(minutes) + ".";
-            return Challenge(action, PassageWords(group, now), now, "Temporary access: " + group.at("name").get<std::string>(), detail);
+            return Challenge(action, PassageWords(group, now, minutes), now, "Temporary access: " + group.at("name").get<std::string>(), detail);
         } else if (type == "requestGroupUnlock") {
             const auto& group = Group(Text(command.at("groupID")));
             if (Unlocked(group, now)) reply["message"] = "This group is already unlocked. Reopen it to edit.";
@@ -458,6 +467,7 @@ Json Workspace::Snapshot(int64_t now, int weekday, int minute) const {
                 {"headline", "Access opens at " + ISOTime(opensAt) + " \xC2\xB7 blocking until then"}};
         }
         g["canEdit"] = Unlocked(g, now);
+        // The one-hour passage; longer durations need twice it (the UI multiplies).
         g["temporaryPassageWords"] = PassageWords(g, now);
         groups.push_back(std::move(g));
     }

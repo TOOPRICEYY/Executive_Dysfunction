@@ -95,3 +95,74 @@ test("a waiting group reads as blocking, never as allowed", () => {
   const idle = { ...g, id: "idle", name: "A idle", now: { state: "idle" as const, headline: "No blocks" } };
   assert.equal(byNow([idle, g], (x) => x.now!)[0].id, g.id);
 });
+
+import {
+  fallbackDurations,
+  offeredDurations,
+  passageLengthText,
+  passageWordsFor,
+  longAccessPassageMultiplier,
+} from "../src/temporary-passage.ts";
+import { shortMinutes } from "../src/presentation.ts";
+
+test("an older host without durations offers up to 8 hours within the maximum", () => {
+  assert.deepEqual(fallbackDurations, [1, 5, 10, 30, 60, 120, 240, 480]);
+  const policy = previewSnapshot().groups[0].temporaryPolicy;
+  delete policy.durations;
+  policy.maximumMinutes = 60;
+  assert.deepEqual(offeredDurations(policy), [1, 5, 10, 30, 60]);
+  policy.maximumMinutes = 240;
+  assert.deepEqual(offeredDurations(policy), [1, 5, 10, 30, 60, 120, 240]);
+  policy.maximumMinutes = 1440;
+  assert.deepEqual(offeredDurations(policy), fallbackDurations);
+  // The host's own list wins, even when it is shorter than the maximum.
+  policy.durations = [10, 120];
+  assert.deepEqual(offeredDurations(policy), [10, 120]);
+});
+
+test("any request longer than an hour needs twice the one-hour passage, capped", () => {
+  assert.equal(passageWordsFor(1, 40), 40);
+  assert.equal(passageWordsFor(60, 40), 40);
+  assert.equal(passageWordsFor(61, 40), 80);
+  assert.equal(passageWordsFor(120, 40), 80);
+  assert.equal(passageWordsFor(240, 40), 80);
+  assert.equal(passageWordsFor(480, 40), 80);
+  assert.equal(longAccessPassageMultiplier, 2);
+  assert.equal(passageWordsFor(120, 19200), 38400);
+  assert.equal(passageWordsFor(480, 20000), 38400, "never above the cap");
+  assert.equal(passageWordsFor(60, 5000), 5000);
+});
+
+test("durations read as hours and the dialog says the passage for each", () => {
+  assert.equal(minutesText(120), "2 hours");
+  assert.equal(minutesText(240), "4 hours");
+  assert.equal(minutesText(480), "8 hours");
+  assert.equal(minutesText(30), "30 minutes");
+  assert.equal(shortMinutes(120), "2 h");
+  assert.equal(shortMinutes(240), "4 h");
+  assert.equal(shortMinutes(480), "8 h");
+  const group = previewSnapshot().groups[0];
+  group.temporaryPolicy.words = 40;
+  group.temporaryPassageWords = 40;
+  assert.equal(passageLengthText(group, 480), "8 hours needs an 80-word passage.");
+  assert.equal(passageLengthText(group, 30), "30 minutes needs a 40-word passage.");
+  assert.match(temporaryPassageDescription(group, 480), /One-hour requirement: 40 words/);
+  assert.match(temporaryPassageDescription(group, 60), /Current requirement: 40 words/);
+  delete group.temporaryPassageWords;
+  assert.equal(
+    passageLengthText(group, 120),
+    "2 hours needs a passage of at least 80 words.",
+  );
+});
+
+test("the passage line reads aloud correctly", () => {
+  const group = previewSnapshot().groups[0];
+  group.temporaryPassageWords = 40;
+  assert.equal(passageLengthText(group, 120), "2 hours needs an 80-word passage.");
+  group.temporaryPassageWords = 20000;
+  assert.equal(passageLengthText(group, 480), "8 hours needs a 38400-word passage.");
+  group.temporaryPassageWords = 4000;
+  assert.equal(passageLengthText(group, 240), "4 hours needs an 8000-word passage.");
+  group.temporaryPassageWords = 110;
+  assert.equal(passageLengthText(group, 60), "1 hour needs a 110-word passage.");
+});

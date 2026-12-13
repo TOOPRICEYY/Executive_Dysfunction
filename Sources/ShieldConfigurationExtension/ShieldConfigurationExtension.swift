@@ -63,7 +63,7 @@ final class ShieldConfigurationExtension: ShieldConfigurationDataSource {
                 primaryButtonLabel: .init(text: "Close", color: .white),
                 primaryButtonBackgroundColor: .systemIndigo,
                 secondaryButtonLabel: .init(text: "Temporarily Disable Filter", color: .white),
-                secondaryButtonSubmenuItems: ["10 minutes", "30 minutes", "60 minutes"]
+                secondaryButtonSubmenuItems: TemporaryAccessDuration.shieldSubmenuOptions.map(\.title)
             )
         }
 

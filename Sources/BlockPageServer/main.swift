@@ -149,18 +149,24 @@ private func page(host: String, now: Date = Date()) -> String {
     let options = BlockPageRuleMatcher.eligibleRules(
         host: host,
         among: status?.blockPageRules ?? []
-    ).compactMap { rule -> BlockPageTemporaryPauseOption? in
-        guard case let .success(challenge) = challengeStore.issue(
-            host: host,
-            rule: rule,
-            policyRevision: status?.revision ?? 0,
-            at: now
-        ) else { return nil }
+    ).flatMap { rule -> [BlockPageTemporaryPauseOption] in
         let offered = BlockPagePauseDuration.offeredSeconds(
             maximumMinutes: rule.maximumTemporaryAccessMinutes,
-            sessionStartedAt: pauseStore.openSessionStart(for: rule.id, at: now), at: now)
-        guard !offered.isEmpty else { return nil }
-        return BlockPageTemporaryPauseOption(rule: rule, challenge: challenge, offeredSeconds: offered)
+            sessionStartedAt: pauseStore.openSessionStart(for: rule.id, at: now),
+            longestMinutes: rule.longestPauseMinutes, at: now)
+        // An hour or less shares one passage; longer pauses share a second,
+        // longer one. Each challenge redeems only its own side of the hour.
+        return [false, true].compactMap { long -> BlockPageTemporaryPauseOption? in
+            let seconds = offered.filter { BlockPagePauseDuration.isLong($0) == long }
+            guard !seconds.isEmpty, case let .success(challenge) = challengeStore.issue(
+                host: host,
+                rule: rule,
+                policyRevision: status?.revision ?? 0,
+                long: long,
+                at: now
+            ) else { return nil }
+            return BlockPageTemporaryPauseOption(rule: rule, challenge: challenge, offeredSeconds: seconds)
+        }
     }
     return BlockPageRenderer.html(
         host: host,
@@ -228,7 +234,8 @@ private func response(to request: BlockPageHTTPRequest, now: Date = Date()) -> D
     // grant made while one is open continues its session.
     if let currentRule,
        !BlockPagePauseDuration.offeredSeconds(maximumMinutes: currentRule.maximumTemporaryAccessMinutes,
-            sessionStartedAt: pauseStore.openSessionStart(for: ruleID, at: now), at: now).contains(durationSeconds) {
+            sessionStartedAt: pauseStore.openSessionStart(for: ruleID, at: now),
+            longestMinutes: currentRule.longestPauseMinutes, at: now).contains(durationSeconds) {
         return requestError(status: 409, reason: "Conflict",
             message: "This group allows at most \(currentRule.maximumTemporaryAccessMinutes ?? 0) minutes of access in a row. No exception was made.")
     }
@@ -269,7 +276,7 @@ private func response(to request: BlockPageHTTPRequest, now: Date = Date()) -> D
         let reason = error == .rateLimited ? "Too Many Requests" : "Forbidden"
         let message: String = switch error {
         case .passageMismatch: "The typed passage did not match. No exception was made."
-        case .unsupportedDuration: "Only 10, 30, or 60 minutes can be selected."
+        case .unsupportedDuration: "That duration cannot be chosen with this passage. Reload the block page and use the form for that duration."
         case .expired: "That confirmation passage expired. Reload the block page for a new one."
         case .rateLimited: "Too many incorrect attempts were received. Wait a minute, then reload the page."
         case .policyChanged: "The rule changed after this page loaded. Reload it before trying again."

@@ -223,6 +223,64 @@ extension MacTemporaryPauseStoreTests {
         }
     }
 
+    // MARK: - Longer than an hour
+
+    func testLongDurationsAreOfferedOnlyWithinTheMaximumAndRemainingBudget() {
+        let now = Date()
+        var subject = rule(maximumHours: 8)
+        subject.lockdown.maximumTemporaryAccessMinutes = 480
+        XCTAssertEqual(MacTemporaryPauseStore.availableDurations(for: subject, at: now, defaults: defaults).map(\.minutes),
+                       [1, 5, 10, 30, 60, 120, 240, 480])
+        // Five hours already held on another device leaves three.
+        XCTAssertEqual(MacTemporaryPauseStore.availableDurations(for: subject, at: now, defaults: defaults,
+                                                                 otherDeviceMinutes: 300).map(\.minutes),
+                       [1, 5, 10, 30, 60, 120])
+
+        var twoHours = subject
+        twoHours.lockdown.maximumTemporaryAccessMinutes = 120
+        XCTAssertEqual(MacTemporaryPauseStore.availableDurations(for: twoHours, at: now, defaults: defaults).map(\.minutes),
+                       [1, 5, 10, 30, 60, 120])
+        XCTAssertEqual(MacTemporaryPauseStore.grant(.fourHours, for: twoHours, at: now, defaults: defaults),
+                       .failure(.exceedsSessionMaximum(maximumMinutes: 120)))
+
+        guard case let .success(pause) = MacTemporaryPauseStore.grant(.fourHours, for: subject, at: now, defaults: defaults) else {
+            return XCTFail("Four hours must fit an eight-hour maximum")
+        }
+        XCTAssertEqual(pause.expiresAt.timeIntervalSince(now), 4 * 3_600, accuracy: 1)
+        XCTAssertEqual(pause.grantCount, 1, "One request is one grant, however long")
+        XCTAssertEqual(MacTemporaryPauseStore.availableDurations(for: subject, at: now, defaults: defaults).map(\.minutes),
+                       [1, 5, 10, 30, 60, 120, 240])
+    }
+
+    func testLongPauseNeedsTwiceTheOneHourPassageIncludingGrowth() {
+        let now = Date()
+        var subject = rule(maximumHours: 8, passageWordCount: 40)
+        subject.lockdown.maximumTemporaryAccessMinutes = 480
+        for duration in [TemporaryAccessDuration.tenMinutes, .sixtyMinutes] {
+            XCTAssertEqual(MacTemporaryPauseStore.passageWordCount(for: subject, duration: duration, at: now, defaults: defaults), 40)
+        }
+        for duration in [TemporaryAccessDuration.twoHours, .fourHours, .eightHours] {
+            XCTAssertEqual(MacTemporaryPauseStore.passageWordCount(for: subject, duration: duration, at: now, defaults: defaults), 80)
+        }
+        // The session doubling applies first, then the long multiple.
+        _ = MacTemporaryPauseStore.grant(.thirtyMinutes, for: subject, at: now, defaults: defaults)
+        XCTAssertEqual(MacTemporaryPauseStore.passageWordCount(for: subject, duration: .sixtyMinutes, at: now, defaults: defaults), 80)
+        XCTAssertEqual(MacTemporaryPauseStore.passageWordCount(for: subject, duration: .fourHours, at: now, defaults: defaults), 160)
+
+        // Backoff growth too.
+        var backoff = rule(maximumHours: 8, passageWordCount: 30)
+        backoff.lockdown.temporaryAllowanceResetDays = 2
+        XCTAssertEqual(MacTemporaryPauseStore.passageWordCount(for: backoff, duration: .twoHours, at: now, defaults: defaults,
+                                                               otherDeviceGrants: 2), 30 * 3 * 2)
+    }
+
+    func testLongPassageIsCappedAtTheMaximumPassageLength() {
+        XCTAssertEqual(TimeAllowancePolicy.passageWordCount(oneHour: 19_200, for: .twoHours), 38_400)
+        XCTAssertEqual(TimeAllowancePolicy.passageWordCount(oneHour: 30_000, for: .eightHours), 38_400)
+        XCTAssertEqual(TimeAllowancePolicy.passageWordCount(oneHour: 38_400, for: .fourHours), 38_400)
+        XCTAssertEqual(TimeAllowancePolicy.passageWordCount(oneHour: 38_400, for: .sixtyMinutes), 38_400)
+    }
+
     // MARK: - Access delay
 
     private func waitedRule(_ wait: Int) -> DesktopEnforcementRule {

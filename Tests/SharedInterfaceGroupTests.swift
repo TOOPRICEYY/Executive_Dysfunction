@@ -165,7 +165,7 @@ final class SharedInterfaceGroupTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let all = TemporaryAccessDuration.allCases
         let free = SharedInterfaceTemporaryOffer.accepted(base: all, existing: nil, waitMinutes: 0, lockdownUntil: nil, now: now)
-        XCTAssertEqual(free.minutes, [1, 5, 10, 30, 60])
+        XCTAssertEqual(free.minutes, [1, 5, 10, 30, 60, 120, 240, 480])
         XCTAssertNil(free.reason)
 
         // Live access ending in 5 minutes, with a 10-minute wait: any new grant
