@@ -276,6 +276,224 @@ void LongDurationTests() {
         Check(w.document().at("pauses").at("test").at("until") == t + 120 * 60, "capped passage still grants");
     }
 }
+const std::string kExplanation = "Checking the class schedule online";
+Json UseHallPass(Workspace& w, const Json& groupIDs, const Json& minutes, const std::string& reason, int64_t now) {
+    return Run(w, {{"type", "useHallPass"}, {"groupIDs", groupIDs}, {"minutes", minutes}, {"reason", reason}}, now);
+}
+Json SetPerWeek(Workspace& w, const Json& value, int64_t now) { return Run(w, {{"type", "setHallPassesPerWeek"}, {"value", value}}, now); }
+Json HallPassOf(const Workspace& w, int64_t now) { return w.Snapshot(now, 2, 600).at("hallPass"); }
+Json OtherGroup(const std::string& id, const std::string& path) { auto g = Group(); g["id"] = id; g["name"] = id + " apps"; g["applications"] = Json::array({path}); return g; }
+void HallPassTests() {
+    const int64_t t = 9000000, week = 7 * 86400; const Json test = Json::array({"test"});
+    // Defaults: two a week, every group allowed and eligible, nothing stored until a pass is used.
+    {
+        Fixture f(0, t); const auto s = f.w.Snapshot(t, 2, 600);
+        bool advertised = false; for (const auto& c : s.at("capabilities")) advertised = advertised || c == "hallPass";
+        const auto& h = s.at("hallPass"); const auto& g = s.at("groups")[0];
+        Check(advertised, "hallPass capability advertised");
+        Check(h.at("perWeek") == 2 && h.at("left") == 2 && h.at("durations") == Json::array({30, 60, 120, 240, 480}) && h.at("minimumReason") == 20, "two hall passes a week by default");
+        Check(!h.contains("nextBackAt") && !h.contains("pendingPerWeek") && !h.contains("unavailableReason") && !h.contains("active"), "nothing pending or running by default");
+        Check(g.at("hallPassAllowed") == true && g.at("hallPassEligible").at("ok") == true && !g.at("hallPassEligible").contains("reason")
+            && !g.contains("hallPassUntil"), "groups allow hall passes by default");
+        Check(!f.disk.contains("hallPassUses") && !f.disk.contains("hallPassActive") && !f.disk.contains("hallPassesPerWeek"), "nothing stored before a hall pass is used");
+    }
+    // Using a pass: no passage, no wait; counted, recorded, and the group stops blocking until the end.
+    {
+        Fixture f(0, t); Check(Blocked(f.w, t), "blocking before the hall pass");
+        const auto reply = UseHallPass(f.w, test, 60, kExplanation, t);
+        Check(reply.at("message").get<std::string>() == "Hall pass started on this device until " + ISOTime(t + 3600) + ". Blocking resumes then.", "hall pass reply names its end");
+        const auto& h = reply.at("snapshot").at("hallPass"); const auto& active = h.at("active");
+        Check(h.at("left") == 1 && h.at("nextBackAt").get<std::string>() == ISOTime(t + week), "using a pass leaves one");
+        Check(active.at("groupIDs") == test && active.at("startedAt").get<std::string>() == ISOTime(t) && active.at("endsAt").get<std::string>() == ISOTime(t + 3600)
+            && active.at("reason").get<std::string>() == kExplanation, "running pass reported");
+        Check(h.at("unavailableReason").get<std::string>() == "A hall pass is running. End it to use another.", "running pass blocks another");
+        const auto g = Snap(f.w, t);
+        Check(g.at("status") == "suspended" && g.at("hallPassUntil").get<std::string>() == ISOTime(t + 3600) && g.at("now").at("state") == "paused"
+            && g.at("now").at("headline").get<std::string>() == "Hall pass until " + ISOTime(t + 3600), "group paused by the hall pass");
+        Check(!Blocked(f.w, t) && !Blocked(f.w, t + 3599) && Blocked(f.w, t + 3600), "hall pass lifts blocking until its end");
+        Check(Snap(f.w, t + 3600).at("status") == "blocking" && !Snap(f.w, t + 3600).contains("hallPassUntil") && !HallPassOf(f.w, t + 3600).contains("active"), "blocking again after the pass");
+        const auto& history = f.disk.at("history");
+        Check(history.size() == 1 && history[0].at("reason") == "hallPass" && history[0].at("explanation").get<std::string>() == kExplanation
+            && history[0].at("groupID") == "test" && history[0].at("groupName") == "Test apps"
+            && history[0].at("startedAt").get<std::string>() == ISOTime(t) && history[0].at("endsAt").get<std::string>() == ISOTime(t + 3600), "hall pass recorded in bypass history");
+        Check(f.disk.at("hallPassUses") == Json::array({t}) && f.disk.at("hallPassActive").at("endsAt") == t + 3600
+            && f.disk.at("pauses").empty() && f.disk.at("backoff").empty(), "hall pass stored without touching temporary access");
+        Check(Snap(f.w, t).at("temporaryPolicy").at("durations") == Json::array({10, 30, 60}), "temporary-access budget untouched");
+    }
+    // The explanation: at least 20 code points after trimming, each multi-byte character counted once.
+    {
+        Fixture f(0, t); const std::string nineteen(19, 'a'), twenty(20, 'a');
+        Check(RejectsWith([&]{ UseHallPass(f.w, test, 30, nineteen, t); }, "at least 20 characters"), "19 characters refused");
+        Check(RejectsWith([&]{ UseHallPass(f.w, test, 30, "  \t" + nineteen + " \n", t); }, "at least 20 characters"), "padding around 19 characters refused");
+        std::string accented; for (int i = 0; i < 19; ++i) accented += "\xC3\xA9";                // 19 code points, 38 bytes
+        Check(RejectsWith([&]{ UseHallPass(f.w, test, 30, accented, t); }, "at least 20 characters"), "multi-byte characters count once each");
+        Check(RejectsWith([&]{ UseHallPass(f.w, test, 30, std::string(1001, 'a'), t); }, "1000 characters"), "overlong explanation refused");
+        Check(!f.disk.contains("hallPassUses"), "refused explanations use no pass");
+        const auto emoji = accented + "\xF0\x9F\x99\x82";                                           // plus one four-byte character: 20 code points
+        UseHallPass(f.w, test, 30, emoji, t);
+        Check(f.disk.at("hallPassActive").at("reason").get<std::string>() == emoji, "20 multi-byte characters accepted");
+        Run(f.w, {{"type", "endHallPass"}}, t + 60);
+        UseHallPass(f.w, test, 30, " \n" + twenty + "\xC2\xA0 ", t + 120);
+        Check(f.disk.at("hallPassActive").at("reason").get<std::string>() == twenty && f.disk.at("history").back().at("explanation").get<std::string>() == twenty,
+            "20 characters accepted and stored trimmed");
+    }
+    // Durations: one of 30, 60, 120, 240 or 480 minutes; one pass at a time.
+    {
+        Fixture f(0, t);
+        for (const Json& bad : {Json(45), Json(600), Json(10), Json(0), Json(-30), Json(30.5), Json("30")})
+            Check(RejectsWith([&]{ UseHallPass(f.w, test, bad, kExplanation, t); }, "Choose 30 minutes"), "unlisted hall pass duration refused");
+        UseHallPass(f.w, test, 480, kExplanation, t);
+        Check(f.disk.at("hallPassActive").at("endsAt") == t + 480 * 60 && !Blocked(f.w, t + 480 * 60 - 1) && Blocked(f.w, t + 480 * 60), "eight-hour hall pass accepted");
+        Check(RejectsWith([&]{ UseHallPass(f.w, test, 30, kExplanation, t + 60); }, "A hall pass is running"), "one hall pass at a time");
+        Check(f.disk.at("hallPassUses").size() == 1 && f.disk.at("history").size() == 1, "refused second pass changes nothing");
+    }
+    // Groups: a non-empty list of distinct existing groups; groups outside the pass keep blocking.
+    {
+        Fixture f(0, t); Run(f.w, {{"type", "saveGroup"}, {"group", OtherGroup("other", "C:\\Apps\\other.exe")}}, t);
+        Check(f.w.ActiveApplications(t, 2, 600).size() == 2, "two groups blocking");
+        Check(RejectsWith([&]{ UseHallPass(f.w, Json::array(), 30, kExplanation, t); }, "Choose at least one"), "empty group list refused");
+        Check(RejectsWith([&]{ UseHallPass(f.w, Json("test"), 30, kExplanation, t); }, "Choose at least one"), "group list must be a list");
+        Check(RejectsWith([&]{ UseHallPass(f.w, Json::array({"test", "test"}), 30, kExplanation, t); }, "chosen once"), "duplicate group refused");
+        Check(RejectsWith([&]{ UseHallPass(f.w, Json::array({"test", "missing"}), 30, kExplanation, t); }, "no longer exists"), "unknown group refused");
+        Check(RejectsWith([&]{ Run(f.w, {{"type", "useHallPass"}, {"revision", "1"}, {"groupIDs", test}, {"minutes", 30}, {"reason", kExplanation}}, t); }, "Settings changed"), "stale revision refused");
+        Check(!f.disk.contains("hallPassUses"), "refused requests use no pass");
+        UseHallPass(f.w, test, 30, kExplanation, t);
+        Check(f.w.ActiveApplications(t, 2, 600) == std::vector<std::string>{"c:\\apps\\other.exe"}, "groups outside the pass keep blocking");
+        const auto s = f.w.Snapshot(t, 2, 600);
+        Check(s.at("groups")[1].at("status") == "blocking" && !s.at("groups")[1].contains("hallPassUntil"), "group outside the pass reported blocking");
+    }
+    // Ending early restores blocking, keeps the use counted and ends the bypass entries.
+    {
+        Fixture f(0, t); UseHallPass(f.w, test, 120, kExplanation, t);
+        const auto reply = Run(f.w, {{"type", "endHallPass"}}, t + 600);
+        Check(reply.at("message").get<std::string>() == "Hall pass ended. Blocking applies again; the pass is not given back.", "end reply");
+        Check(Blocked(f.w, t + 600) && Snap(f.w, t + 600).at("status") == "blocking" && !Snap(f.w, t + 600).contains("hallPassUntil"), "ending the hall pass restores blocking");
+        Check(!f.disk.contains("hallPassActive") && f.disk.at("hallPassUses") == Json::array({t}) && reply.at("snapshot").at("hallPass").at("left") == 1
+            && !reply.at("snapshot").at("hallPass").contains("active"), "ending early does not give the pass back");
+        Check(f.disk.at("history")[0].at("endsAt").get<std::string>() == ISOTime(t + 600), "bypass entry ends when the pass is ended");
+        const auto revision = f.disk.at("revision");
+        Check(Run(f.w, {{"type", "endHallPass"}}, t + 700).at("message") == "No hall pass is running." && f.disk.at("revision") == revision, "ending with none running changes nothing");
+    }
+    // A used pass comes back exactly 7 days after its use, not a second before.
+    {
+        Fixture f(0, t);
+        UseHallPass(f.w, test, 30, kExplanation, t); Run(f.w, {{"type", "endHallPass"}}, t + 60);
+        UseHallPass(f.w, test, 30, kExplanation, t + 3600);
+        auto h = HallPassOf(f.w, t + 7200);
+        Check(h.at("left") == 0 && h.at("nextBackAt").get<std::string>() == ISOTime(t + week)
+            && h.at("unavailableReason").get<std::string>() == "No hall passes left. The next one comes back " + ISOTime(t + week) + ".", "none left until the first comes back");
+        Check(RejectsWith([&]{ UseHallPass(f.w, test, 30, kExplanation, t + week - 1); }, "No hall passes left"), "a pass is not back one second early");
+        Check(HallPassOf(f.w, t + week - 1).at("left") == 0, "none left one second before seven days");
+        h = HallPassOf(f.w, t + week);
+        Check(h.at("left") == 1 && h.at("nextBackAt").get<std::string>() == ISOTime(t + 3600 + week), "first pass back exactly seven days after its use");
+        h = HallPassOf(f.w, t + 3600 + week);
+        Check(h.at("left") == 2 && !h.contains("nextBackAt"), "both back after seven days");
+        UseHallPass(f.w, test, 30, kExplanation, t + week);
+        Check(f.disk.at("hallPassUses") == Json::array({t + 3600, t + week}), "lapsed uses dropped when saving");
+    }
+    // Per week: lowering applies at once; a raise waits 7 days; cancel drops it; 0 to 7 only.
+    {
+        Fixture f(0, t);
+        for (const Json& bad : {Json(8), Json(-1), Json(2.5), Json("3")})
+            Check(RejectsWith([&]{ SetPerWeek(f.w, bad, t); }, "0 to 7"), "invalid per-week value refused");
+        SetPerWeek(f.w, 1, t);
+        Check(f.disk.at("hallPassesPerWeek") == 1 && !f.disk.contains("hallPassesPerWeekPending") && HallPassOf(f.w, t).at("perWeek") == 1
+            && HallPassOf(f.w, t).at("left") == 1, "lowering applies at once");
+        SetPerWeek(f.w, 4, t + 100);
+        auto h = HallPassOf(f.w, t + 100);
+        Check(h.at("perWeek") == 1 && h.at("pendingPerWeek").at("value") == 4
+            && h.at("pendingPerWeek").at("effectiveAt").get<std::string>() == ISOTime(t + 100 + week), "raise waits seven days");
+        SetPerWeek(f.w, 4, t + 200);
+        Check(f.disk.at("hallPassesPerWeekPending").at("effectiveAt") == t + 100 + week, "repeating a waiting raise keeps its date");
+        SetPerWeek(f.w, 5, t + 300);
+        Check(f.disk.at("hallPassesPerWeekPending").at("value") == 5 && f.disk.at("hallPassesPerWeekPending").at("effectiveAt") == t + 300 + week,
+            "a new raise replaces the old and starts over");
+        Check(HallPassOf(f.w, t + 300 + week - 1).at("perWeek") == 1, "raise not in force a second early");
+        h = HallPassOf(f.w, t + 300 + week);
+        Check(h.at("perWeek") == 5 && h.at("left") == 5 && !h.contains("pendingPerWeek"), "raise in force after seven days");
+        UseHallPass(f.w, test, 30, kExplanation, t + 300 + week);
+        Check(f.disk.at("hallPassesPerWeek") == 5 && !f.disk.contains("hallPassesPerWeekPending"), "raise saved into the setting on the next commit");
+        const int64_t later = t + 300 + week + 3600;
+        SetPerWeek(f.w, 7, later);
+        Check(f.disk.contains("hallPassesPerWeekPending"), "second raise waiting");
+        Run(f.w, {{"type", "cancelHallPassChange"}}, later + 60);
+        h = HallPassOf(f.w, later + week);
+        Check(!f.disk.contains("hallPassesPerWeekPending") && h.at("perWeek") == 5 && !h.contains("pendingPerWeek"), "cancel drops the waiting raise");
+        Check(Run(f.w, {{"type", "cancelHallPassChange"}}, later + 120).at("message") == "No hall pass change is waiting.", "cancel with nothing waiting is not an error");
+        SetPerWeek(f.w, 7, later + 180); SetPerWeek(f.w, 3, later + 240);
+        Check(f.disk.at("hallPassesPerWeek") == 3 && !f.disk.contains("hallPassesPerWeekPending"), "lowering replaces a waiting raise");
+        SetPerWeek(f.w, 0, later + 300);
+        h = HallPassOf(f.w, later + 300);
+        Check(h.at("perWeek") == 0 && h.at("left") == 0 && !h.contains("nextBackAt") && h.at("unavailableReason") == "Hall passes are set to 0 per week.", "zero per week");
+        Check(RejectsWith([&]{ UseHallPass(f.w, test, 30, kExplanation, later + 300); }, "set to 0 per week"), "no pass at zero per week");
+    }
+    // After lowering below the uses still counting, nextBackAt is the use whose lapse frees one.
+    {
+        Fixture f(0, t);
+        UseHallPass(f.w, test, 30, kExplanation, t); Run(f.w, {{"type", "endHallPass"}}, t + 10);
+        UseHallPass(f.w, test, 30, kExplanation, t + 100); Run(f.w, {{"type", "endHallPass"}}, t + 110);
+        SetPerWeek(f.w, 1, t + 200);
+        Check(HallPassOf(f.w, t + 200).at("left") == 0 && HallPassOf(f.w, t + 200).at("nextBackAt").get<std::string>() == ISOTime(t + 100 + week),
+            "after lowering, a pass comes back when the newer use lapses");
+        Check(HallPassOf(f.w, t + week).at("left") == 0 && HallPassOf(f.w, t + 100 + week).at("left") == 1, "lowered allowance returns on time");
+    }
+    // Eligibility: off groups and groups with the setting off are refused; an ineligible group in the pass keeps blocking.
+    // (Windows has no lockdowns or Retreats, so those reasons cannot arise here.)
+    {
+        Fixture f(0, t);
+        auto noPass = OtherGroup("noPass", "C:\\Apps\\other.exe"); noPass["hallPassAllowed"] = false;
+        auto off = OtherGroup("off", "C:\\Apps\\third.exe"); off["enabled"] = false;
+        Run(f.w, {{"type", "saveGroup"}, {"group", noPass}}, t); Run(f.w, {{"type", "saveGroup"}, {"group", off}}, t);
+        Check(f.disk.at("groups")[1].at("hallPassAllowed") == false && !f.disk.at("groups")[0].contains("hallPassAllowed"), "setting stored only when sent");
+        const auto s = f.w.Snapshot(t, 2, 600);
+        Check(s.at("groups")[1].at("hallPassAllowed") == false && s.at("groups")[1].at("hallPassEligible").at("ok") == false
+            && s.at("groups")[1].at("hallPassEligible").at("reason") == "Hall passes are turned off for this group.", "setting off reported");
+        Check(s.at("groups")[2].at("hallPassEligible").at("ok") == false && s.at("groups")[2].at("hallPassEligible").at("reason") == "This group is off.", "disabled group reported");
+        Check(RejectsWith([&]{ UseHallPass(f.w, Json::array({"test", "noPass"}), 30, kExplanation, t); }, "noPass apps: Hall passes are turned off for this group."), "group with hall passes off refused");
+        Check(RejectsWith([&]{ UseHallPass(f.w, Json::array({"off"}), 30, kExplanation, t); }, "This group is off."), "disabled group refused");
+        Check(!f.disk.contains("hallPassUses"), "refused groups use no pass");
+        for (const Json& bad : {Json("no"), Json(1), Json(nullptr)}) {
+            auto g = OtherGroup("bad", "C:\\Apps\\bad.exe"); g["hallPassAllowed"] = bad;
+            Reject([&]{ Run(f.w, {{"type", "saveGroup"}, {"group", g}}, t); }, "invalid hall pass setting rejected");
+        }
+        UseHallPass(f.w, test, 60, kExplanation, t);
+        Check(f.w.ActiveApplications(t, 2, 600) == std::vector<std::string>{"c:\\apps\\other.exe"}, "pass lifts only its group");
+        auto stricter = WaitGroup(0); stricter["hallPassAllowed"] = false;
+        Run(f.w, {{"type", "saveGroup"}, {"group", stricter}}, t + 60);
+        Check(f.w.ActiveApplications(t + 60, 2, 600).size() == 2 && Snap(f.w, t + 60).at("status") == "blocking" && !Snap(f.w, t + 60).contains("hallPassUntil"),
+            "an ineligible group in the pass keeps blocking");
+        Check(RejectsWith([&]{ Run(f.w, {{"type", "saveGroup"}, {"group", WaitGroup(0)}}, t + 120); }, "Unlock this group"), "turning hall passes back on needs the unlock");
+    }
+    // The setting is part of the group's lock.
+    {
+        auto noPass = Group(); noPass["hallPassAllowed"] = false; auto onPass = Group(); onPass["hallPassAllowed"] = true;
+        Check(!Workspace::SameOrStricter(noPass, Group()) && !Workspace::SameOrStricter(noPass, onPass), "turning hall passes on loosens");
+        Check(Workspace::SameOrStricter(Group(), noPass) && Workspace::SameOrStricter(onPass, noPass) && Workspace::SameOrStricter(noPass, noPass)
+            && Workspace::SameOrStricter(Group(), onPass), "turning hall passes off is stricter");
+    }
+    // Saved state: a pass never lasts past eight hours after it started; an ended one is cleared on the next commit.
+    {
+        Json saved = Workspace::Empty(); saved["enabled"] = true; saved["groups"].push_back(Group());
+        saved["hallPassUses"] = Json::array({t});
+        saved["hallPassActive"] = {{"groupIDs", test}, {"startedAt", t}, {"endsAt", t + 24 * 3600}, {"reason", kExplanation}};
+        Json disk; Workspace w(saved, [&](const Json& value){ disk = value; });
+        Check(!Blocked(w, t + 480 * 60 - 1) && Blocked(w, t + 480 * 60), "a saved pass never lasts past eight hours");
+        Check(HallPassOf(w, t + 60).at("active").at("endsAt").get<std::string>() == ISOTime(t + 480 * 60)
+            && Snap(w, t + 60).at("hallPassUntil").get<std::string>() == ISOTime(t + 480 * 60), "capped end reported");
+        Check(!HallPassOf(w, t + 480 * 60).contains("active") && Snap(w, t + 480 * 60).at("status") == "blocking", "an expired pass is ignored");
+        SetPerWeek(w, 2, t + 480 * 60);
+        Check(!disk.contains("hallPassActive") && disk.at("hallPassUses") == Json::array({t}), "an expired pass is cleared on the next commit");
+        // Device-local state survives a restart; damaged saved state is refused like any other.
+        Workspace restored(disk, [](auto&){});
+        Check(HallPassOf(restored, t + 480 * 60).at("left") == 1, "uses survive a restart");
+        auto damaged = [&](const char* key, const Json& value) {
+            Json doc = disk; doc[key] = value;
+            Reject([&]{ Workspace broken(doc, [](auto&){}); }, "damaged hall pass state refused");
+        };
+        damaged("hallPassesPerWeek", 8); damaged("hallPassesPerWeekPending", Json{{"value", 3}}); damaged("hallPassUses", Json::array({"soon"}));
+        damaged("hallPassActive", Json{{"groupIDs", Json::array()}, {"startedAt", t}, {"endsAt", t + 60}, {"reason", "x"}});
+    }
+}
 int main() {
     try {
         int64_t now = 1000000; Json disk = Workspace::Empty(); bool failSave = false;
@@ -344,6 +562,7 @@ int main() {
         ContractTests();
         CheckpointTests();
         LongDurationTests();
+        HallPassTests();
         std::cout << checks << " workspace checks passed\n";
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }
