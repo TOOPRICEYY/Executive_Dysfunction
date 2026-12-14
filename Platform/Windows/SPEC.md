@@ -109,9 +109,11 @@ bypass history is trimmed oldest-first to about 1 MiB.
   interval differs from what is in force. Each group adds `bonusPeek`
   (`{ok, reason?, minutes, cost}`).
 - Settings: lowering the weekly count, shorter peeks, longer gaps and a
-  longer-lasting bonus peek cost apply at once; anything looser (including a
-  shorter-lasting cost, `peekPending.bonusPenaltyDays`) applies 7 days later
-  and can be cancelled; a mixed request applies its tightening parts at once.
+  longer-lasting bonus peek cost apply at once; a raise of the weekly count
+  applies 7 days later, and any looser peek setting (including a
+  shorter-lasting cost, `peekPending.bonusPenaltyDays`) 4 days later; both can
+  be cancelled, and a change already waiting keeps its recorded `effectiveAt`.
+  A mixed request applies its tightening parts at once.
   `setPeekSettings` takes an optional `bonusPenaltyDays`; absent keeps the
   value currently requested (the waiting one, else the one in force). Turning `hallPassAllowed` back on is a loosening. Neither touches
   temporary-access pauses, budget or backoff, and all of it stays in the local

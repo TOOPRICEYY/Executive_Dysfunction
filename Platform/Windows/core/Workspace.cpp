@@ -258,6 +258,10 @@ constexpr int kHallPassMinimumReason = 20;
 constexpr int kHallPassMaximumReason = 1000;
 // A use counts for exactly 7 days; a raise of the per-week setting waits the same.
 constexpr int64_t kHallPassWindow = 7 * 86400;
+// A loosening of each delayed setting waits its own time: hall passes per week the full 7 days, the peek
+// settings (length, time between, bonus cost duration) 4 days. A change already waiting keeps its recorded date.
+constexpr int64_t kHallPassRaiseDelay = kHallPassWindow;
+constexpr int64_t kPeekLooseningDelay = 4 * 86400;
 constexpr size_t kHallPassUsesLimit = 64;
 constexpr size_t kHallPassGroupsLimit = 256;
 void ValidateHallPassState(const Json& doc) {
@@ -507,7 +511,7 @@ void MigratePeek(Json& doc) {
     if (doc.at("peekActives").empty()) doc.erase("peekActives");
     if (doc.at("peekUses").empty()) doc.erase("peekUses");
 }
-// The length and interval in force at `now`: a loosening applies whole once its 7 days have passed.
+// The length and interval in force at `now`: a loosening applies whole once its 4 days have passed.
 PeekSettings PeekInForce(const Json& doc, int64_t now) {
     const int days = doc.contains("peekBonusPenaltyDays") ? doc.at("peekBonusPenaltyDays").get<int>() : kPeekDefaultBonusPenaltyDays;
     if (doc.contains("peekPending")) {
@@ -1052,7 +1056,7 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
                     + ISOTime(next.at("hallPassesPerWeekPending").at("effectiveAt").get<int64_t>()) + ".";
             } else {
                 // More passes loosens, so it waits 7 days; a newer raise replaces an older one and starts over.
-                const int64_t effectiveAt = now + kHallPassWindow;
+                const int64_t effectiveAt = now + kHallPassRaiseDelay;
                 next["hallPassesPerWeekPending"] = {{"value", value}, {"effectiveAt", effectiveAt}};
                 Commit(std::move(next), now);
                 reply["message"] = "Hall passes rise to " + std::to_string(value) + " per week at " + ISOTime(effectiveAt) + ". Until then "
@@ -1143,8 +1147,8 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
                 reply["message"] = "This peek change already applies at " + ISOTime(next.at("peekPending").at("effectiveAt").get<int64_t>()) + ".";
             } else {
                 // A longer or more frequent peek, or a shorter-lasting cost, loosens, so the whole request waits
-                // 7 days; a newer one starts over. Costs already taken keep their recorded expiry.
-                const int64_t effectiveAt = now + kHallPassWindow;
+                // 4 days; a newer one starts over. Costs already taken keep their recorded expiry.
+                const int64_t effectiveAt = now + kPeekLooseningDelay;
                 next["peekPending"] = {{"minutes", minutes}, {"intervalHours", hours}, {"bonusPenaltyDays", days}, {"effectiveAt", effectiveAt}};
                 reply["message"] = "Peeks of " + PeekDescription(requested) + " apply at " + ISOTime(effectiveAt) + ". Until then: "
                     + PeekDescription(tight) + ".";

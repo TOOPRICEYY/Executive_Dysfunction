@@ -26,6 +26,8 @@ import { daySegments, moment } from "./presentation.ts";
  */
 
 const DAY = 86_400_000;
+/** Peek settings loosen after 4 days; hall passes per week after 7. */
+const PEEK_LOOSENING_DELAY = 4 * DAY;
 const at = (day: Date, minutes: number) =>
   new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, minutes);
 const startOfDay = (d: Date) =>
@@ -598,7 +600,7 @@ class PreviewHallPasses {
 /**
  * Fixture-only peeks for the in-memory preview: each group has its own, one
  * every 8 hours (from when that group's last one started) for 8 minutes; a
- * loosening waits 7 days. Once a group's peek is used, a bonus peek costs
+ * loosening waits 4 days. Once a group's peek is used, a bonus peek costs
  * ceil(length / 5) minutes off every peek for 4 days (the setting). A real
  * host owns all of this.
  */
@@ -798,12 +800,15 @@ class PreviewPeeks {
             bonusPenaltyDays > maxD
           )
             throw new Error("Choose 1 to 14 days.");
-          // Longer applies now; shorter waits 7 days.
+          // Longer applies now; shorter waits 4 days.
           if (bonusPenaltyDays >= this.penaltyDays) {
             this.penaltyDays = bonusPenaltyDays;
             this.pendingDays = null;
           } else
-            this.pendingDays = { value: bonusPenaltyDays, at: now + 7 * DAY };
+            this.pendingDays = {
+              value: bonusPenaltyDays,
+              at: now + PEEK_LOOSENING_DELAY,
+            };
         }
         const [minM, maxM] = peekMinutesRange;
         const [minH, maxH] = peekIntervalHoursRange;
@@ -816,18 +821,18 @@ class PreviewPeeks {
           intervalHours > maxH
         )
           throw new Error("Choose 1 to 30 minutes and 1 to 24 hours.");
-        // Tightening applies now; any loosening waits 7 days.
+        // Tightening applies now; any loosening waits 4 days.
         const looser =
           minutes > this.minutes || intervalHours < this.intervalHours;
         this.minutes = Math.min(this.minutes, minutes);
         this.intervalHours = Math.max(this.intervalHours, intervalHours);
         this.pending = looser
-          ? { minutes, intervalHours, at: now + 7 * DAY }
+          ? { minutes, intervalHours, at: now + PEEK_LOOSENING_DELAY }
           : null;
         return looser
-          ? "Longer or more frequent peeks apply in 7 days."
+          ? "Longer or more frequent peeks apply in 4 days."
           : this.pendingDays
-            ? "A shorter bonus peek cost applies in 7 days."
+            ? "A shorter bonus peek cost applies in 4 days."
             : "Peek settings saved.";
       }
       case "cancelPeekChange":

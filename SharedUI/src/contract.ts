@@ -167,7 +167,7 @@ export interface Peek {
   nextAvailableAt?: string;
   /** Why no peek can be used on this device at all (e.g. storage it needs), in the host's words. */
   unavailableReason?: string;
-  /** A loosening (longer length or shorter interval) waiting 7 days; tightening applies at once. Cancelled by `cancelPeekChange`. */
+  /** A loosening (longer length or shorter interval) waiting 4 days; tightening applies at once. Cancelled by `cancelPeekChange`. */
   pending?: { minutes: number; intervalHours: number; effectiveAt: string };
   /** This device's running peeks, one per group. They cannot be extended or ended early. */
   activePeeks?: ActivePeek[];
@@ -181,7 +181,7 @@ export interface Peek {
   penalties?: BonusPeekPenalty[];
   /** With `bonusPeek` (always sent then): how long a bonus peek's cost lasts now, 1–14 days. */
   bonusPenaltyDays?: number;
-  /** With `bonusPeek`: a shorter cost duration waiting 7 days. Cancelled by `cancelPeekChange`. */
+  /** With `bonusPeek`: a shorter cost duration waiting 4 days. Cancelled by `cancelPeekChange`. */
   pendingBonusPenaltyDays?: { value: number; effectiveAt: string };
 }
 /** A recovery step only the host can decide to offer, e.g. clearing a safety lock. */
@@ -675,9 +675,11 @@ export type Command =
   /** With `bonusPeek`. Opens one group whose regular peek is used, for the effective length, at its cost; the host validates everything. */
   | { type: "useBonusPeek"; revision: string; groupID: string }
   /**
-   * Shorter or rarer applies at once; longer or more often applies 7 days
+   * Shorter or rarer applies at once; longer or more often applies 4 days
    * later. With `bonusPeek`, `bonusPenaltyDays` (1–14): longer applies at
-   * once, shorter 7 days later; absent keeps what was last asked for.
+   * once, shorter 4 days later; absent keeps what was last asked for. A
+   * change already waiting keeps the date it was given. The interface
+   * confirms anything that gets stricter before sending it.
    */
   | {
       type: "setPeekSettings";

@@ -23,6 +23,7 @@ import {
   peekMinuteChoices,
   peekMinutesText,
   peekPendingText,
+  peekStricterConfirmation,
 } from "./peek.ts";
 
 type Send = (command: Command) => Promise<Reply | null>;
@@ -396,11 +397,13 @@ function HallPassSettings({
 
 /**
  * Peek length and the time between peeks. Shorter or rarer applies at once;
- * the host holds a longer or more frequent peek for 7 days, and it can be
+ * the host holds a longer or more frequent peek for 4 days, and it can be
  * cancelled until then. Both values are always sent together. With bonus
- * peeks: how long a bonus peek's cost lasts (longer at once, shorter 7 days
+ * peeks: how long a bonus peek's cost lasts (longer at once, shorter 4 days
  * later), sent only when that select changes; the effective length and when
- * each cost's minutes come back.
+ * each cost's minutes come back. A change that makes anything stricter is
+ * confirmed first, since it cannot be undone sooner than 4 days; a loosening
+ * alone is sent straight away and shows its waiting date.
  */
 function PeekSettings({
   snapshot,
@@ -427,11 +430,22 @@ function PeekSettings({
   const days =
     peek.pendingBonusPenaltyDays?.value ?? peek.bonusPenaltyDays ?? 4;
   const showDays = bonus && peek.bonusPenaltyDays !== undefined;
-  const save = (value: {
+  type Request = {
     minutes: number;
     intervalHours: number;
     bonusPenaltyDays?: number;
-  }) => void send?.({ type: "setPeekSettings", revision, ...value });
+  };
+  const [confirming, setConfirming] = useState<{
+    value: Request;
+    view: NonNullable<ReturnType<typeof peekStricterConfirmation>>;
+  } | null>(null);
+  const commit = (value: Request) =>
+    void send?.({ type: "setPeekSettings", revision, ...value });
+  const save = (value: Request) => {
+    const view = peekStricterConfirmation(peek, value);
+    if (view) setConfirming({ value, view });
+    else commit(value);
+  };
   return (
     <section
       className="panel settings"
@@ -443,7 +457,7 @@ function PeekSettings({
         A peek is a short look at one blocking group on one device, with no
         passage and no reason, and it ends on its own. Each group has its own
         peek, so peeking one never uses another's. Shorter peeks or longer
-        gaps apply now; longer peeks or shorter gaps apply 7 days later.
+        gaps apply now; longer peeks or shorter gaps apply 4 days later.
       </p>
       {showDays && (
         <p data-bonus-peek-rule>
@@ -524,6 +538,26 @@ function PeekSettings({
             Cancel change
           </button>
         </div>
+      )}
+      {confirming && (
+        <ConfirmDialog
+          title={confirming.view.title}
+          message={[
+            confirming.view.stricter.join(" "),
+            ...(confirming.view.waiting.length
+              ? [confirming.view.waiting.join(" ")]
+              : []),
+            confirming.view.note,
+          ]}
+          confirm="Make stricter"
+          busy={busy}
+          onCancel={() => setConfirming(null)}
+          onConfirm={() => {
+            const { value } = confirming;
+            setConfirming(null);
+            commit(value);
+          }}
+        />
       )}
     </section>
   );

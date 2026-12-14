@@ -110,7 +110,7 @@ async function host(page: Page, state: Snapshot) {
           if (c.bonusPenaltyDays < s.peek.bonusPenaltyDays)
             s.peek.pendingBonusPenaltyDays = {
               value: c.bonusPenaltyDays,
-              effectiveAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+              effectiveAt: new Date(Date.now() + 4 * 86_400_000).toISOString(),
             };
           else {
             s.peek.bonusPenaltyDays = c.bonusPenaltyDays;
@@ -118,20 +118,18 @@ async function host(page: Page, state: Snapshot) {
           }
         }
         if (c.type === "setPeekSettings") {
-          if (
-            c.minutes > s.peek.minutes ||
-            c.intervalHours < s.peek.intervalHours
-          )
+          // Like the host: each stricter part applies now, the rest waits 4 days.
+          const looser =
+            c.minutes > s.peek.minutes || c.intervalHours < s.peek.intervalHours;
+          s.peek.minutes = Math.min(s.peek.minutes, c.minutes);
+          s.peek.intervalHours = Math.max(s.peek.intervalHours, c.intervalHours);
+          if (looser)
             s.peek.pending = {
               minutes: c.minutes,
               intervalHours: c.intervalHours,
-              effectiveAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+              effectiveAt: new Date(Date.now() + 4 * 86_400_000).toISOString(),
             };
-          else {
-            s.peek.minutes = c.minutes;
-            s.peek.intervalHours = c.intervalHours;
-            delete s.peek.pending;
-          }
+          else delete s.peek.pending;
           bump();
         }
         if (c.type === "cancelPeekChange") {
@@ -413,7 +411,7 @@ test("settings: peek length and gap, a delayed loosening that can be cancelled",
     .click();
   const section = page.locator("[data-peek-settings]");
   await expect(section).toContainText(
-    "Shorter peeks or longer gaps apply now; longer peeks or shorter gaps apply 7 days later.",
+    "Shorter peeks or longer gaps apply now; longer peeks or shorter gaps apply 4 days later.",
   );
   // Under the hall passes panel.
   const order = await page
@@ -461,12 +459,98 @@ test("settings: peek length and gap, a delayed loosening that can be cancelled",
     expect.objectContaining({ type: "cancelPeekChange" }),
   ]);
   await expect(pending).toHaveCount(0);
-  // Tightening applies at once.
+  // Tightening applies at once, once confirmed.
   await length.selectOption("5");
+  await page
+    .getByRole("dialog", { name: "Make peeks stricter?" })
+    .getByRole("button", { name: "Make stricter" })
+    .click();
   await expect(section.locator("[data-peek-now]")).toContainText(
     "5 min per group every 8 h now",
   );
   expect(await noHorizontalOverflow(page)).toBe(true);
+});
+
+test("making peeks stricter asks first; loosening does not", async ({
+  page,
+  browserName,
+}) => {
+  await host(page, peekState());
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Settings", exact: true })
+    .first()
+    .click();
+  const section = page.locator("[data-peek-settings]");
+  const length = section.getByRole("combobox", { name: "Peek length" });
+  const gap = section.getByRole("combobox", { name: "Time between a group's peeks" });
+  const dialog = page.getByRole("dialog", { name: "Make peeks stricter?" });
+
+  // Stricter: the dialog names the change, and Cancel sends nothing.
+  await length.selectOption("6");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator("p")).toHaveText([
+    "Peeks become 6 min (from 8).",
+    "This applies now. Making it less strict again takes 4 days.",
+  ]);
+  const cancel = dialog.getByRole("button", { name: "Cancel", exact: true });
+  const make = dialog.getByRole("button", { name: "Make stricter" });
+  for (const b of [cancel, make])
+    expect((await b.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  expect(await noHorizontalOverflow(page)).toBe(true);
+  // A modal dialog: the page behind is inert, and Tab moves through the
+  // dialog's own controls (Close, Cancel, Make stricter).
+  expect(await dialog.evaluate((d) => d.matches(":modal"))).toBe(true);
+  // (WebKit, like Safari, does not Tab to buttons by default.)
+  for (let i = 0; i < (browserName === "webkit" ? 0 : 3); i++) {
+    await page.keyboard.press("Tab");
+    expect(
+      await page.evaluate(() =>
+        Boolean(document.activeElement?.closest("dialog[open]")),
+      ),
+    ).toBe(true);
+  }
+  await cancel.click();
+  await expect(dialog).toHaveCount(0);
+  expect(await sent(page, "setPeekSettings")).toEqual([]);
+  await expect(length).toHaveValue("8");
+
+  // Escape is a cancel too.
+  await gap.selectOption("12");
+  await expect(dialog).toContainText("Time between peeks becomes 12 h (from 8 h).");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  expect(await sent(page, "setPeekSettings")).toEqual([]);
+
+  // Looser: sent straight away, no dialog, shown as waiting.
+  await length.selectOption("10");
+  await expect(dialog).toHaveCount(0);
+  expect(await sent(page, "setPeekSettings")).toEqual([
+    expect.objectContaining({ minutes: 10, intervalHours: 8 }),
+  ]);
+  await expect(section.locator("[data-peek-pending]")).toContainText(
+    /^Changes to 10 min every 8 h /,
+  );
+
+  // Mixed: a longer gap with the longer peek still asked for. The stricter
+  // part is confirmed and the waiting part named.
+  await gap.selectOption("12");
+  await expect(dialog.locator("p")).toHaveText([
+    "Time between peeks becomes 12 h (from 8 h).",
+    "Longer peeks (10 min) wait 4 days.",
+    "This applies now. Making it less strict again takes 4 days.",
+  ]);
+  await dialog.getByRole("button", { name: "Make stricter" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect((await sent(page, "setPeekSettings"))[1]).toEqual({
+    type: "setPeekSettings",
+    revision: expect.any(String),
+    minutes: 10,
+    intervalHours: 12,
+  });
+  await expect(section.locator("[data-peek-now]")).toContainText(
+    "8 min per group every 12 h now",
+  );
 });
 
 test("the group editor's switch names hall passes and peeks", async ({
@@ -713,8 +797,11 @@ test("settings: the effective length, when costs come back, and how long a cost 
   await expect(days).toHaveValue("4");
   expect(await days.locator("option").count()).toBe(14);
   expect((await days.boundingBox())!.height).toBeGreaterThanOrEqual(44);
-  // Longer applies at once.
+  // Longer applies at once, once confirmed.
   await days.selectOption("6");
+  const confirm = page.getByRole("dialog", { name: "Make peeks stricter?" });
+  await expect(confirm).toContainText("Bonus peek costs last 6 days (from 4).");
+  await confirm.getByRole("button", { name: "Make stricter" }).click();
   expect(await sent(page, "setPeekSettings")).toEqual([
     {
       type: "setPeekSettings",
@@ -726,15 +813,24 @@ test("settings: the effective length, when costs come back, and how long a cost 
   ]);
   await expect(days).toHaveValue("6");
   await expect(section.locator("[data-peek-pending]")).toHaveCount(0);
-  // Shorter waits 7 days and shows with the existing Cancel.
+  // Shorter waits 4 days and shows with the existing Cancel; no dialog.
+  // (Shorter-lasting costs loosen, so nothing is confirmed.)
   await days.selectOption("2");
   const pending = section.locator("[data-peek-pending]");
   await expect(pending).toContainText(
     /^Bonus peek cost changes to 2 days (on|at|tomorrow) /,
   );
   await expect(days).toHaveValue("2");
-  // Changing the length leaves the days out (kept as asked).
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  // Changing the length leaves the days out (kept as asked). A shorter peek
+  // is stricter; the waiting shorter cost is named as still waiting.
   await section.getByRole("combobox", { name: "Peek length" }).selectOption("7");
+  await expect(confirm.locator("p")).toHaveText([
+    "Peeks become 7 min (from 8).",
+    "Shorter-lasting bonus peek costs (2 days) wait 4 days.",
+    "This applies now. Making it less strict again takes 4 days.",
+  ]);
+  await confirm.getByRole("button", { name: "Make stricter" }).click();
   expect((await sent(page, "setPeekSettings"))[2]).toEqual({
     type: "setPeekSettings",
     revision: expect.any(String),

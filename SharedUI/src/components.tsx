@@ -222,7 +222,8 @@ export function ConfirmDialog({
   onConfirm,
 }: {
   title: string;
-  message: string;
+  /** One paragraph, or several in order. */
+  message: string | string[];
   confirm: string;
   danger?: boolean;
   busy?: boolean;
@@ -232,7 +233,9 @@ export function ConfirmDialog({
   return (
     <Modal title={title} onClose={onCancel} busy={busy} short>
       <div className="dialog-content">
-        <p>{message}</p>
+        {(Array.isArray(message) ? message : [message]).map((line, i) => (
+          <p key={i}>{line}</p>
+        ))}
       </div>
       <div className="dialog-actions">
         <button type="button" disabled={busy} onClick={onCancel}>

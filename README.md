@@ -216,8 +216,10 @@ Hall-pass and peek settings follow the same asymmetry as everything else.
 
 | Change | Takes effect |
 | --- | --- |
-| Fewer hall passes, shorter peeks, longer gap between peeks, bonus-peek costs that last longer | At once |
-| More hall passes, longer peeks, shorter gap between peeks, bonus-peek costs that expire sooner | 7 days later, and can be cancelled until then |
+| Fewer hall passes | At once |
+| More hall passes | 7 days later, and can be cancelled until then |
+| Shorter peeks, longer gap between peeks, bonus-peek costs that last longer | At once, after you confirm (undoing it takes 4 days) |
+| Longer peeks, shorter gap between peeks, bonus-peek costs that expire sooner | 4 days later, and can be cancelled until then |
 
 The settings sync between Apple devices. Each device counts its own use.
 

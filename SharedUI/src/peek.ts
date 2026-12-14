@@ -268,3 +268,68 @@ const range = ([min, max]: number[]) =>
 export const peekMinuteChoices = range(peekMinutesRange);
 export const peekHourChoices = range(peekIntervalHoursRange);
 export const bonusPenaltyDayChoices = range(bonusPenaltyDaysRange);
+/** How long the host holds a longer peek, a shorter gap or a shorter-lasting bonus cost. */
+export const peekLooseningDelayDays = 4;
+/** The words of the confirmation shown before a peek setting becomes stricter. */
+export interface PeekStricterConfirmation {
+  title: string;
+  /** One sentence per part that becomes stricter now. */
+  stricter: string[];
+  /** One sentence per part of the same request that loosens, so waits. */
+  waiting: string[];
+  /** "This applies now. Making it less strict again takes 4 days." */
+  note: string;
+}
+/**
+ * What a `setPeekSettings` request would make stricter at once, measured
+ * against what is in force (not a waiting change), or null when nothing gets
+ * stricter, so a loosening alone needs no confirmation. A request without
+ * `bonusPenaltyDays` keeps the one last asked for, as the host does.
+ */
+export function peekStricterConfirmation(
+  peek: Pick<
+    Peek,
+    | "minutes"
+    | "intervalHours"
+    | "bonusPenaltyDays"
+    | "pendingBonusPenaltyDays"
+  >,
+  requested: { minutes: number; intervalHours: number; bonusPenaltyDays?: number },
+): PeekStricterConfirmation | null {
+  const stricter: string[] = [];
+  const waiting: string[] = [];
+  const wait = peekDaysText(peekLooseningDelayDays);
+  const { minutes, intervalHours } = requested;
+  if (minutes < peek.minutes)
+    stricter.push(`Peeks become ${minutes} min (from ${peek.minutes}).`);
+  else if (minutes > peek.minutes)
+    waiting.push(`Longer peeks (${minutes} min) wait ${wait}.`);
+  if (intervalHours > peek.intervalHours)
+    stricter.push(
+      `Time between peeks becomes ${intervalHours} h (from ${peek.intervalHours} h).`,
+    );
+  else if (intervalHours < peek.intervalHours)
+    waiting.push(`A shorter time between peeks (${intervalHours} h) waits ${wait}.`);
+  const current = peek.bonusPenaltyDays;
+  if (current !== undefined) {
+    const days =
+      requested.bonusPenaltyDays ??
+      peek.pendingBonusPenaltyDays?.value ??
+      current;
+    if (days > current)
+      stricter.push(
+        `Bonus peek costs last ${peekDaysText(days)} (from ${current}).`,
+      );
+    else if (days < current)
+      waiting.push(
+        `Shorter-lasting bonus peek costs (${peekDaysText(days)}) wait ${wait}.`,
+      );
+  }
+  if (stricter.length === 0) return null;
+  return {
+    title: "Make peeks stricter?",
+    stricter,
+    waiting,
+    note: `This applies now. Making it less strict again takes ${wait}.`,
+  };
+}

@@ -606,7 +606,7 @@ std::string PeekReason(const Workspace& w, int64_t now, size_t index) { return S
 std::vector<std::string> Apps(const Workspace& w, int64_t now) { return w.ActiveApplications(now, 2, 600); }
 const std::string kProbe = "c:\\apps\\probe.exe", kOther = "c:\\apps\\other.exe";
 void PeekTests() {
-    const int64_t t = 10000000, hour = 3600, day = 86400, week = 7 * 86400; const Json test = Json::array({"test"});
+    const int64_t t = 10000000, hour = 3600, day = 86400, delay = 4 * 86400; const Json test = Json::array({"test"});
     // Defaults: 8 minutes every 8 hours, every blocking group's own peek available, nothing stored.
     {
         Fixture f(0, t); const auto s = f.w.Snapshot(t, 2, 600);
@@ -809,7 +809,7 @@ void PeekTests() {
         Check(!disk.contains("peekActive") && disk.at("peekUses") == Json{{"other", t}, {"test", t}, {"third", t + 600}}
             && disk.at("peekActives").size() == 1 && disk.at("peekActives")[0].at("groupID") == "third", "migration saved on the next commit; ended peeks dropped");
     }
-    // Settings: tightening applies at once; loosening waits 7 days; cancel drops it; out-of-range values refused.
+    // Settings: tightening applies at once; loosening waits 4 days; cancel drops it; out-of-range values refused.
     {
         Fixture f(0, t);
         for (const Json& bad : {Json(0), Json(31), Json(8.5), Json("8")})
@@ -822,27 +822,27 @@ void PeekTests() {
         SetPeek(f.w, 10, 6, t + 100);
         auto p = PeekOf(f.w, t + 100);
         Check(p.at("minutes") == 5 && p.at("intervalHours") == 12 && p.at("pending").at("minutes") == 10 && p.at("pending").at("intervalHours") == 6
-            && p.at("pending").at("effectiveAt").get<std::string>() == ISOTime(t + 100 + week), "loosening waits seven days");
+            && p.at("pending").at("effectiveAt").get<std::string>() == ISOTime(t + 100 + delay), "loosening waits four days");
         const auto revision = f.disk.at("revision");
         SetPeek(f.w, 10, 6, t + 200);
-        Check(f.disk.at("peekPending").at("effectiveAt") == t + 100 + week && f.disk.at("revision") == revision, "repeating a waiting loosening keeps its date");
+        Check(f.disk.at("peekPending").at("effectiveAt") == t + 100 + delay && f.disk.at("revision") == revision, "repeating a waiting loosening keeps its date");
         SetPeek(f.w, 12, 6, t + 300);
-        Check(f.disk.at("peekPending").at("minutes") == 12 && f.disk.at("peekPending").at("effectiveAt") == t + 300 + week, "a new loosening starts over");
-        Check(PeekOf(f.w, t + 300 + week - 1).at("minutes") == 5, "loosening not in force a second early");
-        p = PeekOf(f.w, t + 300 + week);
-        Check(p.at("minutes") == 12 && p.at("intervalHours") == 6 && !p.contains("pending"), "loosening in force after seven days");
-        const int64_t later = t + 300 + week;
+        Check(f.disk.at("peekPending").at("minutes") == 12 && f.disk.at("peekPending").at("effectiveAt") == t + 300 + delay, "a new loosening starts over");
+        Check(PeekOf(f.w, t + 300 + delay - 1).at("minutes") == 5, "loosening not in force a second early");
+        p = PeekOf(f.w, t + 300 + delay);
+        Check(p.at("minutes") == 12 && p.at("intervalHours") == 6 && !p.contains("pending"), "loosening in force after four days");
+        const int64_t later = t + 300 + delay;
         Run(f.w, {{"type", "setEnforcement"}, {"enabled", true}}, later);
         Check(f.disk.at("peekMinutes") == 12 && f.disk.at("peekIntervalHours") == 6 && !f.disk.contains("peekPending"), "loosening saved on the next commit");
         SetPeek(f.w, 20, 6, later + 60);
         Check(f.disk.contains("peekPending"), "another loosening waiting");
         Run(f.w, {{"type", "cancelPeekChange"}}, later + 120);
-        Check(!f.disk.contains("peekPending") && PeekOf(f.w, later + week).at("minutes") == 12, "cancel drops the waiting change");
+        Check(!f.disk.contains("peekPending") && PeekOf(f.w, later + delay).at("minutes") == 12, "cancel drops the waiting change");
         Check(Run(f.w, {{"type", "cancelPeekChange"}}, later + 180).at("message") == "No peek change is waiting.", "cancel with nothing waiting is not an error");
         SetPeek(f.w, 20, 6, later + 240); SetPeek(f.w, 10, 6, later + 300);
         Check(f.disk.at("peekMinutes") == 10 && !f.disk.contains("peekPending"), "tightening replaces a waiting loosening");
     }
-    // A mixed change: the longer interval applies now, the longer peek waits 7 days.
+    // A mixed change: the longer interval applies now, the longer peek waits 4 days.
     {
         Fixture f(0, t); UsePeek(f.w, "test", t);
         SetPeek(f.w, 15, 12, t + 600);
@@ -851,7 +851,20 @@ void PeekTests() {
             && p.at("pending").at("minutes") == 15 && p.at("pending").at("intervalHours") == 12, "mixed change: interval now, length pending");
         Check(p.at("nextAvailableAt").get<std::string>() == ISOTime(t + 12 * hour) && Snap(f.w, t + 600).at("peekAvailableAt").get<std::string>() == ISOTime(t + 12 * hour),
             "the interval in force now decides the group's next peek");
-        Check(PeekOf(f.w, t + 600 + week).at("minutes") == 15, "longer peek applies after seven days");
+        Check(PeekOf(f.w, t + 600 + delay).at("minutes") == 15, "longer peek applies after four days");
+    }
+    // A loosening recorded under the earlier 7-day delay keeps its recorded date: never sooner, never later.
+    {
+        Json saved = Workspace::Empty(); saved["enabled"] = true; saved["groups"].push_back(Group());
+        saved["peekMinutes"] = 5; saved["peekIntervalHours"] = 8;
+        saved["peekPending"] = {{"minutes", 10}, {"intervalHours", 8}, {"bonusPenaltyDays", 4}, {"effectiveAt", t + 7 * day}};
+        Json disk = saved; Workspace w(saved, [&](const Json& d) { disk = d; });
+        Check(PeekOf(w, t + delay).at("minutes") == 5 && PeekOf(w, t + 7 * day - 1).at("minutes") == 5, "an older pending change does not apply after only four days");
+        Check(PeekOf(w, t + 7 * day).at("minutes") == 10, "an older pending change applies at its recorded date");
+        Run(w, {{"type", "setPeekSettings"}, {"minutes", 10}, {"intervalHours", 8}}, t + 60);
+        Check(disk.at("peekPending").at("effectiveAt") == t + 7 * day, "asking again for the waiting value keeps the recorded date");
+        Run(w, {{"type", "setPeekSettings"}, {"minutes", 12}, {"intervalHours", 8}}, t + 120);
+        Check(disk.at("peekPending").at("effectiveAt") == t + 120 + delay, "a different loosening waits the new four days");
     }
 }
 Json UseBonus(Workspace& w, const std::string& groupID, int64_t now) { return Run(w, {{"type", "useBonusPeek"}, {"groupID", groupID}}, now); }
@@ -869,7 +882,7 @@ Json Penalty(const std::string& id, const Json& startedAt, const Json& minutes, 
     return {{"id", id}, {"startedAt", startedAt}, {"minutes", minutes}, {"expiresAt", expiresAt}};
 }
 void BonusPeekTests() {
-    const int64_t t = 20000000, hour = 3600, day = 86400, week = 7 * 86400;
+    const int64_t t = 20000000, hour = 3600, day = 86400, delay = 4 * 86400;
     // The cost is ceil(L/5) of the effective length L, and a bonus peek lasts exactly L minutes; refused when nothing would be left.
     for (const auto& [length, cost] : std::vector<std::pair<int, int>>{{8, 2}, {6, 2}, {5, 1}, {4, 1}, {3, 1}, {2, 1}, {30, 6}}) {
         Json disk; Workspace w(UsedPeekDocument(t, length), [&](const Json& value){ disk = value; });
@@ -999,7 +1012,7 @@ void BonusPeekTests() {
         Workspace w(saved, [](auto&){});
         Check(!Blocked(w, t + 359) && Blocked(w, t + 360) && PeekOf(w, t).at("activePeeks")[0].at("bonus") == true, "a bonus peek is bounded at its length");
     }
-    // The cost duration: longer applies at once, shorter waits 7 days, costs already taken keep their expiry.
+    // The cost duration: longer applies at once, shorter waits 4 days, costs already taken keep their expiry.
     {
         Fixture f(0, t); UsePeek(f.w, "test", t);
         for (const Json& bad : {Json(0), Json(15), Json(2.5), Json("4")})
@@ -1011,25 +1024,25 @@ void BonusPeekTests() {
             "a longer cost duration applies at once");
         Check(p.at("penalties")[0].at("expiresAt").get<std::string>() == ISOTime(t + 600 + 4 * day), "a cost already taken keeps its expiry");
         const auto reply = SetPeekDays(f.w, 8, 8, 2, t + 800);
-        Check(Mentions(reply.at("message"), "apply at " + ISOTime(t + 800 + week)), "shorter cost duration reply names its date");
+        Check(Mentions(reply.at("message"), "apply at " + ISOTime(t + 800 + delay)), "shorter cost duration reply names its date");
         p = PeekOf(f.w, t + 800);
-        Check(p.at("bonusPenaltyDays") == 10 && p.at("pendingBonusPenaltyDays") == Json{{"value", 2}, {"effectiveAt", ISOTime(t + 800 + week)}} && !p.contains("pending"),
-            "a shorter cost duration waits seven days; only it is shown waiting");
+        Check(p.at("bonusPenaltyDays") == 10 && p.at("pendingBonusPenaltyDays") == Json{{"value", 2}, {"effectiveAt", ISOTime(t + 800 + delay)}} && !p.contains("pending"),
+            "a shorter cost duration waits four days; only it is shown waiting");
         const auto revision = f.disk.at("revision");
         SetPeek(f.w, 8, 8, t + 900);
         Check(f.disk.at("revision") == revision && f.disk.at("peekPending").at("bonusPenaltyDays") == 2, "absent cost duration keeps the waiting one");
         // A bonus peek taken while the shorter value waits costs for the duration in force.
         UseBonus(f.w, "test", t + 2 * hour);
         Check(f.disk.at("peekPenalties").back().at("expiresAt") == t + 2 * hour + 10 * day, "a new cost lasts the duration in force");
-        Check(PeekOf(f.w, t + 800 + week - 1).at("bonusPenaltyDays") == 10 && PeekOf(f.w, t + 800 + week).at("bonusPenaltyDays") == 2
-            && !PeekOf(f.w, t + 800 + week).contains("pendingBonusPenaltyDays"), "the shorter duration in force after seven days");
-        Check(PeekOf(f.w, t + 800 + week).at("penalties").back().at("expiresAt").get<std::string>() == ISOTime(t + 2 * hour + 10 * day), "earlier costs keep their expiry when it shortens");
-        Run(f.w, {{"type", "setEnforcement"}, {"enabled", true}}, t + 800 + week);
+        Check(PeekOf(f.w, t + 800 + delay - 1).at("bonusPenaltyDays") == 10 && PeekOf(f.w, t + 800 + delay).at("bonusPenaltyDays") == 2
+            && !PeekOf(f.w, t + 800 + delay).contains("pendingBonusPenaltyDays"), "the shorter duration in force after four days");
+        Check(PeekOf(f.w, t + 800 + delay).at("penalties").back().at("expiresAt").get<std::string>() == ISOTime(t + 2 * hour + 10 * day), "earlier costs keep their expiry when it shortens");
+        Run(f.w, {{"type", "setEnforcement"}, {"enabled", true}}, t + 800 + delay);
         Check(f.disk.at("peekBonusPenaltyDays") == 2 && !f.disk.contains("peekPending"), "the shorter duration saved on the next commit");
-        SetPeekDays(f.w, 8, 8, 1, t + 800 + week);
-        Check(PeekOf(f.w, t + 800 + week).contains("pendingBonusPenaltyDays"), "another shorter duration waiting");
-        Run(f.w, {{"type", "cancelPeekChange"}}, t + 900 + week);
-        Check(!f.disk.contains("peekPending") && PeekOf(f.w, t + 900 + 2 * week).at("bonusPenaltyDays") == 2, "cancel drops a waiting cost duration");
+        SetPeekDays(f.w, 8, 8, 1, t + 800 + delay);
+        Check(PeekOf(f.w, t + 800 + delay).contains("pendingBonusPenaltyDays"), "another shorter duration waiting");
+        Run(f.w, {{"type", "cancelPeekChange"}}, t + 900 + delay);
+        Check(!f.disk.contains("peekPending") && PeekOf(f.w, t + 900 + 2 * delay).at("bonusPenaltyDays") == 2, "cancel drops a waiting cost duration");
     }
     // Mixed requests: the tightening parts apply at once, the rest waits.
     {
@@ -1042,7 +1055,7 @@ void BonusPeekTests() {
         p = PeekOf(f.w, t + 60);
         Check(p.at("minutes") == 5 && p.at("bonusPenaltyDays") == 6 && !p.contains("pending") && p.at("pendingBonusPenaltyDays").at("value") == 2,
             "shorter peek now, shorter cost duration pending; pending shown only for what differs");
-        Check(PeekOf(f.w, t + 60 + week).at("bonusPenaltyDays") == 2 && PeekOf(f.w, t + 60 + week).at("minutes") == 5, "the waiting part applies after seven days");
+        Check(PeekOf(f.w, t + 60 + delay).at("bonusPenaltyDays") == 2 && PeekOf(f.w, t + 60 + delay).at("minutes") == 5, "the waiting part applies after four days");
     }
 }
 int main() {

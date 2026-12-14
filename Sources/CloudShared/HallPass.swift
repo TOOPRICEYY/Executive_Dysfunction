@@ -160,8 +160,11 @@ struct HallPassAllowance: Equatable, Sendable {
 }
 
 /// A synced setting where tightening applies at once and loosening only
-/// `HallPass.raiseDelay` (seven days) after it was asked for.
+/// `looseningDelay` after it was asked for (seven days for hall passes, four
+/// for peek settings).
 protocol DelayedLooseningValue: Codable, Equatable, Sendable {
+    /// How long a loosening of this setting waits before it applies.
+    static var looseningDelay: TimeInterval { get }
     /// What may apply at once when moving from `self` toward `requested`:
     /// every tightening in it, no loosening.
     func tightened(toward requested: Self) -> Self
@@ -176,6 +179,7 @@ struct HallPassCount: DelayedLooseningValue {
         perWeek = HallPass.clampedPerWeek(try values.decodeIfPresent(Int.self, forKey: .perWeek) ?? HallPass.defaultPerWeek)
     }
     private enum CodingKeys: String, CodingKey { case perWeek }
+    static var looseningDelay: TimeInterval { HallPass.raiseDelay }
     func tightened(toward requested: HallPassCount) -> HallPassCount {
         HallPassCount(perWeek: min(perWeek, requested.perWeek))
     }
@@ -193,7 +197,7 @@ struct PeekTerms: DelayedLooseningValue {
         self.bonusPenaltyDays = Peek.clamp(bonusPenaltyDays, Peek.bonusPenaltyDaysRange)
     }
     /// A document from a build before bonus peeks has no days: the default.
-    /// A device that knew a longer value keeps it for seven days through
+    /// A device that knew a longer value keeps it for four days through
     /// `DelayedLooseningSetting.resolve`, as with any arriving loosening.
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -202,6 +206,7 @@ struct PeekTerms: DelayedLooseningValue {
                   bonusPenaltyDays: (try? values.decodeIfPresent(Int.self, forKey: .bonusPenaltyDays)) ?? Peek.defaultBonusPenaltyDays)
     }
     private enum CodingKeys: String, CodingKey { case minutes, intervalHours, bonusPenaltyDays }
+    static var looseningDelay: TimeInterval { Peek.looseningDelay }
     func tightened(toward requested: PeekTerms) -> PeekTerms {
         PeekTerms(minutes: min(minutes, requested.minutes), intervalHours: max(intervalHours, requested.intervalHours),
                   bonusPenaltyDays: max(bonusPenaltyDays, requested.bonusPenaltyDays))
@@ -252,8 +257,9 @@ struct DelayedLooseningSetting<Value: DelayedLooseningValue>: Codable, Equatable
     }
 
     /// The person asked for `requested`. Every tightening applies at once;
-    /// what loosens waits seven days from now. Asking again for the value
-    /// already waiting keeps its date.
+    /// what loosens waits `Value.looseningDelay` from now. Asking again for
+    /// the value already waiting keeps its date, so a change recorded under an
+    /// earlier, longer delay keeps the date it was given.
     func setting(_ requested: Value, at now: Date) -> Self {
         let base = normalized(at: now)
         let immediate = base.current.tightened(toward: requested)
@@ -261,7 +267,7 @@ struct DelayedLooseningSetting<Value: DelayedLooseningValue>: Codable, Equatable
         if let waiting = base.pending, waiting.value == requested {
             return Self(current: immediate, pending: waiting)
         }
-        return Self(current: immediate, pending: Pending(value: requested, effectiveAt: now.addingTimeInterval(HallPass.raiseDelay)))
+        return Self(current: immediate, pending: Pending(value: requested, effectiveAt: now.addingTimeInterval(Value.looseningDelay)))
     }
 
     /// Drops a loosening that has not applied yet.
@@ -285,7 +291,7 @@ struct DelayedLooseningSetting<Value: DelayedLooseningValue>: Codable, Equatable
         if let waiting = known.pending, waiting.value.tightened(toward: arriving.current) == arriving.current {
             return Self(current: immediate, pending: Pending(value: arriving.current, effectiveAt: waiting.effectiveAt))
         }
-        return Self(current: immediate, pending: Pending(value: arriving.current, effectiveAt: now.addingTimeInterval(HallPass.raiseDelay)))
+        return Self(current: immediate, pending: Pending(value: arriving.current, effectiveAt: now.addingTimeInterval(Value.looseningDelay)))
     }
 }
 
@@ -335,6 +341,10 @@ enum Peek {
     static let defaultIntervalHours = 8
     static let defaultBonusPenaltyDays = 4
     static let bonusPenaltyDaysRange = 1...14
+    /// A longer peek, a shorter gap or a shorter-lasting bonus cost waits this
+    /// long. A change already waiting keeps the date it was recorded with
+    /// (changes asked for before this was four days waited seven).
+    static let looseningDelay: TimeInterval = 4 * 86_400
 
     static func clamp(_ value: Int, _ range: ClosedRange<Int>) -> Int {
         min(range.upperBound, max(range.lowerBound, value))

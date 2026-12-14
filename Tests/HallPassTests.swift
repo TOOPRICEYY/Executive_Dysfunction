@@ -127,10 +127,54 @@ final class HallPassTests: XCTestCase {
         let mixed = start.setting(PeekTerms(minutes: 15, intervalHours: 12), at: now)
         XCTAssertEqual(mixed.effective(at: now), PeekTerms(minutes: 8, intervalHours: 12))
         XCTAssertEqual(mixed.waiting(at: now)?.value, PeekTerms(minutes: 15, intervalHours: 12))
-        XCTAssertEqual(mixed.effective(at: now.addingTimeInterval(7 * day)), PeekTerms(minutes: 15, intervalHours: 12))
+        XCTAssertEqual(mixed.waiting(at: now)?.effectiveAt, now.addingTimeInterval(4 * day))
+        XCTAssertEqual(mixed.effective(at: now.addingTimeInterval(4 * day - 1)), PeekTerms(minutes: 8, intervalHours: 12))
+        XCTAssertEqual(mixed.effective(at: now.addingTimeInterval(4 * day)), PeekTerms(minutes: 15, intervalHours: 12))
         XCTAssertEqual(mixed.cancellingPending(at: now).effective(at: now.addingTimeInterval(30 * day)),
                        PeekTerms(minutes: 8, intervalHours: 12))
         XCTAssertEqual(PeekTerms(minutes: 90, intervalHours: 0), PeekTerms(minutes: 30, intervalHours: 1), "Clamped")
+    }
+
+    func testEachPeekSettingWaitsFourDaysWhileHallPassesWaitSeven() {
+        XCTAssertEqual(PeekTerms.looseningDelay, 4 * day)
+        XCTAssertEqual(HallPassCount.looseningDelay, 7 * day)
+        let start = CloudPeekSettings(current: PeekTerms(minutes: 5, intervalHours: 12, bonusPenaltyDays: 10))
+        let loosenings = [PeekTerms(minutes: 10, intervalHours: 12, bonusPenaltyDays: 10),  // longer peek
+                          PeekTerms(minutes: 5, intervalHours: 6, bonusPenaltyDays: 10),   // shorter gap
+                          PeekTerms(minutes: 5, intervalHours: 12, bonusPenaltyDays: 2)]   // shorter-lasting cost
+        for requested in loosenings {
+            let changed = start.setting(requested, at: now)
+            XCTAssertEqual(changed.waiting(at: now)?.effectiveAt, now.addingTimeInterval(4 * day), "\(requested)")
+            XCTAssertEqual(changed.effective(at: now.addingTimeInterval(4 * day - 1)), start.current, "\(requested)")
+            XCTAssertEqual(changed.effective(at: now.addingTimeInterval(4 * day)), requested, "\(requested)")
+        }
+        // An unwaited loosening arriving from another device waits four days from now.
+        let forged = CloudPeekSettings(current: PeekTerms(minutes: 30, intervalHours: 12, bonusPenaltyDays: 10))
+        XCTAssertEqual(CloudPeekSettings.resolve(incoming: forged, lastKnown: start, at: now)?.waiting(at: now)?.effectiveAt,
+                       now.addingTimeInterval(4 * day))
+        // Hall passes keep the full seven days.
+        XCTAssertEqual(CloudHallPassSettings.standard.setting(HallPassCount(perWeek: 5), at: now).pending?.effectiveAt,
+                       now.addingTimeInterval(7 * day))
+    }
+
+    func testAPeekChangeRecordedUnderTheSevenDayDelayKeepsItsDate() throws {
+        // A loosening asked for before the delay became four days was recorded
+        // with a date seven days out. No request time was stored, so it keeps
+        // that date: it neither applies sooner nor gets pushed later.
+        let asked = now.addingTimeInterval(-day)
+        let recorded = asked.addingTimeInterval(7 * day)
+        let json = #"{"current":{"minutes":5,"intervalHours":8,"bonusPenaltyDays":4},"pending":{"value":{"minutes":10,"intervalHours":8,"bonusPenaltyDays":4},"effectiveAt":\#(recorded.timeIntervalSinceReferenceDate)}}"#
+        let old = try JSONDecoder().decode(CloudPeekSettings.self, from: Data(json.utf8))
+        XCTAssertEqual(old.waiting(at: now)?.effectiveAt, recorded)
+        XCTAssertEqual(old.effective(at: asked.addingTimeInterval(4 * day)).minutes, 5, "Not sooner than recorded")
+        XCTAssertEqual(old.effective(at: recorded.addingTimeInterval(-1)).minutes, 5)
+        XCTAssertEqual(old.effective(at: recorded).minutes, 10)
+        // Asking again for the same value, here or on another device, keeps the recorded date.
+        XCTAssertEqual(old.setting(old.pending!.value, at: now).pending?.effectiveAt, recorded)
+        XCTAssertEqual(CloudPeekSettings.resolve(incoming: old, lastKnown: old, at: now)?.pending?.effectiveAt, recorded)
+        // Asking for something else starts a fresh four-day wait.
+        let different = old.setting(PeekTerms(minutes: 12, intervalHours: 8), at: now)
+        XCTAssertEqual(different.pending?.effectiveAt, now.addingTimeInterval(4 * day))
     }
 
     func testOnePeekPerIntervalCountedFromItsStart() {
@@ -613,7 +657,7 @@ final class BonusPeekTests: XCTestCase {
 
     // MARK: Days setting
 
-    func testShorterCostDurationWaitsSevenDaysLongerAppliesAtOnce() throws {
+    func testShorterCostDurationWaitsFourDaysLongerAppliesAtOnce() throws {
         let start = CloudPeekSettings.standard
         XCTAssertEqual(start.effective(at: now).bonusPenaltyDays, 4)
         let longer = start.setting(PeekTerms(minutes: 8, intervalHours: 8, bonusPenaltyDays: 10), at: now)
@@ -622,11 +666,11 @@ final class BonusPeekTests: XCTestCase {
         let shorter = longer.setting(PeekTerms(minutes: 8, intervalHours: 8, bonusPenaltyDays: 2), at: now)
         XCTAssertEqual(shorter.effective(at: now).bonusPenaltyDays, 10)
         XCTAssertEqual(shorter.waiting(at: now)?.value.bonusPenaltyDays, 2)
-        XCTAssertEqual(shorter.effective(at: now.addingTimeInterval(7 * day - 1)).bonusPenaltyDays, 10)
-        XCTAssertEqual(shorter.effective(at: now.addingTimeInterval(7 * day)).bonusPenaltyDays, 2)
+        XCTAssertEqual(shorter.effective(at: now.addingTimeInterval(4 * day - 1)).bonusPenaltyDays, 10)
+        XCTAssertEqual(shorter.effective(at: now.addingTimeInterval(4 * day)).bonusPenaltyDays, 2)
         XCTAssertEqual(PeekTerms(minutes: 8, intervalHours: 8, bonusPenaltyDays: 99).bonusPenaltyDays, 14, "Clamped")
         // An older document without the field decodes to the default, and a
-        // device that knew a longer value holds it for seven days.
+        // device that knew a longer value holds it for four days.
         let old = try JSONDecoder().decode(PeekTerms.self, from: Data(#"{"minutes":8,"intervalHours":8}"#.utf8))
         XCTAssertEqual(old.bonusPenaltyDays, 4)
         let resolved = CloudPeekSettings.resolve(incoming: CloudPeekSettings(current: old), lastKnown: longer, at: now)

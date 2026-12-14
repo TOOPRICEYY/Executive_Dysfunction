@@ -38,8 +38,10 @@ import {
   peekHourChoices,
   peekMinuteChoices,
   peekMinutesLeft,
+  peekLooseningDelayDays,
   peekPendingText,
   peekRowLabel,
+  peekStricterConfirmation,
   peekRuleText,
   peekSummary,
   runningPeeks,
@@ -422,7 +424,8 @@ test("the preview host runs peeks: one per group, several at once, interval, del
     );
     assert.equal(s.bypasses.filter((b) => b.reason === "peek").length, 2);
   }
-  // Longer peeks wait 7 days; shorter ones apply now.
+  // Longer peeks wait 4 days; shorter ones apply now.
+  const asked = Date.now();
   s = (
     await host.send({
       type: "setPeekSettings",
@@ -431,6 +434,8 @@ test("the preview host runs peeks: one per group, several at once, interval, del
       intervalHours: 6,
     })
   ).snapshot!;
+  const waits = Date.parse(s.peek!.pending!.effectiveAt) - asked;
+  assert.ok(Math.abs(waits - 4 * 86_400_000) < 60_000, `waits ${waits} ms`);
   assert.equal(s.peek?.minutes, 8);
   assert.equal(s.peek?.intervalHours, 8);
   assert.deepEqual(
@@ -798,4 +803,87 @@ test("the preview host runs bonus peeks: only once the regular one is used, with
   } finally {
     Date.now = realNow;
   }
+});
+
+// ---- Confirming a stricter peek setting ----
+
+test("peek settings loosen after 4 days", () => {
+  assert.equal(peekLooseningDelayDays, 4);
+});
+
+test("stricter peek settings are confirmed; looser ones are not", () => {
+  const now = { minutes: 8, intervalHours: 8, bonusPenaltyDays: 4 };
+  // Each stricter part names its change.
+  assert.deepEqual(peekStricterConfirmation(now, { minutes: 6, intervalHours: 8 }), {
+    title: "Make peeks stricter?",
+    stricter: ["Peeks become 6 min (from 8)."],
+    waiting: [],
+    note: "This applies now. Making it less strict again takes 4 days.",
+  });
+  assert.deepEqual(
+    peekStricterConfirmation(now, { minutes: 8, intervalHours: 12 })?.stricter,
+    ["Time between peeks becomes 12 h (from 8 h)."],
+  );
+  assert.deepEqual(
+    peekStricterConfirmation(now, { minutes: 8, intervalHours: 8, bonusPenaltyDays: 6 })
+      ?.stricter,
+    ["Bonus peek costs last 6 days (from 4)."],
+  );
+  // Looser, or the same as in force: no dialog.
+  assert.equal(peekStricterConfirmation(now, { minutes: 10, intervalHours: 8 }), null);
+  assert.equal(peekStricterConfirmation(now, { minutes: 8, intervalHours: 6 }), null);
+  assert.equal(
+    peekStricterConfirmation(now, { minutes: 8, intervalHours: 8, bonusPenaltyDays: 2 }),
+    null,
+  );
+  assert.equal(peekStricterConfirmation(now, { minutes: 8, intervalHours: 8 }), null);
+  // Mixed: the stricter parts are confirmed and the looser ones named as waiting.
+  const mixed = peekStricterConfirmation(now, {
+    minutes: 15,
+    intervalHours: 12,
+    bonusPenaltyDays: 2,
+  });
+  assert.deepEqual(mixed?.stricter, ["Time between peeks becomes 12 h (from 8 h)."]);
+  assert.deepEqual(mixed?.waiting, [
+    "Longer peeks (15 min) wait 4 days.",
+    "Shorter-lasting bonus peek costs (2 days) wait 4 days.",
+  ]);
+  assert.deepEqual(
+    peekStricterConfirmation(now, { minutes: 5, intervalHours: 6 })?.waiting,
+    ["A shorter time between peeks (6 h) waits 4 days."],
+  );
+  // Without bonusPenaltyDays the request keeps the waiting value, as the host does.
+  const waitingDays = {
+    ...now,
+    bonusPenaltyDays: 6,
+    pendingBonusPenaltyDays: { value: 2, effectiveAt: inMinutes(60) },
+  };
+  assert.deepEqual(
+    peekStricterConfirmation(waitingDays, { minutes: 7, intervalHours: 8 }),
+    {
+      title: "Make peeks stricter?",
+      stricter: ["Peeks become 7 min (from 8)."],
+      waiting: ["Shorter-lasting bonus peek costs (2 days) wait 4 days."],
+      note: "This applies now. Making it less strict again takes 4 days.",
+    },
+  );
+  // A host without bonus peeks: days are never compared.
+  assert.equal(
+    peekStricterConfirmation({ minutes: 8, intervalHours: 8 }, {
+      minutes: 8,
+      intervalHours: 8,
+      bonusPenaltyDays: 9,
+    }),
+    null,
+  );
+  // Several stricter parts at once.
+  assert.deepEqual(
+    peekStricterConfirmation(now, { minutes: 6, intervalHours: 12, bonusPenaltyDays: 6 })
+      ?.stricter,
+    [
+      "Peeks become 6 min (from 8).",
+      "Time between peeks becomes 12 h (from 8 h).",
+      "Bonus peek costs last 6 days (from 4).",
+    ],
+  );
 });

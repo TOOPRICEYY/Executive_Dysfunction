@@ -1232,6 +1232,10 @@
   .dialog-heading h2 {
     font-size: 20px;
   }
+  /* A confirmation's answers are full-size targets on every screen. */
+  dialog.short .dialog-actions button {
+    min-height: 44px;
+  }
   .dialog-heading button {
     display: grid;
     place-items: center;
