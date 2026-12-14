@@ -550,15 +550,18 @@ test("effective length and penalties: what is taken off and when it comes back",
 });
 
 test("running bonus peeks say so in the banner and the chooser", () => {
+  // Every instant is measured from the same `now`: a second clock read a
+  // millisecond later would round "6 min left" up to 7.
   const now = new Date();
+  const at = (m: number) => inMinutes(m, now.getTime());
   const groups = [
     { id: "social", name: "Social" },
     { id: "news", name: "News" },
   ];
   const bonus = {
     groupID: "social",
-    startedAt: inMinutes(-2),
-    endsAt: inMinutes(6),
+    startedAt: at(-2),
+    endsAt: at(6),
     bonus: true,
   };
   assert.equal(
@@ -570,7 +573,7 @@ test("running bonus peeks say so in the banner and the chooser", () => {
       peek({
         activePeeks: [
           bonus,
-          { groupID: "news", startedAt: inMinutes(-5), endsAt: inMinutes(3) },
+          { groupID: "news", startedAt: at(-5), endsAt: at(3) },
         ],
       }),
       groups,

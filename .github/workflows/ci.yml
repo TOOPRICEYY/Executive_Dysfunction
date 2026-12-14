@@ -61,7 +61,14 @@ jobs:
           command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
           xcodegen generate
       - name: Run hostless DesktopEnforcementTests
-        run: xcodebuild test -project Holdfast.xcodeproj -scheme DesktopEnforcementTests -destination 'platform=macOS'
+        # The runner has no Apple development certificate. This bundle has no
+        # host app and no entitlements, so it is signed ad hoc ("sign to run
+        # locally") instead of with the team's Mac Development identity.
+        run: >
+          xcodebuild test -project Holdfast.xcodeproj -scheme DesktopEnforcementTests
+          -destination 'platform=macOS'
+          CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=
+          PROVISIONING_PROFILE_SPECIFIER=
       - name: Build AppleSharedUI Swift package
         working-directory: Platform/AppleSharedUI
         run: swift build
