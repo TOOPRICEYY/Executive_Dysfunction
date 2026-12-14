@@ -684,10 +684,28 @@ const noOverflow = async (page: import("@playwright/test").Page) => {
   expect(
     await page.evaluate(() => document.documentElement.scrollWidth),
   ).toBeLessThanOrEqual(page.viewportSize()!.width);
-  for (const d of await page.getByRole("dialog").all())
+  for (const d of await page.getByRole("dialog").all()) {
+    // On failure, name the innermost elements that stick out past the
+    // dialog, so an engine-only overflow can be traced from the CI log.
+    const culprits = await d.evaluate((v) => {
+      const edge = v.getBoundingClientRect().left + v.clientWidth + 0.5;
+      const out = [...v.querySelectorAll("*")].filter(
+        (e) => e.getBoundingClientRect().right > edge,
+      );
+      return out
+        .filter((e) => !out.some((o) => o !== e && e.contains(o)))
+        .slice(0, 8)
+        .map((e) => {
+          const r = e.getBoundingClientRect();
+          const cls = typeof e.className === "string" ? e.className : "";
+          return `${e.tagName.toLowerCase()}.${cls} "${(e.textContent ?? "").trim().slice(0, 40)}" left=${Math.round(r.left)} width=${Math.round(r.width)} parent=${e.parentElement?.tagName.toLowerCase()}.${e.parentElement?.className}`;
+        });
+    });
     expect(
       await d.evaluate((v) => v.scrollWidth - v.clientWidth),
+      `sticking out of the dialog: ${JSON.stringify(culprits, null, 1)}`,
     ).toBeLessThanOrEqual(0);
+  }
 };
 
 // Everything the retired "Advanced native controls" window held on a Mac is
