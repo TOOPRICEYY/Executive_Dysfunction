@@ -264,12 +264,14 @@ function GroupRowButton({
     >
       <span className="state-bar" aria-hidden="true" />
       <span className="row-copy">
-        <strong>{g.name}</strong>
+        <span className="row-title">
+          <strong>{g.name}</strong>
+          <small>{targetSummary(g, websites)}</small>
+        </span>
         <span className="row-headline">{headline}</span>
         {g.status === "unsupported" && (
           <span className="row-warning">{g.detail}</span>
         )}
-        <small>{targetSummary(g, websites)}</small>
       </span>
       <LockChip
         kind={g.changePolicy.kind}

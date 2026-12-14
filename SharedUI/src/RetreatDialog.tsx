@@ -149,7 +149,7 @@ export function RetreatDialog({
             </label>
           </div>
           <fieldset>
-            <legend>Blocking Groups</legend>
+            <legend>Blocking groups</legend>
             {choices.map((g) => (
               <label className="check" key={g.id}>
                 <input

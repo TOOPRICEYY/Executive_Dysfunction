@@ -44,7 +44,7 @@ export function History({
     <div className={inline ? "history-page" : "dialog-content"}>
       <div className="time-row">
         <label>
-          Blocking Group
+          Blocking group
           <select value={group} onChange={(e) => setGroup(e.target.value)}>
             <option value="all">All groups</option>
             {[...groupNames].map(([id, name]) => (

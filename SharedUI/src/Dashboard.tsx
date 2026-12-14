@@ -166,9 +166,9 @@ export function Dashboard({
   const passBack = pass ? nextBackText(pass) : null;
   const passActive = pass ? activeHallPassText(pass, snapshot.groups) : null;
   const hallPassAction = pass && passState && hallPass && (
-    <div className="hall-pass-action" data-hall-pass-action>
+    <div className="action-group" data-hall-pass-action>
       <button
-        className="hall-pass-button"
+        className="quick-action"
         disabled={busy || !passState.usable}
         onClick={hallPass.onOpen}
       >
@@ -176,7 +176,7 @@ export function Dashboard({
         {hallPassButtonText(pass)}
       </button>
       {(passState.reason || passBack) && (
-        <p className="hall-pass-note">
+        <p className="action-note">
           {passState.reason && (
             <span data-hall-pass-unavailable>{passState.reason}</span>
           )}
@@ -191,16 +191,20 @@ export function Dashboard({
   const peekNext = peeks ? nextPeekText(peeks) : null;
   const peekable = peeks ? peekChoices(snapshot.groups) : [];
   const peekAction = peeks && peekState && peek && (
-    <div className="hall-pass-action" data-peek-action>
+    <div className="action-group" data-peek-action>
       <button
-        className="hall-pass-button"
+        className="quick-action"
         disabled={busy || !peekState.usable || !peekable.length}
         onClick={peek.onOpen}
       >
         <Eye size={15} aria-hidden="true" />
         {peekButtonText(peeks)}
       </button>
-      <p className="hall-pass-note">
+      <p
+        className={
+          peekState.usable && peekable.length ? "sr-only" : "action-note"
+        }
+      >
         {peekState.usable ? (
           <span data-peek-available>
             {peekable.length
@@ -231,8 +235,25 @@ export function Dashboard({
   const groupsPanel = (
     <section className="object-panel" aria-label="Blocking Groups">
       <header className="panel-heading">
-        <h2>Blocking Groups</h2>
+        <h2>Blocking groups</h2>
         <span className="count-badge">{total}</span>
+        {!compact && (onNew || (presets.length > 0 && total > 0)) && (
+          <div className="group-actions">
+            {presets.length > 0 && total > 0 && (
+              <PresetMenu
+                presets={presets}
+                disabled={busy}
+                onPick={(p) => onPreset?.(p)}
+              />
+            )}
+            {onNew && (
+              <button className="primary" disabled={busy} onClick={onNew}>
+                <Plus size={15} weight="bold" aria-hidden="true" />
+                New blocking group
+              </button>
+            )}
+          </div>
+        )}
       </header>
       {total === 0 && snapshot.workspaceUnavailable ? (
         // No groups arrived because the workspace could not be read, not
@@ -340,8 +361,8 @@ export function Dashboard({
             </span>
             <small>{r.groupNames.join(" · ")}</small>
             {r.detail && <small data-retreat-detail>{r.detail}</small>}
+            <span className="chip">{changePolicyText(r.changePolicyLabel)}</span>
           </span>
-          <span className="chip">{changePolicyText(r.changePolicyLabel)}</span>
           <ArrowUpRight size={14} weight="bold" aria-hidden="true" />
         </button>
       ))}
@@ -372,56 +393,47 @@ export function Dashboard({
         </div>
       )}
       {peeks?.active && <PeekBanner peek={peeks} groups={snapshot.groups} />}
-      <header
-        className={`now-header${compact ? " hero" : ""}${compact && blocking ? " is-blocking" : ""}`}
-      >
-        <h1>{nowHeadline(snapshot)}</h1>
-        <p className="heading-detail" data-testid="dashboard-next-change">
-          {nextLine(snapshot)}
-        </p>
-        {snapshot.lockdown && (
-          <p className="row-badge" data-lockdown>
-            <ShieldCheck size={13} aria-hidden="true" /> Lockdown:{" "}
-            {snapshot.lockdown.groupNames.join(", ")} · ends{" "}
-            {relativeMoment(snapshot.lockdown.endsAt)}
-          </p>
+      <header className="now-header">
+        <div className="now-status">
+          {blocking && (
+            <ShieldCheck size={28} weight="duotone" aria-hidden="true" />
+          )}
+          <div>
+            <h1>{nowHeadline(snapshot)}</h1>
+            <p className="heading-detail" data-testid="dashboard-next-change">
+              {nextLine(snapshot)}
+            </p>
+            {snapshot.lockdown && (
+              <p className="row-badge" data-lockdown>
+                <ShieldCheck size={13} aria-hidden="true" /> Lockdown:{" "}
+                {snapshot.lockdown.groupNames.join(", ")} · ends{" "}
+                {relativeMoment(snapshot.lockdown.endsAt)}
+              </p>
+            )}
+          </div>
+        </div>
+        {(onLockdown || hallPassAction || peekAction) && (
+          <div className="quick-actions">
+            {onLockdown && (
+              <button
+                className="quick-action"
+                disabled={busy}
+                onClick={onLockdown}
+              >
+                <ShieldCheck size={16} aria-hidden="true" />
+                {lockdownLabel}
+              </button>
+            )}
+            {hallPassAction}
+            {peekAction}
+          </div>
         )}
-        {compact && onLockdown && (
-          <button className="hero-button" disabled={busy} onClick={onLockdown}>
-            <ShieldCheck size={15} aria-hidden="true" />
-            {lockdownLabel}
-          </button>
-        )}
-        {hallPassAction}
-        {peekAction}
       </header>
       {prominent && device}
       <div className={`dashboard-columns${retreatsPanel ? "" : " single"}`}>
         {groupsPanel}
         {retreatsPanel}
       </div>
-      {!compact && (onNew || presets.length > 0 || onLockdown) && (
-        <div className="dashboard-actions">
-          {onNew && (
-            <button className="primary" disabled={busy} onClick={onNew}>
-              New blocking group
-            </button>
-          )}
-          {presets.length > 0 && total > 0 && (
-            <PresetMenu
-              presets={presets}
-              disabled={busy}
-              onPick={(p) => onPreset?.(p)}
-            />
-          )}
-          <span className="spacer" />
-          {onLockdown && (
-            <button disabled={busy} onClick={onLockdown}>
-              {lockdownLabel}
-            </button>
-          )}
-        </div>
-      )}
       {total > 0 && (
         <ScheduleLanes
           snapshot={snapshot}

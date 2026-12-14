@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { Moon, Sun } from "@phosphor-icons/react";
 import type {
   AppLockSettings,
   Capability,
@@ -637,7 +638,12 @@ export function ThemeSwitch() {
             aria-pressed={theme === value}
             onClick={() => choose("theme", value)}
           >
-            {value}
+            {value === "light" ? (
+              <Sun size={16} aria-hidden="true" />
+            ) : (
+              <Moon size={16} aria-hidden="true" />
+            )}
+            {value === "light" ? "Light" : "Dark"}
           </button>
         ))}
       </div>

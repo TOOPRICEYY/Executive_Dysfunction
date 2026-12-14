@@ -815,7 +815,7 @@ export function GroupEditor({
 
   return (
     <Modal
-      title={isNew ? "New Blocking Group" : "Edit Blocking Group"}
+      title={isNew ? "New blocking group" : "Edit blocking group"}
       onClose={onClose}
       busy={busy}
       wide

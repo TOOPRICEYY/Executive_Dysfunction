@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { CaretDown, LockKey, LockOpen } from "@phosphor-icons/react";
+import { CaretDown, LockKey, LockOpen, X } from "@phosphor-icons/react";
 import type { UnlockState } from "./contract.ts";
 import { when } from "./view-format.ts";
 import { unlockView } from "./controls.ts";
@@ -181,7 +181,7 @@ export function Modal({
             aria-label="Close dialog"
             onClick={requestClose}
           >
-            Close
+            <X size={18} aria-hidden="true" />
           </button>
         </header>
         {confirming && (

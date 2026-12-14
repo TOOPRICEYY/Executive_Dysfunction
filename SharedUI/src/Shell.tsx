@@ -175,7 +175,7 @@ export function TopBar({
                   disabled={busy}
                   onClick={add.onNewGroup}
                 >
-                  <Plus size={16} aria-hidden="true" /> New Blocking Group
+                  <Plus size={16} aria-hidden="true" /> New blocking group
                 </button>
               )}
               {add.onNewRetreat && (
@@ -184,7 +184,7 @@ export function TopBar({
                   disabled={busy}
                   onClick={add.onNewRetreat}
                 >
-                  <House size={16} aria-hidden="true" /> New Retreat
+                  <House size={16} aria-hidden="true" /> New retreat
                 </button>
               )}
               {add.onPreset &&
@@ -226,7 +226,7 @@ export function Sidebar({
           onPage("Status");
         }}
       >
-        HOLDFAST
+        Holdfast
       </a>
       {navigation}
       <nav aria-label="Preferences">
