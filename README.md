@@ -1,101 +1,568 @@
 # Holdfast
 
-An iPhone Screen Time controller with native macOS enforcement and an experimental Windows application-network service, built with Apple's `FamilyControls`, `ManagedSettings`, `DeviceActivity`, Network Extension, and on-device `FoundationModels` frameworks, plus Windows Filtering Platform components.
+Holdfast blocks the apps and websites you choose, at the times you choose, on
+iPhone, Mac and Windows, and makes those blocks deliberately hard for *you* to
+undo in a weak moment. It is published on the App Store as **Digital Holdfast**.
 
-Every screen is one shared React/TypeScript bundle, shown in WebKit on iOS and
-macOS and in WebView2 on Windows; it and its native adapters are documented in
-[SharedUI/README.md](SharedUI/README.md). Build `SharedUI` with `npm ci && npm run build`
-before building the Apple targets or the Windows `-SharedUI` package. The older
-native SwiftUI views remain only behind the Mac `--native-ui` launch flag and as
-the fallback when the bundle is missing from the app. Windows is experimental:
-per-application network blocking only, no website filtering, and no settings
-sync with Apple devices ([Platform/Windows/README.md](Platform/Windows/README.md)).
+The whole design rests on one asymmetry:
 
-## What this prototype supports
+> **Making a block stricter is always instant. Making it looser always costs something:** typing, waiting, or spending a limited allowance.
 
-- User-selected apps, websites, and Apple activity categories through `FamilyActivityPicker`.
-- Multiple recurring weekly blocking windows.
-- Daily usage thresholds for selected apps, categories, and web domains.
-- A normal block-list mode and a **Fortress allow-list mode** that shields every app and website except selected exceptions. The controlling app is automatically exempt from Apple's `.all` shield policy.
-- Explicit domain blocking and optional on-device AI classification of domains the user types or pastes. Domain names never leave the device.
-- An anti-uninstall option using `ManagedSettingsStore.application.denyAppRemoval`.
-- **Per-rule lockdown severity**: every rule independently chooses App Default, No Edit Lock, Passage Only, Delayed Unlock, or Repeated Confirmations. Delays can range from 0 to 365 days, and unlocking one rule never unlocks another. Repeat-confirmation rules create a checkpoint every 24 hours; each requires a newly generated passage and missing its configurable window cancels only that rule's request.
-- Optional **passage-gated temporary access per group**. A grant lasts 1, 5, 10, 30 or 60 minutes, or 2, 4 or 8 hours, and grants in one session add up to at most the group's session maximum (1 to 480 minutes); only durations that still fit are offered. A grant longer than an hour needs twice the passage a one-hour grant would need at that moment (capped at 38,400 words). The first grant in a session uses the group's access passage (20–300 words, set separately from its change passage); each further grant in the same session doubles the length, up to 128× the base. The accumulated expiry and grant counter survive relaunch and reset only after the session expires. Optional passage backoff adds friction across sessions; see [Docs/TemporaryAllowanceBackoff.md](Docs/TemporaryAllowanceBackoff.md). On iPhone a grant uses one Device Activity monitor slot so the extension can restore scheduled and usage-limit shields at expiry.
-- Optional **wait before temporary access opens** (0–1,440 minutes per group). After the passage is accepted the group keeps blocking, shown as "waiting" with the opening time, until the wait ends; the pending grant can be cancelled without a passage. The wait is part of the group's lock, so lowering it is a weakening that needs that group's unlock.
-- **Hall passes** (per device). Each device gets its own allowance, 2 per rolling week by default. A used pass comes back exactly 7 days after it was used, judged by trusted time. To use one, choose one or more Blocking Groups, a duration (30 minutes, or 1, 2, 4 or 8 hours) and type an explanation of at least 20 characters (trimmed, counted as characters, not words). There is no passage and no wait. The groups stop blocking on this device only; other devices keep blocking. One runs at a time. It can be ended early, but the pass is not given back. "Hall passes per week" (0–7) is synced so every device uses the same number. Lowering it applies at once. Raising it is a loosening, so it applies 7 days later and can be cancelled until then. Use is counted in the device's protected storage: the data-protection Keychain on the Mac, the app group on iPhone, and the service's local document on Windows. It never syncs and never touches the temporary-access ledger, budget or backoff. Each pass is recorded in bypass history with its explanation.
-- **Peeks** (per device, per Blocking Group). A peek is a short look at one group. Each group has its own peek: one per rolling interval on this device, available again 8 hours (by default) after that group's last peek started, lasting 8 minutes by default. Peeking one group never uses another group's peek, so several groups can be peeked at the same time, each from its own allowance. There is no passage and no reason. A peek pauses one group that is blocking right now, on this device only. It cannot be extended and ends on its own. The dashboard offers a one-tap **Peek** on each group that can be peeked at now; the header sums them up ("2 peeks available", or "Next peek at 9:40 PM") and opens a chooser that lists every group with its own peek's state. Peek length (1–30 minutes) and the time between a group's peeks (1–24 hours) are synced. A shorter peek or a longer gap applies at once; a longer peek or a shorter gap applies 7 days later and can be cancelled. Upgrading from the earlier device-wide peek never grants one: a peek used before the upgrade counts against every group it named, and one with no recorded groups counts against every group until it ages out. Each peek is recorded in bypass history as "Peek" for its group.
-- **Bonus peeks.** When a group's own peek is used up, its row (and the chooser) offers a **Bonus peek** instead of only "Next peek at…". It needs everything a peek needs (blocking now, the group's switch on, no lockdown or running Retreat holding it, no peek already running on it), opens that one group on this device only, ends on its own, cannot be extended or ended early, and leaves the group's regular peek timer alone. It has a cost. Every peek lasts the *effective length*: the peek length setting less every unexpired bonus-peek cost, never under 1 minute (regular peeks included). A bonus peek lasts the effective length L at the moment it is taken and costs ceil(L/5) minutes (8 → 2, 6 → 2, 4 → 1, 30 → 6) until "Bonus peek cost lasts" days later (default 4, 1–14, synced with the other peek settings; a shorter value applies 7 days later and can be cancelled, a longer one at once, and costs already taken keep the expiry they were given). A bonus peek that would take peeks under 1 minute is refused. Before confirming, the screen says what it costs ("Lasts 8 min. Costs 2 min: your peeks become 6 min until Fri 9:40 AM."), and the peek header and settings show the current length and when each cost comes back. History records it as "Bonus peek" with its cost.
-  - **Costs are not local.** On Apple devices each cost is a record {id, start, minutes, expiry, device} kept in iCloud key-value storage, one key per record, and unioned by id on every device; merging never removes or lowers a record (the same id seen twice keeps the larger minutes and later expiry). Each device also keeps a protected local copy (the Keychain-backed lock ledger on the Mac, the app group on the iPhone) that is unioned with iCloud and written back, so deleting or editing an iCloud key or the local copy cannot remove a cost. Records leave only once expired by trusted time. A damaged or out-of-bounds record is clamped toward the stricter reading, never dropped: minutes to 1–30, expiry to at most 14 days after its start, and a start more than 5 minutes in the future to now plus 5 minutes. Windows has no iCloud: it keeps its costs in its own device document, so they apply on that PC only.
-- **What hall passes and peeks can pause.** They pause a group's schedule and usage limit only. They never lift a lockdown session or a running Retreat (its copies, or a Blocking Group a running Retreat holds). They also skip a group whose "Hall passes and peeks can pause this group" switch is off. The switch is on by default, syncs, and is part of the group's lock: turning it back on for a locked group needs that group's unlock (it is a weakening wherever same-or-stricter is checked), while turning it off is always allowed and ends a running pause for that group.
-- **How each platform enforces them.**
-  - **iPhone:** a running pass lifts its groups' schedule and usage shields. One Device Activity monitor per running pass (every running peek holds its own) restores them at its end with the app closed. iOS allows 20 monitors; if none is free, the pass or peek is refused with a message saying so. A pass ending never re-shields a group another running pass still pauses.
-  - **Mac:** the app publishes the pass in the signed desktop policy as per-rule `hallPassStartedAt`/`hallPassUntil` or `peekStartedAt`/`peekUntil`. The filter honours a pass only from its start to its end. It caps a hall pass at 8 hours and a peek at 30 minutes from the start (each rule's own fields, so concurrent peeks on different groups each end on their own), never against a lockdown session or on a Retreat copy, and judges by both wall and trusted time. A filter built before these fields refuses the policy or drops the fields, and keeps blocking either way. The block page does not offer them.
-  - **Windows:** the service applies the same rules to application blocking.
-- Locked rules can still be opened and drafted. At Save, the app compares the draft with the persisted rule and accepts it without an unlock only when at least one protection is stricter and no dimension is weaker: broader blocked scope/time, a lower usage limit, enabling the rule, fewer Fortress exceptions, or stronger lockdown. Neutral, mixed, and incomparable changes require that rule's normal unlock flow.
-- Passage entry includes an on-demand word-level diff after tapping **Check Passage**: matching words are green, incorrect or extra words are red, and omitted expected words are faded red with strikethrough. The result is a snapshot and does not update while typing. It follows the same case-insensitive and whitespace-collapsed rules as final confirmation.
-- An **app-wide settings lockdown** remains available for global controls such as anti-uninstall and as the inherited configuration for rules using App Default. The final passage/checkpoint opens a configurable editing window before lockdown re-arms. While any lockdown is enabled, Managed Settings requires automatic date and time so countdowns cannot be bypassed by manually moving the clock. Adding or tightening protections is always allowed. This is deliberate friction enforced in-app, not a cryptographic guarantee.
-- A Device Activity monitor extension and custom shield configuration/action extensions.
-- A native **approval-free macOS web-enforcement companion**. It edits names, enabled state, schedules, usage limits, explicit domains, website-category choices, enforcement mode, desktop application identities, and per-rule lockdown severity through iCloud key-value storage. Its single Network Extension system extension filters flows on socket hostname, HTTP Host, and TLS SNI, refuses Encrypted Client Hello and unnamed QUIC so a readable name is always required, and blocks common encrypted-DNS endpoints and dedicated DoT/DoQ ports. It registers no packet provider: hosting one crashed the extension, and macOS drops all traffic while a content filter is not answering, so that crash appeared as a machine-wide outage. It retains its last accepted policy in its private Keychain namespace and rejects rollback. The app shows the revision the filter reports it is actually enforcing and warns when that is behind what was published, because a policy the filter never accepted is otherwise invisible: the rules simply stop having any effect.
-- An **experimental Windows application-network service** under `Platform/Windows`, built for ARM64 and x64 and tested in an ARM64 UTM VM. A LocalSystem service atomically maintains dynamic IPv4/IPv6 Windows Filtering Platform filters that block the network access of selected applications; it does no website filtering. A WebView2 host shows the same shared React UI and talks to the service over a named pipe. There is no settings sync with Apple devices (a CloudKit development sign-in and round-trip harness exists, but it is not sync) and no production signing. The separate kernel process guard remains unbuilt and is not deployed.
+| ![Dashboard on a desktop](Docs/images/dashboard-desktop.png) | ![Dashboard on a phone](Docs/images/dashboard-phone.png) |
+| :--: | :--: |
+| Mac and Windows | iPhone |
 
-- **Tamper resistance on macOS (2026-09-29).** Lock and pause state lives in the data-protection Keychain instead of editable plists; published pauses are capped at the group's session maximum by both the app and the filter; the filter checks the wall clock against the continuous clock and enforces the union of both times when they disagree; locked groups weakened from another device (or by an Activity Group edit) keep their stricter form for their own unlock delay; switching the filter off in System Settings is journaled and re-armed after 15 minutes; Retreats start and end in the filter on their planned times; and a tamper journal is mirrored to iCloud. The passage-gated **Disable Blocking** remains the instant emergency fallback and is now recorded in bypass history. See `Docs/SecurityHardening-2026-09-29.md`.
-- **Presets and reflection.** "Start from preset" adds Work hours, Evenings off, Deep-work retreat or Hard block, with ready-made Activity Groups (including VPN and proxy apps). Temporary access asks a short reflection question whose answer is saved with the bypass.
+<sub>Screenshots come from the shared interface's built-in preview (`?preview=1`), which uses sample data and enforces nothing.</sub>
 
-## Hard platform limits
+## Contents
 
-1. **Restrictions do not survive deletion of the controlling app as an independent configuration.** The consumer-safe design is to prevent deletion while protection is enabled. If Screen Time authorization is revoked, or if the app is removed after anti-uninstall is disabled, the app can no longer guarantee enforcement.
-2. `denyAppRemoval` prevents removal of all applications, not only this application.
-3. Outside the EU-only `approvedWithDataAccess` mode introduced in iOS 26.4, Apple exposes selected apps, categories, and visited sites as opaque tokens. This app therefore classifies only domains the user explicitly enters. It cannot silently inspect or export browsing history.
-4. Fortress mode can make individual application and web-domain tokens exceptions to an `.all` policy. Apple's API does not support making an opaque *category token* an exception to `.all`, so category selections are used by block-list rules, not allow-list exceptions.
-5. Device Activity thresholds are callbacks from iOS, not a real-time foreground-app feed. Enforcement accuracy is ultimately controlled by the operating system.
-6. Screen Time APIs require a physical-device test for reliable validation. Simulator testing is useful for UI and pure logic only.
-7. iOS caps concurrent Device Activity schedules at roughly 20 per app. This project consolidates every time block to one daily monitor regardless of selected weekdays, and combines every rule's usage threshold into one shared daily monitor. The iPhone diagnostics report shows the monitor budget.
-8. `ManagedSettings` and `DeviceActivity` are unavailable on macOS, so the Mac does not use the consumer Screen Time API. The Mac edition requires the standard Network Extensions and System Extension capabilities and matching profiles, but not the manually approved Endpoint Security entitlement. Opaque iPhone `FamilyActivitySelection` tokens never enter iCloud and are preserved when a Mac edit is applied.
-9. Desktop enforcement is resistant to a standard-user account, not to the device owner with administrator/recovery access. Both desktop designs retain an explicit, visible administrator removal path. They do not hide services or attempt to survive an authorized OS recovery or reinstallation.
-10. macOS enforcement matches on the connection, not on DNS, so changing the system or browser DNS server does not bypass it. Inspection covers Network Extension hostname/URL metadata, HTTP Host, and TLS ClientHello SNI; fragmented ClientHellos remain held until classifiable, while Encrypted Client Hello, TLS without SNI, and unnamed QUIC are refused so a TLS retry cannot escape without a readable name. Dedicated DoT/DoQ ports and common public DoH hostnames are blocked while a web rule is active. Block-list rules release unidentified non-TLS traffic, because an outage is a worse failure than a missed flow; Fortress mode fails closed for all unidentified traffic, while always permitting loopback, link-local and private-range destinations. VPNs and full tunnels, non-TLS protocols carrying no readable name, and previously established connections remain fundamental limits without MDM or a forced secure gateway.
-11. Windows application-network enforcement has bounded IPv4 runtime coverage in an ARM64 VM; executable-launch enforcement remains an unbuilt prototype. Windows domain/category filtering is not implemented and needs a separate design covering DoH, QUIC, VPNs, IPv6, and sleep/resume.
+- [Status by platform](#status-by-platform)
+- [The model in one picture](#the-model-in-one-picture)
+- [Vocabulary](#vocabulary)
+- [Is this blocked right now?](#is-this-blocked-right-now)
+- [Ways through a block](#ways-through-a-block)
+- [Changing a group: the Lock](#changing-a-group-the-lock)
+- [Committing ahead: lockdowns and Retreats](#committing-ahead-lockdowns-and-retreats)
+- [What syncs and what stays on the device](#what-syncs-and-what-stays-on-the-device)
+- [How it is built](#how-it-is-built)
+- [What Holdfast cannot do](#what-holdfast-cannot-do)
+- [Build and run](#build-and-run)
+- [Releases and updates](#releases-and-updates)
+- [Further reading](#further-reading)
 
-## Configure and run
+## Status by platform
 
-1. The project uses `com.GabrielPrice.ExecutiveDysfunction` and the `group.com.GabrielPrice.ExecutiveDysfunction` App Group. Register these explicit identifiers in the Apple Developer account. Keep the iOS and macOS app targets on the same cross-platform bundle identifier.
-2. In Apple Developer Certificates, Identifiers & Profiles, enable the App Group for the main app and every extension that uses it.
-3. Add the Family Controls capability to the iOS app and all three extensions. Development signing can use the development entitlement; App Store distribution requires Apple approval for **Family Controls (Distribution)** for every affected bundle identifier.
-4. Enable iCloud **Key-value storage** for the shared iOS/macOS app identifier. Both app targets use `$(TeamIdentifierPrefix)com.GabrielPrice.ExecutiveDysfunction` for `com.apple.developer.ubiquity-kvstore-identifier`.
-5. Generate the Xcode project:
+| | iPhone | Mac | Windows |
+| --- | :--: | :--: | :--: |
+| **Maturity** | TestFlight | Developer ID release, auto-updating | Experimental, unsigned developer package |
+| **How it blocks** | Apple Screen Time shields | Network Extension content filter | Per-application network filters (Windows Filtering Platform) |
+| Block websites | ✅ | ✅ | ❌ |
+| Block apps | ✅ the app itself | ✅ the app's network connections | ✅ the app's network connections |
+| Block categories | ✅ Apple's app categories | ✅ website categories | ❌ |
+| Weekly schedule | ✅ | ✅ | ✅ |
+| Daily usage limit | ✅ | ❌ | ❌ |
+| "Everything except…" mode | ✅ apps and websites | ✅ websites | ❌ |
+| Lock on changes | ✅ | ✅ | ✅ |
+| Temporary access | ✅ | ✅ | ✅ |
+| Hall passes and peeks | ✅ | ✅ | ✅ |
+| Lockdowns and Retreats | ✅ | ✅ | ❌ |
+| Choose which groups a device enforces | ✅ | ✅ | ❌ |
+| Settings sync | ✅ iCloud | ✅ iCloud | ❌ stands alone |
+| Bypass history | ✅ | ✅ | ✅ |
+| Blocks deleting the app | ✅ (blocks deleting *any* app) | ❌ | ❌ |
 
-   ```sh
-   xcodegen generate
-   ```
+Windows details are in [Platform/Windows/README.md](Platform/Windows/README.md). Do not rely on the Windows build as a real blocker yet.
 
-### One-click local macOS deployment
+## The model in one picture
 
-Double-click [Deploy Holdfast.command](<Deploy Holdfast.command>) in Finder, or
-run `./Deploy\ Holdfast.command` from Terminal. It regenerates the Xcode
-project, builds a signed Debug app, installs it at `/Applications/Holdfast.app`,
-and verifies its signature. It does not launch Holdfast or change web
-enforcement state.
+Everything you configure is a **Blocking Group**. A group answers four questions.
 
-6. For macOS enforcement, enable the standard **Network Extensions** capability for the containing Mac app ID and `com.GabrielPrice.ExecutiveDysfunction.WebFilter`, then regenerate their profiles. Debug uses the development-profile value `content-filter-provider`; Release keeps `content-filter-provider-systemextension` for Developer ID distribution. Sign both targets with the same team and notarize Developer ID releases. No Endpoint Security capability request is used by this edition. An unsigned build can compile the code but cannot activate the filter.
+```mermaid
+flowchart LR
+    G(["Blocking Group"])
+    G --> W["<b>What</b><br/>websites, apps, categories<br/>or everything except them"]
+    G --> T["<b>When</b><br/>weekly blocked times<br/>and an optional daily limit"]
+    G --> L["<b>Lock</b><br/>what it costs to loosen,<br/>switch off or delete the group"]
+    G --> O["<b>Ways through</b><br/>whether temporary access,<br/>hall passes and peeks apply"]
+```
 
-### Compatibility identifiers retained after the Holdfast rename
+The same four sections make up the group editor:
 
-Holdfast intentionally retains the original Apple bundle IDs, App Group, Keychain access groups, Network Extension identifier, launch-daemon label, and `/Library/Application Support/ExecutiveDysfunction` support directory. These identifiers are installation and security boundaries rather than displayed branding. Changing them in place would orphan existing preferences, credentials, the installed system extension, and recovery state; new installations and upgrades therefore continue to use them while presenting Holdfast everywhere users see the product.
-7. Open `Holdfast.xcodeproj` and run the `Holdfast` scheme only on a physical iPhone. Run `HoldfastMac` on a Mac signed into the same iCloud account; its installed name is **Holdfast**. The iOS target explicitly opts out of “Designed for iPhone/iPad on Mac” because Screen Time authorization cannot communicate with its iOS helper there. The signing team is stored in `project.yml`, so `xcodegen generate` preserves it.
-8. Grant Screen Time access on the iPhone before creating rules. On Mac, choose **Install / turn on web filter** in the status banner, approve the system extension/content filter locally in System Settings, and restart if macOS requests it. **Remove Network Extension…** under **Filter controls** is the deliberate, passage-protected administrator removal path.
+| When | Lock | Ways through |
+| :--: | :--: | :--: |
+| ![Schedule painter](Docs/images/editor-when.png) | ![Lock section](Docs/images/editor-lock.png) | ![Temporary access section](Docs/images/editor-temporary-access.png) |
 
-If bundle IDs change, update `project.yml`, the `Config/*.entitlements` files and the constants in `Sources/DesktopShared/DesktopEnforcementPolicy.swift`. If the Apple team changes, update every place that holds the team ID: `project.yml` (`DEVELOPMENT_TEAM`), `Sources/DesktopShared/DesktopEnforcementPolicy.swift` (the explicit Keychain access-group prefix), `Config/ExportOptions-TestFlight.plist` (`teamID`) and `Scripts/release-mac-developer-id.zsh` (`HOLDFAST_TEAM_ID` / default `TEAM`), then regenerate `Holdfast.xcodeproj`. The entitlement files use `$(TeamIdentifierPrefix)` and need no change.
+Groups are independent. A website or app is blocked if **any** group in force names it, so pausing one group does not open something a second group also covers.
 
-### Releases
+## Vocabulary
 
-- **Mac (Developer ID, notarized).** `Scripts/release-mac-developer-id.zsh` builds the shared bundle and an unsigned Release app, signs the app and web filter inside out with a Developer ID Application identity, notarizes and staples it. It needs that identity in the keychain (override its name with `HOLDFAST_SIGN_IDENTITY` and the team ID with `HOLDFAST_TEAM_ID`), Developer ID provisioning profiles for the app and the web filter in `HOLDFAST_PROFILE_DIR`, and an App Store Connect API key given as `ASC_KEY_PATH`, `ASC_KEY_ID` and `ASC_ISSUER_ID`. `HOLDFAST_DERIVED_DATA` overrides the build directory. Output: `build/mac-release/Holdfast-<version>-<build>.zip`. `--skip-notarize` stops after signing. The Mac app is not distributed through TestFlight because Release uses `content-filter-provider-systemextension`, which only Developer ID profiles carry.
-- **iPhone (TestFlight).** There is no script. Archive the `Holdfast` scheme in Release for `generic/platform=iOS` with `-allowProvisioningUpdates`, then run `xcodebuild -exportArchive` with `-exportOptionsPlist Config/ExportOptions-TestFlight.plist` (destination `upload`) and the API key flags `-authenticationKeyPath`, `-authenticationKeyID` and `-authenticationKeyIssuerID`. The export does not change version numbers, so raise `CURRENT_PROJECT_VERSION` in `project.yml` above the last uploaded build first. Distribution requires the Family Controls (Distribution) entitlement on all four iOS bundle identifiers.
+| Term | Meaning |
+| --- | --- |
+| **Blocking Group** | One set of targets with its own schedule, Lock and ways through. The unit of everything. |
+| **Passage** | A block of generated text you must retype exactly (ignoring capitals and extra spaces). It is friction, not a password: there is nothing to remember, only effort to spend. |
+| **Lock** | What it takes to *change* a group for the worse. It never pauses blocking. |
+| **Temporary access** | A timed pause of one group, bought by typing a passage. |
+| **Hall pass** | A timed pause of chosen groups on one device, bought from a small weekly allowance. |
+| **Peek** | A few minutes' pause of one group on one device, free but rationed by time. |
+| **Bonus peek** | An extra peek when a group's own is used up, paid for by making every peek shorter for a few days. |
+| **Lockdown** | A commitment that chosen groups block continuously for a fixed period, whatever their schedules say. |
+| **Retreat** | A planned period with its own set of groups, for example a week of deep work. |
+| **Bypass history** | The log of every time a way through was used. |
+| **Trusted time** | A clock the person cannot move by changing the date in system settings. Waits and expiries are judged against it. |
 
-Both paths take the App Store Connect API key by file path at run time. Never commit the key or its identifiers to the repository.
+The code and older documents use other names for the same things. They are listed here so the rest of the repository can be read.
 
-## Windows build and deployment
+| You may also see | It means |
+| --- | --- |
+| rule, `Rule` | Blocking Group |
+| Fortress, allow-list mode, `allowOnly` | A group set to block "everything except the apps and websites below" |
+| allowance, pause, suspension | Temporary access |
+| change policy, modification security, "lockdown severity" | Lock |
+| settings lockdown, app lock | App-wide change protection (see [below](#app-wide-change-protection)) |
+| Baseline | The ordinary groups, as opposed to a Retreat's |
+| Activity Group | Retired. Groups now own their targets ([Docs/BlockingGroupOwnership.md](Docs/BlockingGroupOwnership.md)) |
+| e-dulgance, conscious intervention | The two reasons offered when asking for temporary access: "I'm giving in" and "I planned this" |
 
-The Windows development package includes a portable policy core, the bounded application-network service, an administrator control tool, the optional WebView2 shared-UI host, and UTM build/recovery test scripts. ARM64 and x64 packages compile separately. ARM64 VM tests pass for native policy validation, atomic updates, selected-process IPv4 blocking, timed expiry, crash recovery, malformed updates, and uninstall/reinstall. Native x64 runtime and IPv6 remain unverified. No website filtering, settings sync with Apple devices or signed kernel driver is included. See [Platform/Windows/README.md](Platform/Windows/README.md) for exact capabilities, commands and outstanding production work.
+## Is this blocked right now?
 
-Do not treat the Windows development service as a production blocker. Additional network/fault testing, feature work and signing are required; any future kernel driver also requires WDK, Driver Verifier and HVCI verification.
+For one group on one device, the answer comes from the first question below that applies.
 
-The project targets iOS 17.4 and macOS 14. It conditionally enables Apple Foundation Models classification on iOS 26 or newer. A heuristic on-device fallback is used when Apple Intelligence is unavailable.
+```mermaid
+flowchart TD
+    A{"Held by a lockdown?"} -->|yes| LOCK["<b>Blocked</b><br/>until the lockdown ends"]
+    A -->|no| B{"Group left off<br/>this device?"}
+    B -->|yes| NO1["Not enforced here"]
+    B -->|no| C{"Group switched on?"}
+    C -->|no| NO2["Off"]
+    C -->|yes| D{"Hall pass, peek or<br/>temporary access open?"}
+    D -->|yes| P["<b>Paused</b><br/>blocks again on its own"]
+    D -->|no| E{"Inside a blocked time,<br/>or daily limit used up?"}
+    E -->|yes| BL["<b>Blocking</b>"]
+    E -->|no| ID["Idle until the next blocked time"]
+```
+
+Three things this chart leaves out:
+
+- **Another group may still block the same site.** The dashboard says so ("Paused · still blocked now by …").
+- **A running Retreat adds its own groups** on top of the ordinary ones. Each is judged by the same chart.
+- **The app only reports "blocking" when the enforcing component confirms it.** A schedule on its own is never shown as proof.
+
+## Ways through a block
+
+There are three ways to pause a group that is blocking, and one emergency exit. They differ in what they cost and how far they reach.
+
+| | Temporary access | Hall pass | Peek |
+| --- | --- | --- | --- |
+| **Costs** | Typing a passage that gets longer with use | One pass from a weekly allowance, plus a written explanation (20+ characters) | Nothing, but each group gets only one per interval |
+| **Lasts** | 1 minute to 8 hours, within the group's session maximum | 30 minutes to 8 hours | 1 to 30 minutes (8 by default) |
+| **Pauses** | One group | Any groups you tick | One group that is blocking now. Several groups can be peeked at once, each from its own allowance. |
+| **Reaches** | Your other Apple devices too, once they sync | This device only | This device only |
+| **Rationed by** | Session maximum, growing passage, optional wait | 0 to 7 per rolling week (2 by default); each returns 7 days after use | One per group every 1 to 24 hours (8 by default). After that, [bonus peeks](#bonus-peeks). |
+| **Can end early** | Yes | Yes, but the pass is not refunded | No, and it cannot be extended |
+| **How many at once** | One per group | One per device | One per group |
+| **Set per group** | On or off, plus all its limits | One shared switch: "Hall passes and peeks can pause this group" | Same switch |
+| **Stopped by** | A lockdown | A lockdown or a running Retreat | A lockdown or a running Retreat |
+| **Logged** | Yes, with reason and reflection | Yes, with the explanation | Yes |
+
+![Hall pass dialog](Docs/images/hall-pass.png)
+
+### Temporary access, step by step
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Blocking
+    Blocking --> Asking: ask for access
+    Asking --> Blocking: give up, or passage wrong
+    Asking --> Waiting: passage accepted,<br/>group has a wait
+    Asking --> Paused: passage accepted,<br/>no wait
+    Waiting --> Paused: wait ends
+    Waiting --> Blocking: cancel (free)
+    Paused --> Blocking: time runs out, or end early
+```
+
+Asking means three things: pick a duration, say why ("I planned this" or "I'm giving in") with a short written answer of at least four words, then type the passage.
+
+**How long is the passage?**
+
+```text
+words = base × the larger of (session factor, backoff factor) × (2 if longer than an hour)
+```
+
+| Part | Value |
+| --- | --- |
+| base | The group's access passage, 20 to 300 words. Separate from the Lock's passage. |
+| session factor | 1, 2, 4, 8 … doubling with each grant in the same session, up to 128. Resets when the access expires. |
+| backoff factor (optional) | 1, 2, 3, 4 … one more for each grant since the reset period began (1 to 365 days, 7 by default). Counts grants from your other devices too. |
+| ceiling | 38,400 words |
+
+For a group with a 40-word base and backoff on:
+
+| Request | Words to type |
+| --- | --: |
+| First 10 minutes this week | 40 (1 × 40) |
+| 10 more minutes while that access is still open | 80 (session factor 2) |
+| 10 more again | 160 (session factor 4) |
+| Next day, a new 10 minutes: a fresh session, but the fourth grant this week | 160 (backoff factor 4) |
+| Next day, 4 hours instead of 10 minutes | 320 (doubled for being over an hour) |
+
+Grants in one session can never add up to more than the group's session maximum (1 to 480 minutes). Only durations that still fit are offered. Details: [Docs/TemporaryAllowanceBackoff.md](Docs/TemporaryAllowanceBackoff.md).
+
+### Bonus peeks
+
+When a group's own peek is used up, the group offers a bonus peek instead. It behaves like a peek, but it is paid for: every peek, regular or bonus, gets shorter for a while.
+
+```text
+cost    = peek length now ÷ 5, rounded up     (minutes)
+lasts   = 4 days by default (1 to 14)
+```
+
+Starting from the default 8-minute peek, taking bonus peeks back to back:
+
+| Bonus peek | It lasts | It costs | Peeks are then |
+| :--: | --: | --: | --: |
+| 1st | 8 min | 2 min | 6 min |
+| 2nd | 6 min | 2 min | 4 min |
+| 3rd | 4 min | 1 min | 3 min |
+| 4th | 3 min | 1 min | 2 min |
+| 5th | 2 min | 1 min | 1 min |
+| 6th | refused | | Peeks never go below 1 minute |
+
+Each cost expires on its own, and the screen states the price before you confirm ("Lasts 8 min. Costs 2 min: your peeks become 6 min until Fri 9:40 AM."). Unlike peek *use*, which each device counts for itself, costs are shared between Apple devices through iCloud and are built so that deleting a record on one device cannot erase them. On Windows they stay on that PC.
+
+### Changing the allowances themselves
+
+Hall-pass and peek settings follow the same asymmetry as everything else.
+
+| Change | Takes effect |
+| --- | --- |
+| Fewer hall passes, shorter peeks, longer gap between peeks, bonus-peek costs that last longer | At once |
+| More hall passes, longer peeks, shorter gap between peeks, bonus-peek costs that expire sooner | 7 days later, and can be cancelled until then |
+
+The settings sync between Apple devices. Each device counts its own use.
+
+<details>
+<summary>How each platform enforces a hall pass or peek</summary>
+
+- **iPhone.** A running pass lifts its groups' schedule and usage shields. One Device Activity monitor per running pass or peek restores them at its end, even with the app closed. iOS allows about 20 monitors; if none is free, the pass or peek is refused with a message saying so. A pass ending never re-blocks a group that another running pass still pauses.
+- **Mac.** The app publishes the pass in the signed policy the filter reads, as a start and an end per group. The filter honours it only between those two instants, caps a hall pass at 8 hours and a peek at 30 minutes from the start (per group, so peeks on different groups each end on their own), never applies it against a lockdown or a Retreat's group, and judges by both the wall clock and trusted time. An older filter that does not know these fields keeps blocking. The block page does not offer passes.
+- **Windows.** The service applies the same rules to application blocking.
+
+Use is counted in protected storage on each device (the data-protection Keychain on Mac, the app group on iPhone, the service's own file on Windows). It never syncs and never touches the temporary-access budget or backoff.
+
+</details>
+
+### The emergency exit
+
+Turning enforcement off entirely is always possible, because a blocker that can strand its owner is worse than one that can be escaped. It is passage-gated and recorded in bypass history.
+
+| Platform | Exit | Gate |
+| --- | --- | --- |
+| Mac | **Disable Blocking**, under Filter controls | Typed passage |
+| Windows | Turn enforcement off | Passage of at least 80 words, longer if a group's own passage is longer |
+| iPhone | **Clear all restrictions**, in Settings | Typed passage while any lock, Retreat or lockdown holds; a lock with a wait must be unlocked first |
+
+## Changing a group: the Lock
+
+The Lock decides what it takes to loosen a group. Every group picks one of these.
+
+| Lock | To unlock you must | Shown on the dashboard as |
+| --- | --- | --- |
+| **Not locked** | Nothing | No lock |
+| **Type a passage** | Type a passage of 20 to 300 words | Passage |
+| **Type a passage, then wait** | Type the passage, then wait 0 to 365 days | *N*-day lock |
+| **Repeated confirmations** | Type a new passage every 24 hours through the wait. Miss one checkpoint window and the request is cancelled. | Daily confirm |
+
+Unlocking one group never unlocks another. An unlock opens an editing window (1 to 72 hours) and then the group locks itself again.
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Locked
+    Locked --> Waiting: passage typed
+    Locked --> Unlocked: passage typed,<br/>no wait
+    Waiting --> ConfirmationDue: daily checkpoint<br/>(repeated confirmations only)
+    ConfirmationDue --> Waiting: new passage typed
+    ConfirmationDue --> Locked: checkpoint missed
+    Waiting --> Unlocked: wait over
+    Waiting --> Locked: cancelled
+    Unlocked --> Locked: editing window closes
+```
+
+### What needs an unlock
+
+You can always open a locked group and edit a draft. The check happens at **Save**, by comparing the draft with what is saved.
+
+| The draft is… | Example | Result |
+| --- | --- | --- |
+| Stricter in at least one way, looser in none | More sites, longer blocked times, a lower usage limit, a stronger Lock, a longer wait | Saves at once |
+| Looser in any way | Fewer sites, shorter blocked times, switching the group off, deleting it, allowing hall passes | Needs the unlock |
+| Mixed or not comparable | One site added and another removed | Needs the unlock |
+
+Typing a passage shows a word-by-word check on demand: matching words in green, wrong or extra words in red, missed words struck through.
+
+### App-wide change protection
+
+Separate from each group's Lock, the iPhone has one lock for settings that belong to no group. It works like a group's Lock (passage, wait, repeated confirmations, editing window).
+
+| It guards | Notes |
+| --- | --- |
+| Turning off "prevent app deletion" | |
+| Taking a group off this device | The group's own unlock also works |
+| Groups whose Lock is set to follow the app default | An older option; new groups choose their own Lock |
+
+While any lock is on, the iPhone requires automatic date and time, so a wait cannot be skipped by moving the clock.
+
+## Committing ahead: lockdowns and Retreats
+
+Schedules repeat every week. These two are for one-off commitments. Both apply on every Apple device signed in to the same iCloud account, including devices a group was left off.
+
+| | Lockdown | Retreat |
+| --- | --- | --- |
+| **In one line** | "Keep these groups blocked for the next 24 hours, no matter what." | "From Monday to Friday, run this stricter set-up." |
+| **What it holds** | Existing groups you tick. Their targets are captured at the start. | Its own copies of groups, with their own schedules and limits |
+| **Schedule** | Ignored. Blocks continuously, even if the group is switched off. | Each copy follows its own schedule, inside the Retreat's dates |
+| **Length** | 1 hour to 7 days from iPhone, up to 30 days from Mac | Any planned start and end |
+| **Starts** | Now | Now or at a planned time |
+| **Ending early** | From iPhone: an 80-word passage. From Mac: an exit lock chosen at the start (passage, passage and wait, or repeated confirmations). | Its own Lock |
+| **Temporary access** | Not offered | Offered if the copy allows it |
+| **Hall passes and peeks** | Never | Never |
+| **Kept afterwards** | No | Yes, as history. A finished Retreat can be recreated. |
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Draft
+    Draft --> Scheduled: start is in the future
+    Draft --> Active: start now
+    Scheduled --> Active: start time arrives
+    Active --> Completed: end time arrives
+    Active --> EndedEarly: ended through its Lock
+    Completed --> Draft: recreate
+    EndedEarly --> Draft: recreate
+```
+
+Lockdowns add up: several can run at once, and ending one releases nothing another still holds.
+
+Changing a running Retreat follows the stricter-or-looser rule too, and a protected change creates a new version of the Retreat. Details: [Docs/TimedLockdownEnforcement.md](Docs/TimedLockdownEnforcement.md), [Docs/object_model.md](Docs/object_model.md).
+
+## What syncs and what stays on the device
+
+iPhone and Mac share settings through iCloud key-value storage. Windows shares nothing.
+
+```mermaid
+flowchart LR
+    subgraph iPhone
+        IP["Holdfast"]
+        IL[("On this iPhone only")]
+    end
+    subgraph Mac
+        MA["Holdfast"]
+        ML[("On this Mac only")]
+    end
+    subgraph Windows
+        WI["Holdfast"]
+        WL[("Everything, locally")]
+    end
+    IC(("iCloud<br/>key-value storage"))
+    IP <--> IC
+    MA <--> IC
+    IP --- IL
+    MA --- ML
+    WI --- WL
+```
+
+| Synced through iCloud | Kept on each device |
+| --- | --- |
+| Groups: names, schedules, websites, website categories, Mac apps, Locks, temporary-access rules | The apps and categories picked on iPhone. Apple hands the app opaque tokens that mean nothing on another device. |
+| Retreats | Which groups this device enforces |
+| Lockdowns and their early endings | Hall-pass and peek use |
+| Temporary access that is open, and how much of a session is spent | Bypass history |
+| Hall-pass and peek settings, and bonus-peek costs | Progress of an unlock |
+| The Mac's tamper journal (as a copy) | |
+
+Two consequences worth knowing:
+
+- **Sync is not instant and cannot wake a closed app.** After starting or ending a lockdown, open Holdfast on each device.
+- **A loosening that arrives from another device is not trusted on sight.** The Mac keeps a locked group in its stricter form for that group's own unlock wait, then applies the looser version. The iPhone holds incoming changes back until the group is unlocked on the iPhone itself, and shows that sync is pending.
+
+A new device asks once which groups belong on it. Adding a group to a device is free; removing one is a loosening.
+
+## How it is built
+
+One interface, three thin hosts, three enforcement engines. The interface never decides anything: it shows what the host reports and sends requests the host may refuse.
+
+```mermaid
+flowchart TB
+    UI["<b>SharedUI</b><br/>one React + TypeScript bundle<br/>all screens, no authority"]
+    UI --- IOS
+    UI --- MAC
+    UI --- WIN
+
+    subgraph Apple["Apple"]
+        IOS["iPhone app<br/>WebKit host"]
+        MAC["Mac app<br/>WebKit host"]
+        IOS --> ST["Screen Time<br/>shields"]
+        IOS --> EXT["3 extensions<br/>monitor, shield look,<br/>shield buttons"]
+        MAC -->|signed policy| NE["Web filter<br/>system extension"]
+        MAC -.->|optional| BP["Block page helper"]
+    end
+
+    subgraph Microsoft["Windows"]
+        WIN["HoldfastUI<br/>WebView2 host"]
+        WIN -->|named pipe| SVC["SYSTEM service"]
+        SVC --> WFP["Windows Filtering<br/>Platform"]
+    end
+```
+
+| Layer | Where | Owns |
+| --- | --- | --- |
+| Screens | [`SharedUI/`](SharedUI/README.md) | Layout, labels, forms. The contract with hosts is `SharedUI/src/contract.ts`. |
+| Shared Apple logic | `Sources/Shared`, `Sources/CloudShared` | Groups, schedules, locks, passages, sync, hall passes |
+| iPhone | `Sources/App` and the three extension folders | Screen Time authorisation, shields, usage monitoring |
+| Mac | `Sources/MacApp`, `Sources/MacWebFilterExtension`, `Sources/DesktopShared` | Publishing policy, the network filter, safety and recovery |
+| Mac block page | `Sources/BlockPageServer`, `Sources/BlockPageShared` | The optional page a blocked site shows |
+| Windows | `Platform/Windows` | Service, WebView2 host, policy core in portable C++ |
+| Tests | `Tests`, `SharedUI/tests`, `Platform/Windows/tests` | |
+
+### How the Mac filter decides
+
+The Mac filter judges each network connection by the name it is going to, not by DNS, so changing DNS servers does not get around it.
+
+```mermaid
+flowchart TD
+    F["New connection"] --> P{"To this Mac, the local network<br/>or a private address?"}
+    P -->|yes| OK["Allow"]
+    P -->|no| A{"From an app that a<br/>group in force blocks?"}
+    A -->|yes| X["Block"]
+    A -->|no| N{"Is the hostname known?"}
+    N -->|yes| M{"Does a group in force<br/>cover that name?"}
+    M -->|yes| X
+    M -->|no| OK
+    N -->|no| H{"Web traffic hiding its name?<br/>Encrypted Client Hello, TLS without SNI,<br/>unnamed QUIC, encrypted DNS"}
+    H -->|yes| X
+    H -->|no| Q{"An 'everything except'<br/>group in force?"}
+    Q -->|yes| X
+    Q -->|no| OK
+```
+
+The hostname comes from the socket, the HTTP Host header or the TLS server name (SNI). Blocking encrypted DNS stops a browser quietly looking names up elsewhere. The filter keeps its last accepted policy, refuses older ones, and reports the revision it is really enforcing so the app can warn when that falls behind.
+
+<details>
+<summary>Mac tamper resistance</summary>
+
+| Attack | Defence |
+| --- | --- |
+| Editing a preferences file to extend a pause or fake an unlock | Lock and pause state lives in the data-protection Keychain. Pauses are capped at the group's session maximum by both app and filter. |
+| Moving the clock | The filter compares the wall clock with a clock that only runs forward, and enforces the stricter reading when they disagree. |
+| Loosening a locked group from another device | Held in its stricter form for the group's unlock wait. |
+| Switching the filter off in System Settings | Recorded, shown as a warning, and switched back on after 15 minutes. |
+| Quitting the app before a Retreat starts | The filter starts and ends Retreats itself on their planned times. |
+
+Every such event goes into a tamper journal that is copied to iCloud. Details: [Docs/SecurityHardening-2026-09-29.md](Docs/SecurityHardening-2026-09-29.md).
+
+</details>
+
+## What Holdfast cannot do
+
+This is friction enforced in software, not a cryptographic guarantee. The honest boundary on each platform:
+
+**The threat model.** Holdfast resists the ordinary user of the device, including that user in a weak moment. It does not resist the device's owner using administrator or recovery access, and it always keeps a visible, deliberate removal path.
+
+| Platform | Limit | Why |
+| --- | --- | --- |
+| iPhone | Blocks do not survive deleting the app or revoking Screen Time access | Apple ties restrictions to the app that set them |
+| iPhone | "Prevent app deletion" stops *every* app being deleted | Apple offers no narrower switch |
+| iPhone | Holdfast cannot see which apps or sites you picked or visited | Apple hands over opaque tokens. Only domains you type in can be classified. |
+| iPhone | "Everything except" can exempt apps and websites, not whole categories | Apple's API does not allow a category as an exception |
+| iPhone | Usage limits are not exact to the second | iOS calls the app back when a threshold passes; there is no live feed |
+| iPhone | About 20 scheduled monitors per app | Holdfast packs every time block into one daily monitor and every usage limit into another. Diagnostics show the budget. |
+| iPhone | Real testing needs a physical device | The simulator covers the interface and pure logic only |
+| Mac | VPNs and full tunnels, traffic with no readable name, and connections already open pass through | Fixing these needs device management or a forced gateway |
+| Mac | Ordinary block-list groups let unidentified non-TLS traffic through | A machine-wide outage is a worse failure than one missed connection. "Everything except" groups block it instead. |
+| Mac | No daily usage limit | Screen Time's usage APIs do not exist on macOS |
+| Windows | No website blocking, no sync, no production signing, IPv4 only tested in an ARM64 VM | Not built yet |
+
+On-device AI can sort typed-in domains into categories on iOS 26 or later; domain names never leave the device, and a simple heuristic is used where Apple Intelligence is unavailable.
+
+## Build and run
+
+Requirements: Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen), Node 22.18 or later, an Apple Developer account. The project targets iOS 17.4 and macOS 14.
+
+### 1. Build the shared interface
+
+Every Apple and Windows build copies this bundle in, so it comes first.
+
+```sh
+cd SharedUI
+npm ci
+npm run build
+npm run dev   # optional: then open http://127.0.0.1:4173/?preview=1
+```
+
+### 2. One-time Apple account set-up
+
+| Step | Where |
+| --- | --- |
+| Register bundle ID `com.GabrielPrice.ExecutiveDysfunction` and App Group `group.com.GabrielPrice.ExecutiveDysfunction` | Certificates, Identifiers & Profiles |
+| Enable the App Group on the app and every extension | Same |
+| Add **Family Controls** to the iPhone app and its three extensions. App Store distribution needs Apple's approval of *Family Controls (Distribution)* for each. | Same |
+| Enable iCloud **Key-value storage** on the shared app identifier | Same |
+| Enable **Network Extensions** on the Mac app ID and on `com.GabrielPrice.ExecutiveDysfunction.WebFilter`, then regenerate their profiles | Same |
+
+The iPhone and Mac apps deliberately share one bundle identifier.
+
+### 3. Generate the project and run
+
+```sh
+xcodegen generate
+open Holdfast.xcodeproj
+```
+
+| Scheme | Runs on | Then |
+| --- | --- | --- |
+| `Holdfast` | A physical iPhone only | Grant Screen Time access before creating groups |
+| `HoldfastMac` | A Mac on the same iCloud account | Choose **Install / turn on web filter**, approve the extension in System Settings, restart if asked |
+
+To build, sign and install a Debug Mac build in one step, double-click [Deploy Holdfast.command](<Deploy Holdfast.command>). It installs to `/Applications/Holdfast.app` and neither launches the app nor touches the filter.
+
+### 4. Tests
+
+| Suite | Command |
+| --- | --- |
+| Interface unit tests | `cd SharedUI && npm test` |
+| Interface browser tests | `cd SharedUI && npx playwright install chromium webkit && npm run test:browser` |
+| Mac enforcement logic (no host app needed) | `xcodebuild test -project Holdfast.xcodeproj -scheme DesktopEnforcementTests -destination 'platform=macOS'` |
+| Windows host | `./Platform/Windows/scripts/Build.ps1 -Architecture x64 -SharedUI` |
+
+CI runs all four on every pull request ([.github/workflows/ci.yml](.github/workflows/ci.yml)). Signed extensions and real Screen Time enforcement can only be checked on real devices.
+
+<details>
+<summary>Signing notes, the Windows build, and identifiers kept from before the rename</summary>
+
+**Mac signing.** Debug uses the development-profile value `content-filter-provider`; Release keeps `content-filter-provider-systemextension` for Developer ID distribution. Sign both targets with the same team and notarize Developer ID releases. No Endpoint Security entitlement is used. An unsigned build compiles but cannot activate the filter. **Remove Network Extension…** under **Filter controls** is the deliberate, passage-protected removal path.
+
+**Windows.** The development package holds a portable policy core, the application-network service, an administrator tool, the optional WebView2 host and UTM test scripts. ARM64 and x64 compile separately. ARM64 VM tests cover policy validation, atomic updates, selected-process IPv4 blocking, timed expiry, crash recovery, malformed updates and reinstall. Native x64 runtime and IPv6 are unverified, and the kernel driver is an unbuilt prototype. See [Platform/Windows/README.md](Platform/Windows/README.md).
+
+**Identifiers kept after the rename to Holdfast.** The original Apple bundle IDs, App Group, Keychain access groups, Network Extension identifier, launch-daemon label and `/Library/Application Support/ExecutiveDysfunction` directory are unchanged. They are installation and security boundaries, not branding; changing them would orphan existing settings, credentials, the installed extension and recovery state.
+
+**If identifiers change.** For bundle IDs, update `project.yml`, the `Config/*.entitlements` files and the constants in `Sources/DesktopShared/DesktopEnforcementPolicy.swift`. For the Apple team, update `project.yml` (`DEVELOPMENT_TEAM`), `Sources/DesktopShared/DesktopEnforcementPolicy.swift` (the Keychain access-group prefix), `Config/ExportOptions-TestFlight.plist` (`teamID`) and `Scripts/release-mac-developer-id.zsh` (`HOLDFAST_TEAM_ID`), then regenerate the project. The entitlement files use `$(TeamIdentifierPrefix)` and need no change.
+
+**Older native screens.** The SwiftUI views remain only behind the Mac `--native-ui` launch flag and as the fallback when the bundle is missing from the app.
+
+</details>
+
+## Releases and updates
+
+| Platform | Channel | How |
+| --- | --- | --- |
+| Mac | Developer ID, notarized, auto-updating through Sparkle | `Scripts/release-mac-developer-id.zsh`, then `Scripts/publish-mac-update.zsh` |
+| iPhone | TestFlight | Archive the `Holdfast` scheme, then `xcodebuild -exportArchive` with `Config/ExportOptions-TestFlight.plist` |
+| Windows | Developer package, auto-updating through WinSparkle | `Platform/Windows/scripts/New-UpdatePackage.ps1`, then `Scripts/publish-windows-update.zsh` |
+
+Updates are signed and published as GitHub Releases on this repository. Because an updater is a way around a lock, its design and remaining risks are written up in [Docs/AutoUpdates.md](Docs/AutoUpdates.md).
+
+<details>
+<summary>Release details</summary>
+
+- **Mac.** The script builds the shared bundle and an unsigned Release app, signs the app and web filter inside out with a Developer ID Application identity, notarizes and staples. It needs that identity in the keychain (`HOLDFAST_SIGN_IDENTITY`, `HOLDFAST_TEAM_ID`), Developer ID provisioning profiles in `HOLDFAST_PROFILE_DIR`, and an App Store Connect API key as `ASC_KEY_PATH`, `ASC_KEY_ID` and `ASC_ISSUER_ID`. `HOLDFAST_DERIVED_DATA` overrides the build directory. Output: `build/mac-release/Holdfast-<version>-<build>.zip`. `--skip-notarize` stops after signing. The Mac app cannot go through TestFlight, because only Developer ID profiles carry the Release filter entitlement.
+- **iPhone.** There is no script. Archive in Release for `generic/platform=iOS` with `-allowProvisioningUpdates`, then export with destination `upload` and the API key flags `-authenticationKeyPath`, `-authenticationKeyID` and `-authenticationKeyIssuerID`. Raise `CURRENT_PROJECT_VERSION` in `project.yml` above the last uploaded build first.
+
+Both paths take the App Store Connect API key by file path at run time. Never commit the key or its identifiers.
+
+</details>
+
+## Further reading
+
+| Topic | Document |
+| --- | --- |
+| Shared interface and its contract with hosts | [SharedUI/README.md](SharedUI/README.md) |
+| Objects and how their Locks combine | [Docs/object_model.md](Docs/object_model.md), [Docs/BlockingGroupOwnership.md](Docs/BlockingGroupOwnership.md) |
+| Temporary access: passage growth, waits, session rules | [Docs/TemporaryAllowanceBackoff.md](Docs/TemporaryAllowanceBackoff.md), [Docs/SeparateAccessAndChangePolicies.md](Docs/SeparateAccessAndChangePolicies.md), [Docs/SharedPauses-2026-11-03.md](Docs/SharedPauses-2026-11-03.md) |
+| Bypass history | [Docs/BypassHistory.md](Docs/BypassHistory.md) |
+| Lockdowns | [Docs/TimedLockdownEnforcement.md](Docs/TimedLockdownEnforcement.md) |
+| Mac web filter design | [Docs/MacApprovalFreeWebEnforcement.md](Docs/MacApprovalFreeWebEnforcement.md), [Docs/MacBlockPage.md](Docs/MacBlockPage.md), [Docs/MacCaptivePortalCompatibility.md](Docs/MacCaptivePortalCompatibility.md) |
+| Mac hardening and recovery | [Docs/SecurityHardening-2026-09-29.md](Docs/SecurityHardening-2026-09-29.md), [Docs/MacAdministratorHardening.md](Docs/MacAdministratorHardening.md), [Docs/MacEnforcementRecovery.md](Docs/MacEnforcementRecovery.md), [Docs/MacFilterSmokeTest.md](Docs/MacFilterSmokeTest.md) |
+| Incident write-ups | [Docs/SafetyLock-2026-09-20.md](Docs/SafetyLock-2026-09-20.md), [Docs/DNSRecovery-2026-09-28.md](Docs/DNSRecovery-2026-09-28.md) |
+| Auto-updates | [Docs/AutoUpdates.md](Docs/AutoUpdates.md) |
+| Windows | [Platform/Windows/README.md](Platform/Windows/README.md), [Platform/Windows/SPEC.md](Platform/Windows/SPEC.md) |
