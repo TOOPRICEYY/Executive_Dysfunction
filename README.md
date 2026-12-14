@@ -477,8 +477,10 @@ Every Apple and Windows build copies this bundle in, so it comes first.
 cd SharedUI
 npm ci
 npm run build
-npm run dev   # optional: then open http://127.0.0.1:4173/?preview=1
+cd ..        # back to the repository root for the next steps
 ```
+
+To look at the screens with sample data and no enforcement, run `npm run dev` in `SharedUI` and open `http://127.0.0.1:4173/?preview=1`.
 
 ### 2. One-time Apple account set-up
 
@@ -495,6 +497,7 @@ The iPhone and Mac apps deliberately share one bundle identifier.
 ### 3. Generate the project and run
 
 ```sh
+# from the repository root
 xcodegen generate
 open Holdfast.xcodeproj
 ```
