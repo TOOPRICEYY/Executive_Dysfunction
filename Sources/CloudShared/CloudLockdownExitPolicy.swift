@@ -16,24 +16,13 @@ struct CloudLockdownExitPolicy: Codable, Equatable {
 enum LockdownSessionRules {
     enum Platform { case iOS, macOS }
 
-    /// Every length a lockdown may be started for, in hours.
+    /// Every length a lockdown may be started for, in hours, on every
+    /// platform. Screen Time cannot schedule more than about a week ahead, so
+    /// the iPhone enforces a longer lockdown as a chain of shorter segments
+    /// (`LockdownMonitorChain`), with the shields held throughout.
     static let durationHours = [1, 4, 12, 24, 72, 168, 720]
 
-    /// The longest lockdown an iPhone can start. Each iOS lockdown is released
-    /// by one non-repeating DeviceActivity schedule (`RuleScheduler.
-    /// lockdownSchedule`), and Screen Time refuses an interval longer than a
-    /// week (`DeviceActivityCenter.MonitoringError.intervalTooLong`). A longer
-    /// session could not register its expiry, and the iPhone never applies a
-    /// lockdown shield it cannot release on time, so 30 days is left out on
-    /// iOS rather than offered and then refused.
-    static let longestIOSHours = 168
-
-    static func durationHours(for platform: Platform) -> [Int] {
-        switch platform {
-        case .macOS: durationHours
-        case .iOS: durationHours.filter { $0 <= longestIOSHours }
-        }
-    }
+    static func durationHours(for platform: Platform) -> [Int] { durationHours }
 
     /// Exit locks in the renderer's vocabulary, and the saved severity of each.
     static let lockKinds: [(kind: String, severity: String)] = [

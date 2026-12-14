@@ -1046,26 +1046,170 @@ final class ShieldBlockerNamingTests: XCTestCase {
     }
 }
 
-/// The iPhone uses the Mac's lockdown rules, less only what Screen Time
-/// cannot release on time.
+/// The iPhone uses exactly the Mac's lockdown rules, 30 days included.
 final class IOSLockdownRuleTests: XCTestCase {
-    func testIPhoneOffersEveryMacLengthThatOneScreenTimeScheduleCanHold() {
+    func testIPhoneOffersExactlyTheMacLengthsIncludingThirtyDays() {
         let ios = LockdownSessionRules.durationHours(for: .iOS)
-        XCTAssertEqual(ios, LockdownSessionRules.durationHours(for: .macOS).filter { $0 <= 168 })
-        XCTAssertFalse(ios.contains(720))
-        XCTAssertEqual(LockdownSessionRules.longestIOSHours, 7 * 24)
+        XCTAssertEqual(ios, LockdownSessionRules.durationHours(for: .macOS))
+        XCTAssertTrue(ios.contains(720))
+        XCTAssertEqual(LockdownSessionRules.snapshotOptions(for: .iOS)["hours"] as? [Int],
+                       LockdownSessionRules.snapshotOptions(for: .macOS)["hours"] as? [Int])
         XCTAssertEqual(LockdownSessionRules.snapshotOptions(for: .iOS)["locks"] as? [String],
                        LockdownSessionRules.snapshotOptions(for: .macOS)["locks"] as? [String])
     }
 
-    func testIPhoneHostRefusesThirtyDaysAndUnofferedLocks() {
-        guard case .failure(.duration) = LockdownSessionRules.validate(hours: 720, lock: nil, platform: .iOS) else {
-            return XCTFail("30 days cannot be monitored on iOS")
-        }
+    func testIPhoneHostAcceptsThirtyDaysAndRefusesUnofferedLocks() throws {
+        XCTAssertEqual(try LockdownSessionRules.validate(hours: 720, lock: nil, platform: .iOS).get().duration, 30 * 86_400)
         guard case .failure(.lock) = LockdownSessionRules.validate(hours: 24,
             lock: ["kind": "none", "words": 80, "delayDays": 0], platform: .iOS) else {
             return XCTFail("An unlocked lockdown is never offered")
         }
         XCTAssertFalse(LockdownSessionRules.isOffered(CloudLockdownExitPolicy(severity: "none")))
+    }
+}
+
+/// A lockdown longer than Screen Time's one-week schedule limit is enforced
+/// on the iPhone by a chain of monitor segments. Pure date arithmetic only:
+/// what Screen Time does with the schedules needs a real device.
+final class LockdownMonitorChainTests: XCTestCase {
+    private let day: TimeInterval = 86_400
+    private let quarter: TimeInterval = 15 * 60
+    /// On a 15-minute boundary, so the envelope equals the exact times.
+    private let aligned = Date(timeIntervalSince1970: 1_800_000_000 - 1_800_000_000.truncatingRemainder(dividingBy: 900))
+
+    private func session(start: Date, length: TimeInterval) -> TimedLockdownSession {
+        TimedLockdownSession(rules: [], startedAt: start, endsAt: start.addingTimeInterval(length), earlyExitPassage: "p")
+    }
+
+    private func lengths(_ chain: LockdownMonitorChain) -> [TimeInterval] {
+        chain.plannedSegments.map(\.duration)
+    }
+
+    func testSevenDaysOrLessKeepsItsSingleScheduleAsBefore() {
+        for hours in [1, 4, 12, 24, 72, 168] {
+            let s = session(start: aligned.addingTimeInterval(7 * 60), length: Double(hours) * 3_600)
+            let chain = s.monitorChain
+            XCTAssertFalse(chain.isChained, "\(hours) h")
+            XCTAssertEqual(chain.plannedSegments, [s.monitoringInterval])
+            XCTAssertEqual(chain.registrationSegment(at: s.startedAt), s.monitoringInterval)
+            // The extension's reschedule is unchanged: wall now plus what
+            // trusted time says is left, at least 15 minutes.
+            let wall = s.startedAt.addingTimeInterval(3_600)
+            XCTAssertEqual(chain.continuationSegment(wallNow: wall, trustedNow: wall.addingTimeInterval(-60)),
+                           DateInterval(start: wall, duration: max(quarter, s.endsAt.timeIntervalSince(wall.addingTimeInterval(-60)))))
+        }
+    }
+
+    func testEightThirteenAndThirtyDaysSplitIntoSixDaySegments() {
+        XCTAssertEqual(lengths(session(start: aligned, length: 8 * day).monitorChain), [6 * day, 2 * day])
+        XCTAssertEqual(lengths(session(start: aligned, length: 13 * day).monitorChain), [6 * day, 6 * day, day])
+        XCTAssertEqual(lengths(session(start: aligned, length: 30 * day).monitorChain), Array(repeating: 6 * day, count: 5))
+        for length in [8 * day, 13 * day, 30 * day] {
+            let s = session(start: aligned, length: length)
+            let segments = s.monitorChain.plannedSegments
+            XCTAssertTrue(s.monitorChain.isChained)
+            XCTAssertEqual(segments.first?.start, s.monitoringInterval.start)
+            XCTAssertEqual(segments.last?.end, s.monitoringInterval.end, "The chain reaches the whole envelope")
+            for (a, b) in zip(segments, segments.dropFirst()) { XCTAssertEqual(a.end, b.start, "No gap between links") }
+            for segment in segments {
+                XCTAssertLessThanOrEqual(segment.duration, LockdownMonitorChain.segmentLength)
+                XCTAssertGreaterThanOrEqual(segment.duration, quarter)
+                XCTAssertLessThan(segment.duration, 7 * day, "Every link is clear of Screen Time's limit")
+            }
+        }
+    }
+
+    func testRoundingWidensTheEnvelopeOutwardNeverInward() {
+        // Starts 7 minutes past a boundary, ends 7 minutes past one too.
+        let s = session(start: aligned.addingTimeInterval(7 * 60), length: 30 * day)
+        let segments = s.monitorChain.plannedSegments
+        XCTAssertEqual(segments.first?.start, aligned)
+        XCTAssertEqual(segments.last?.end, aligned.addingTimeInterval(30 * day + quarter))
+        XCTAssertGreaterThanOrEqual(segments.last!.end, s.endsAt)
+        XCTAssertEqual(segments.count, 6, "Five whole links plus the rounded 15 minutes")
+        XCTAssertEqual(segments.last?.duration, quarter)
+    }
+
+    func testEachSegmentEndRegistersTheNextOneUntilTheTrueEnd() {
+        let s = session(start: aligned, length: 13 * day)
+        let chain = s.monitorChain
+        XCTAssertEqual(chain.registrationSegment(at: s.startedAt), chain.plannedSegments[0])
+        var registered = chain.plannedSegments[0]
+        var links = [registered]
+        // The extension wakes at each segment's end, wall and trusted time agreeing.
+        while let next = chain.continuationSegment(wallNow: registered.end, trustedNow: registered.end) {
+            links.append(next)
+            registered = next
+            XCTAssertLessThan(links.count, 10)
+        }
+        XCTAssertEqual(links, chain.plannedSegments)
+        XCTAssertGreaterThanOrEqual(registered.end, s.endsAt, "Shields lift only once the true end has passed")
+        XCTAssertNil(chain.continuationSegment(wallNow: s.endsAt, trustedNow: s.endsAt))
+    }
+
+    func testALateOrEarlyCallbackContinuesFromWhereTrustedTimeIs() {
+        let s = session(start: aligned, length: 30 * day)
+        let chain = s.monitorChain
+        // A callback days late (device off): starts now, at most six days.
+        let late = aligned.addingTimeInterval(9 * day + 123)
+        XCTAssertEqual(chain.continuationSegment(wallNow: late, trustedNow: late), DateInterval(start: late, duration: 6 * day))
+        // A wall clock moved forward: trusted time still has 29 days left, so
+        // the next link runs from the wall clock and the shields stay.
+        let wall = aligned.addingTimeInterval(40 * day)
+        let trusted = aligned.addingTimeInterval(day)
+        XCTAssertEqual(chain.continuationSegment(wallNow: wall, trustedNow: trusted), DateInterval(start: wall, duration: 6 * day))
+        // Near the end the last link covers what is left, never under 15 minutes.
+        let nearEnd = s.endsAt.addingTimeInterval(-60)
+        XCTAssertEqual(chain.continuationSegment(wallNow: nearEnd, trustedNow: nearEnd)?.duration, quarter)
+    }
+
+    func testTheAppReregistersAMissingSegmentFromNowAndNeverPastTheEnvelope() {
+        let s = session(start: aligned, length: 30 * day)
+        let chain = s.monitorChain
+        let now = aligned.addingTimeInterval(20 * day + 3 * 3_600 + 7 * 60)
+        let segment = chain.registrationSegment(at: now)
+        XCTAssertEqual(segment?.start, aligned.addingTimeInterval(20 * day + 3 * 3_600))
+        XCTAssertEqual(segment?.duration, 6 * day)
+        let last = chain.registrationSegment(at: aligned.addingTimeInterval(28 * day))
+        XCTAssertEqual(last?.end, s.monitoringInterval.end)
+        XCTAssertNil(chain.registrationSegment(at: s.endsAt), "An ended session registers nothing")
+    }
+
+    func testAFailedRegistrationNeverReleasesAShieldedLockdown() {
+        XCTAssertEqual(LockdownMonitorChain.onRegistrationFailure(shieldsApplied: true), .keepShields)
+        XCTAssertEqual(LockdownMonitorChain.onRegistrationFailure(shieldsApplied: false), .applyNothing)
+    }
+
+    func testEarlyExitEndsTheChain() {
+        // Ending early removes the saved session and stops its one monitor.
+        // The extension continues only a session it still finds saved, so a
+        // late callback for an ended one registers nothing.
+        let ended = session(start: aligned, length: 30 * day)
+        let other = session(start: aligned, length: 13 * day)
+        let saved = [ended, other].filter { $0.id != ended.id }
+        let wake = aligned.addingTimeInterval(6 * day)
+        XCTAssertNil(saved.first { $0.id == ended.id }?.monitorChain.continuationSegment(wallNow: wake, trustedNow: wake))
+        XCTAssertNotNil(saved.first { $0.id == other.id }?.monitorChain.continuationSegment(wallNow: wake, trustedNow: wake),
+                        "Ending one lockdown never breaks another's chain")
+        XCTAssertNotEqual(MonitorDescriptor.lockdown(sessionID: ended.id).activityName,
+                          MonitorDescriptor.lockdown(sessionID: other.id).activityName)
+    }
+
+    func testSessionsSavedByOlderBuildsDecodeAndKeepTheirStrength() throws {
+        let start = aligned
+        let json = """
+        {"id":"\(UUID().uuidString)","rules":[],"startedAt":\(start.timeIntervalSinceReferenceDate),
+         "endsAt":\(start.addingTimeInterval(7 * day).timeIntervalSinceReferenceDate),"earlyExitPassage":"old"}
+        """
+        let old = try JSONDecoder().decode(TimedLockdownSession.self, from: Data(json.utf8))
+        XCTAssertNil(old.sharedExitPolicy)
+        XCTAssertFalse(old.monitorChain.isChained)
+        XCTAssertEqual(old.monitorChain.registrationSegment(at: start), old.monitoringInterval)
+        // A 30-day session synced from a Mac decodes and chains here.
+        var synced = old
+        synced.endsAt = start.addingTimeInterval(30 * day)
+        let roundTrip = try JSONDecoder().decode(TimedLockdownSession.self, from: JSONEncoder().encode(synced))
+        XCTAssertEqual(roundTrip, synced)
+        XCTAssertTrue(roundTrip.monitorChain.isChained)
     }
 }

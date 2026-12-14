@@ -42,12 +42,12 @@ const render = (snapshot: ReturnType<typeof previewSnapshot>) =>
 const options = (html: string) =>
   [...html.matchAll(/<option value="(\d+)"[^>]*>/g)].map((m) => Number(m[1]));
 
-// What each host advertises: one rule set, the iPhone without 30 days.
+// What each host advertises: one rule set, the same on iPhone and Mac.
 const iosOptions = {
-  hours: [1, 4, 12, 24, 72, 168],
+  hours: [1, 4, 12, 24, 72, 168, 720],
   locks: ["passage", "delay", "checkpoints"] as const,
 };
-const macOptions = { ...iosOptions, hours: [...iosOptions.hours, 720] };
+const macOptions = { ...iosOptions };
 
 test("the lockdown dialog offers exactly the host's durations and exit locks", () => {
   for (const [platform, advertised] of [
@@ -68,7 +68,7 @@ test("the lockdown dialog offers exactly the host's durations and exit locks", (
     assert.match(html, /Passage length \(words\)/);
     for (const kind of ["passage", "delay", "checkpoints"])
       assert.match(html, new RegExp(`<option value="${kind}"`), kind);
-    assert.equal(/30 days/.test(html), platform === "macos", platform);
+    assert.match(html, /30 days/, platform);
     // Both open on three days, the longest commitment either host would
     // pick for you, not the shortest.
     assert.match(html, /<option value="72" selected="">/);

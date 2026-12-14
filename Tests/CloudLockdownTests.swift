@@ -198,9 +198,9 @@ final class CloudLockdownTests: XCTestCase {
 
     // MARK: - One rule set for iPhone and Mac
 
-    func testBothHostsShareTheRuleSetAndOnlyIOSOmitsThirtyDays() {
+    func testBothHostsOfferExactlyTheSameDurationsIncludingThirtyDays() {
         XCTAssertEqual(LockdownSessionRules.durationHours(for: .macOS), [1, 4, 12, 24, 72, 168, 720])
-        XCTAssertEqual(LockdownSessionRules.durationHours(for: .iOS), [1, 4, 12, 24, 72, 168])
+        XCTAssertEqual(LockdownSessionRules.durationHours(for: .iOS), [1, 4, 12, 24, 72, 168, 720])
         for platform in [LockdownSessionRules.Platform.iOS, .macOS] {
             let options = LockdownSessionRules.snapshotOptions(for: platform)
             XCTAssertEqual(options["locks"] as? [String], ["passage", "delay", "checkpoints"])
@@ -237,7 +237,7 @@ final class CloudLockdownTests: XCTestCase {
             if case let .failure(problem) = LockdownSessionRules.validate(hours: hours, lock: lock, platform: platform) { return problem }
             return nil
         }
-        XCTAssertEqual(problem(720, nil, .iOS), .duration, "Screen Time cannot hold a 30-day expiry")
+        XCTAssertNil(problem(720, nil, .iOS), "The iPhone chains a 30-day lockdown's monitor")
         XCTAssertNil(problem(720, nil, .macOS))
         for hours in [0, 2, 169, 721, -1] {
             XCTAssertEqual(problem(hours, nil, .macOS), .duration)
