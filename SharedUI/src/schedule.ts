@@ -76,10 +76,26 @@ export function invert(slots: Slot[]): Slot[] {
   }
   return mergeRanges(out);
 }
+/** One day's segments with overlaps and touching ends joined, in order. */
+export function joinSegments(segments: [number, number][]): [number, number][] {
+  const out: [number, number][] = [];
+  for (const [s, e] of [...segments].sort((a, b) => a[0] - b[0])) {
+    const last = out[out.length - 1];
+    if (last && s <= last[1]) last[1] = Math.max(last[1], e);
+    else out.push([s, e]);
+  }
+  return out;
+}
+/**
+ * Minutes a week the slots cover, each minute once: overlapping ranges (two
+ * slots that share an hour, an overnight tail over a morning range) are not
+ * counted twice, so the total never passes a whole week.
+ */
 export function weeklyMinutes(slots: Slot[]): number {
   return days.reduce(
     (sum, d) =>
-      sum + daySegments(slots, d.id).reduce((n, [s, e]) => n + e - s, 0),
+      sum +
+      joinSegments(daySegments(slots, d.id)).reduce((n, [s, e]) => n + e - s, 0),
     0,
   );
 }
@@ -98,9 +114,12 @@ const sortDays = (weekdays: number[]) =>
   [...new Set(weekdays)]
     .filter((d) => dayOrder(d) >= 0)
     .sort((a, b) => dayOrder(a) - dayOrder(b));
-/** A midnight end is the end of the day, written the same way every time. */
-const normalEnd = (start: number, end: number) =>
-  end === 0 && start !== 0 ? 1440 : end;
+/**
+ * A midnight end is the end of the day, written the same way every time. That
+ * includes the all-day range: 0–0 and 0–1440 both cover the whole day, and
+ * are both written 0–1440 so they merge as one.
+ */
+const normalEnd = (_start: number, end: number) => (end === 0 ? 1440 : end);
 
 /**
  * The saved slots as a list of ranges: slots with the same start and end
@@ -195,8 +214,7 @@ export function rangeText(
 ): string {
   const when = daysText(r.weekdays);
   const end = normalEnd(r.startMinutes, r.endMinutes);
-  if (r.startMinutes === 0 && (end === 1440 || end === 0))
-    return `${when} all day`;
+  if (r.startMinutes === 0 && end === 1440) return `${when} all day`;
   return `${when} ${clock(r.startMinutes)} – ${clock(end)}${overnight({ startMinutes: r.startMinutes, endMinutes: end }) ? " next day" : ""}`;
 }
 

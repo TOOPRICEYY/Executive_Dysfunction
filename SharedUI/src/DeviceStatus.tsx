@@ -11,13 +11,17 @@ export function controlsLabel(snapshot: Snapshot): string {
       ? "Device controls"
       : "Filter controls";
 }
+/**
+ * iOS: Holdfast never switches Screen Time off itself, so there is no off
+ * button to offer, only where iOS keeps that switch.
+ */
+const screenTimeOff =
+  "Screen Time access stays on while Holdfast is blocking. To stop it, remove Holdfast under Settings › Screen Time on this iPhone, or use Reset Screen Time restrictions in this app’s Settings.";
 function enforcementLabel(snapshot: Snapshot): string {
   if (snapshot.enforcementEnabled)
     return snapshot.platform === "macos"
       ? "Turn web filter off…"
-      : snapshot.platform === "ios"
-        ? "Turn Screen Time off…"
-        : "Disable with passage…";
+      : "Disable with passage…";
   return snapshot.platform === "macos"
     ? "Install / turn on web filter"
     : snapshot.platform === "ios"
@@ -97,8 +101,11 @@ export function DeviceStatus({
           ))}
         </ul>
       )}
+      {onEnforcement && !needsTurnOn && snapshot.platform === "ios" && (
+        <p data-screen-time-off>{screenTimeOff}</p>
+      )}
       <div className="actions">
-        {onEnforcement && !needsTurnOn && (
+        {onEnforcement && !needsTurnOn && snapshot.platform !== "ios" && (
           <button disabled={busy} onClick={onEnforcement}>
             {enforcementLabel(snapshot)}
           </button>

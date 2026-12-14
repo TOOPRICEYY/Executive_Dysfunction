@@ -19,6 +19,7 @@ export function AccessDialog({
   intro,
   busy,
   error,
+  notice,
   onClose,
   onSubmit,
 }: {
@@ -30,6 +31,8 @@ export function AccessDialog({
   intro?: string;
   busy: boolean;
   error: string;
+  /** The host's latest message, which the page behind cannot show. */
+  notice?: string;
   onClose(): void;
   onSubmit(
     minutes: number,
@@ -58,18 +61,23 @@ export function AccessDialog({
   }, [offeredKey]);
   const chosen = durations.includes(minutes) ? minutes : durations[0];
   const unavailable = !durations.length;
-  const [reason, setReason] = useState<"conscious" | "edulgence">("conscious");
+  // No reason is chosen for the person: picking one is part of asking.
+  const [reason, setReason] = useState<"conscious" | "edulgence" | null>(
+    null,
+  );
   const [reflection, setReflection] = useState("");
+  const wordCount = reflection.trim().split(/\s+/).filter(Boolean).length;
   return (
     <Modal
       title={`Temporary access · ${group.name}`}
       onClose={onClose}
       busy={busy}
+      notice={notice}
     >
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (chosen === undefined) return;
+          if (chosen === undefined || !reason || wordCount < 4) return;
           void onSubmit(chosen, reason, reflection.trim(), group.id);
         }}
       >
@@ -142,7 +150,7 @@ export function AccessDialog({
               )}
             </>
           )}
-          <fieldset>
+          <fieldset disabled={unavailable}>
             <legend>Why now?</legend>
             {(["conscious", "edulgence"] as const).map((r) => (
               <label className="check" key={r}>
@@ -161,11 +169,14 @@ export function AccessDialog({
             <textarea
               required
               maxLength={280}
+              disabled={unavailable}
               value={reflection}
               onChange={(e) => setReflection(e.target.value)}
             />
-            <small>
-              At least four words. Kept with this request in Bypass history.
+            <small data-reflection-count aria-live="polite">
+              {wordCount >= 4
+                ? `${wordCount} words. Kept with this request in Bypass history.`
+                : `At least four words (${wordCount} of 4 so far). Kept with this request in Bypass history.`}
             </small>
           </label>
         </div>
@@ -175,11 +186,7 @@ export function AccessDialog({
           </button>
           <button
             className="primary"
-            disabled={
-              busy ||
-              unavailable ||
-              reflection.trim().split(/\s+/).filter(Boolean).length < 4
-            }
+            disabled={busy || unavailable || !reason || wordCount < 4}
           >
             Continue to passage
           </button>

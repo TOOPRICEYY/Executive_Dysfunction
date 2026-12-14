@@ -87,6 +87,7 @@ test("an 8-hour maximum offers 2, 4 and 8 hours, says the passage and sends the 
   await dialog
     .getByLabel("What will you do with this time, and when will you stop?")
     .fill("write the long report then stop");
+  await dialog.getByRole("radio", { name: "I planned this" }).check();
   await dialog.getByRole("button", { name: "Continue to passage" }).click();
   const sent = await page.evaluate(() =>
     (window as any).sentCommands.find(
@@ -115,6 +116,7 @@ test("only the durations the host sends appear", async ({ page }) => {
   await dialog
     .getByLabel("What will you do with this time, and when will you stop?")
     .fill("finish the two hour task");
+  await dialog.getByRole("radio", { name: "I planned this" }).check();
   await dialog.getByRole("button", { name: "Continue to passage" }).click();
   const sent = await page.evaluate(() =>
     (window as any).sentCommands.find(

@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import type { Adapter, Command, Group, Reply, Retreat } from "./contract.ts";
+import type {
+  Adapter,
+  Command,
+  Group,
+  Preset,
+  Reply,
+  Retreat,
+} from "./contract.ts";
 import { isDiagnosticsReport, isDomainCategories } from "./contract.ts";
-import { SectionHeading } from "./components.tsx";
+import { ConfirmDialog } from "./components.tsx";
 import { GroupEditor, newGroup } from "./GroupEditor.tsx";
 import { AccessDialog } from "./AccessDialog.tsx";
 import { ChallengeDialog } from "./ChallengeDialog.tsx";
@@ -21,7 +28,12 @@ import { RetreatList } from "./RetreatList.tsx";
 import { Navigation, Sidebar, TopBar, type Page } from "./Shell.tsx";
 import { useCompact } from "./hooks.ts";
 import { useHost } from "./use-host.ts";
-import { accessRequestChoices, moment } from "./presentation.ts";
+import {
+  accessRequestChoices,
+  moment,
+  presetLock,
+  websiteSupport,
+} from "./presentation.ts";
 
 /**
  * After a temporary-access passage, what actually happened, from the host's
@@ -36,7 +48,19 @@ function accessNotice(action: Command | null, reply: Reply): string | null {
   )
     return null;
   const id = action.groupID;
-  const g = reply.snapshot.groups.find((v) => v.id === id);
+  // A block-screen request can name a running Retreat's copy of a group.
+  const group = reply.snapshot.groups.find((v) => v.id === id);
+  const copy = reply.snapshot.retreatGroups?.find((v) => v.id === id);
+  const g = group
+    ? group
+    : copy
+      ? {
+          accessOpensAt:
+            copy.now.state === "waiting" ? copy.now.changesAt : undefined,
+          suspendedUntil:
+            copy.now.state === "paused" ? copy.now.changesAt : undefined,
+        }
+      : undefined;
   const ends = reply.snapshot.bypasses
     .filter((b) => b.groupID === id)
     .sort(
@@ -67,6 +91,8 @@ function definition(g: Group | undefined): string {
     accessOpensAt: _opens,
     lockdownUntil: _lockdown,
     temporaryPassageWords: _words,
+    // Another group's schedule ticking over changes this; it is not an edit.
+    alsoBlockedBy: _overlap,
     ...saved
   } = g;
   const {
@@ -75,6 +101,19 @@ function definition(g: Group | undefined): string {
     ...temporary
   } = g.temporaryPolicy;
   return JSON.stringify({ ...saved, temporaryPolicy: temporary });
+}
+/** A retreat as saved, without its live state (see `definition`). */
+function retreatDefinition(r: Retreat | undefined): string {
+  if (!r) return "";
+  const {
+    unlock: _unlock,
+    canRequestEnd: _end,
+    canEdit: _canEdit,
+    detail: _detail,
+    version: _version,
+    ...saved
+  } = r;
+  return JSON.stringify(saved);
 }
 
 export function App({ connection }: { connection: Adapter | null }) {
@@ -104,8 +143,14 @@ export function App({ connection }: { connection: Adapter | null }) {
   const editorRevision = useRef("");
   /** The saved definition the open editor started from (see `definition`). */
   const editorBase = useRef("");
-  const [access, setAccess] = useState<Group | null>(null);
-  const [history, setHistory] = useState<string | null>(null);
+  /** The group (or Retreat copy) the access dialog is open for. */
+  const [access, setAccess] = useState<string | null>(null);
+  const [history, setHistory] = useState<{
+    group: string;
+    days?: number;
+  } | null>(null);
+  /** A locked preset waiting for "Add it" (one tap must not lock a group). */
+  const [presetAsk, setPresetAsk] = useState<Preset | null>(null);
   const [lockdownOpen, setLockdownOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [retreatForm, setRetreatForm] = useState<{
@@ -161,11 +206,10 @@ export function App({ connection }: { connection: Adapter | null }) {
         ? () => open(setLockdownOpen)(true)
         : () => void request({ type: "startLockdown", revision })
       : undefined;
+  // Every host with retreats takes the whole form (`retreatForm`).
   const newRetreat =
-    supports("retreats") && snapshot
-      ? supports("retreatForm")
-        ? () => open(setRetreatForm)({ form: newRetreatForm(), revision })
-        : () => void request({ type: "createRetreat", revision })
+    supports("retreats") && supports("retreatForm") && snapshot
+      ? () => open(setRetreatForm)({ form: newRetreatForm(), revision })
       : undefined;
   // A running retreat may be edited only on a host that gates the weakening edits.
   const editable = (r: Retreat) =>
@@ -182,15 +226,34 @@ export function App({ connection }: { connection: Adapter | null }) {
             retreat: r,
           })
       : undefined;
-  /** An unlock is a change too; an open retreat edit continues on its revision. */
-  const keepRetreatRevision = (next: string) =>
-    setRetreatForm((old) => (old ? { ...old, revision: next } : old));
+  /**
+   * An unlock (or re-lock) is a change too, so the host moves to a new
+   * revision. An open retreat edit continues on it only when the retreat as
+   * saved is what the edit started from; if anything else changed it (a sync,
+   * another device), the old revision stays so the host refuses the save
+   * rather than overwrite that change.
+   */
+  const keepRetreatEditing = (reply: Reply | null) => {
+    if (!reply?.snapshot) return;
+    const next = reply.snapshot;
+    setRetreatForm((old) => {
+      if (!old?.retreat) return old;
+      const live = next.retreats.find((r) => r.id === old.retreat!.id);
+      if (!live || retreatDefinition(live) !== retreatDefinition(old.retreat))
+        return old;
+      return { ...old, revision: next.revision };
+    });
+  };
+  const installPreset = (p: Preset) =>
+    void request({ type: "installPreset", revision, presetID: p.id });
   const preset =
     supports("presets") && snapshot
-      ? (p: { id: string }) =>
-          void request({ type: "installPreset", revision, presetID: p.id })
+      ? (p: Preset) =>
+          // A preset with a lock is in force the moment it is added.
+          p.lock === "none" ? installPreset(p) : open(setPresetAsk)(p)
       : undefined;
-  const openHistory = open(setHistory);
+  const openHistory = (group: string, days?: number) =>
+    open(setHistory)({ group, days });
   const diagnostics = supports("diagnostics")
     ? supports("diagnosticsReport")
       ? () => open(setDiagnosticsOpen)(true)
@@ -227,6 +290,16 @@ export function App({ connection }: { connection: Adapter | null }) {
   const answering = useRef<string | null>(null);
   // "Decide later" hides the setup question for this session only.
   const [deviceSetupLater, setDeviceSetupLater] = useState(false);
+  /** Some dialog is open; the device-setup question waits for it. */
+  const modalOpen =
+    !!editor ||
+    !!access ||
+    !!history ||
+    lockdownOpen ||
+    diagnosticsOpen ||
+    !!retreatForm ||
+    !!presetAsk ||
+    !!accessRequestOpen;
   const deviceSetup =
     supports("deviceRules") &&
     snapshot?.deviceRules?.setupPending &&
@@ -271,8 +344,19 @@ export function App({ connection }: { connection: Adapter | null }) {
     </button>
   );
   const dropped = host.dropped;
+  const websites = snapshot ? websiteSupport(snapshot) : true;
+  /** The live group or Retreat copy the access dialog is for. */
+  const accessGroup =
+    access && snapshot
+      ? (snapshot.groups.find((g) => g.id === access) ??
+        accessRequestChoices(snapshot, [access])[0])
+      : undefined;
   return (
-    <div className={`app-shell${compact ? " compact" : ""}`}>
+    <div
+      className={`app-shell${compact ? " compact" : ""}`}
+      // A stable "the first status has arrived" marker for host smoke tests.
+      data-holdfast-ready={snapshot ? "1" : undefined}
+    >
       {snapshot?.platform === "preview" && (
         <div className="app-toolbar">
           <span>
@@ -316,6 +400,21 @@ export function App({ connection }: { connection: Adapter | null }) {
             Live status could not be refreshed. Blocking is not confirmed;
             reconnect before making changes.
             {refresh}
+          </div>
+        )}
+        {snapshot?.workspaceUnavailable && (
+          <div role="alert" className="banner error" data-workspace-unavailable>
+            This device cannot reach its blocking service right now, so what is
+            blocked cannot be confirmed. Reconnecting…
+            {snapshot.groups.length === 0 && !!shown?.groups.length
+              ? " The groups shown are the last ones it reported."
+              : ""}
+            {refresh}
+          </div>
+        )}
+        {snapshot?.errorMessage && (
+          <div role="alert" className="banner error" data-host-error>
+            {snapshot.errorMessage}
           </div>
         )}
         {dropped.length > 0 && (
@@ -386,10 +485,12 @@ export function App({ connection }: { connection: Adapter | null }) {
                 onDiagnostics={diagnostics}
                 onAccess={
                   supports("temporaryAccess")
-                    ? (g) =>
-                        open(setAccess)(
-                          snapshot.groups.find((v) => v.id === g.id) ?? g,
-                        )
+                    ? (g) => open(setAccess)(g.id)
+                    : undefined
+                }
+                onRetreatAccess={
+                  supports("temporaryAccess")
+                    ? (r) => open(setAccess)(r.id)
                     : undefined
                 }
                 onCancelAccess={
@@ -417,16 +518,9 @@ export function App({ connection }: { connection: Adapter | null }) {
                 }
               />
             )}
+            {/* Without retreats, History is the bypass history itself. */}
             {page === "History" && !supports("retreats") && (
-              <SectionHeading
-                title="Bypasses"
-                detail="Every use of temporary access on this device, with its reason."
-                action={
-                  <button onClick={() => openHistory("all")}>
-                    Bypass history
-                  </button>
-                }
-              />
+              <History snapshot={snapshot} initialGroup="all" inline />
             )}
             {supports("retreats") &&
               (page === "Retreats" || page === "History") && (
@@ -468,6 +562,8 @@ export function App({ connection }: { connection: Adapter | null }) {
           canPick={supports("pickApplications")}
           details={supports("groupDetails")}
           otherTargets={supports("otherTargets")}
+          dailyLimit={supports("dailyLimit")}
+          notice={notice}
           onClassify={
             supports("classifyWebsites")
               ? async (domains) => {
@@ -496,14 +592,12 @@ export function App({ connection }: { connection: Adapter | null }) {
               : undefined
           }
           onAccess={
-            supports("temporaryAccess")
-              ? () => {
-                  const live = snapshot.groups.find((g) => g.id === editor.id);
-                  if (live) open(setAccess)(live);
-                }
+            supports("temporaryAccess") &&
+            snapshot.groups.some((g) => g.id === editor.id)
+              ? () => open(setAccess)(editor.id)
               : undefined
           }
-          websiteSupport={snapshot.platform !== "windows"}
+          websiteSupport={websites}
           onDelete={
             snapshot.groups.some((g) => g.id === editor.id)
               ? async () => {
@@ -543,19 +637,20 @@ export function App({ connection }: { connection: Adapter | null }) {
           }}
         />
       )}
-      {access && snapshot && (
+      {accessGroup && snapshot && (
         <AccessDialog
           // The live group, so what it offers follows the host's updates.
-          group={snapshot.groups.find((g) => g.id === access.id) ?? access}
+          group={accessGroup}
           busy={busy}
           error={error}
+          notice={notice}
           onClose={() => setAccess(null)}
           onSubmit={async (minutes, reason, reflection) => {
             if (
               await request({
                 type: "requestTemporaryAccess",
                 revision,
-                groupID: access.id,
+                groupID: accessGroup.id,
                 minutes,
                 reason,
                 reflection,
@@ -570,6 +665,7 @@ export function App({ connection }: { connection: Adapter | null }) {
           snapshot={snapshot}
           busy={busy}
           error={error}
+          notice={notice}
           onClose={() => setLockdownOpen(false)}
           onEnd={async (sessionID) => {
             // The passage dialog takes over; one modal at a time.
@@ -609,31 +705,32 @@ export function App({ connection }: { connection: Adapter | null }) {
           onRequestUnlock={
             retreatForm.retreat && supports("retreatChanges")
               ? async () => {
-                  const reply = await request({
-                    type: "requestRetreatUnlock",
-                    revision,
-                    retreatID: retreatForm.retreat!.id,
-                  });
-                  if (reply?.snapshot)
-                    keepRetreatRevision(reply.snapshot.revision);
+                  keepRetreatEditing(
+                    await request({
+                      type: "requestRetreatUnlock",
+                      revision,
+                      retreatID: retreatForm.retreat!.id,
+                    }),
+                  );
                 }
               : undefined
           }
           onCancelUnlock={
             retreatForm.retreat && supports("cancelUnlock")
               ? async () => {
-                  const reply = await request({
-                    type: "cancelRetreatUnlock",
-                    revision,
-                    retreatID: retreatForm.retreat!.id,
-                  });
-                  if (reply?.snapshot)
-                    keepRetreatRevision(reply.snapshot.revision);
+                  keepRetreatEditing(
+                    await request({
+                      type: "cancelRetreatUnlock",
+                      revision,
+                      retreatID: retreatForm.retreat!.id,
+                    }),
+                  );
                 }
               : undefined
           }
           busy={busy}
           error={error}
+          notice={notice}
           onClose={() => setRetreatForm(null)}
           onSubmit={async (retreat) => {
             // An edit keeps the revision it opened on, so a change made in
@@ -716,20 +813,36 @@ export function App({ connection }: { connection: Adapter | null }) {
             }}
           />
         )}
-      {deviceSetup && snapshot && !challenge && (
+      {deviceSetup && snapshot && !challenge && !modalOpen && (
         <DeviceSetupDialog
           snapshot={snapshot}
           rules={deviceSetup}
           send={request}
           busy={busy}
+          error={error}
           onLater={() => setDeviceSetupLater(true)}
         />
       )}
       {history && snapshot && (
         <History
           snapshot={snapshot}
-          initialGroup={history}
+          initialGroup={history.group}
+          initialRange={history.days}
           onClose={() => setHistory(null)}
+        />
+      )}
+      {presetAsk && snapshot && (
+        <ConfirmDialog
+          title={`Add “${presetAsk.name}”?`}
+          message={`${presetAsk.summary} It is added switched on and starts blocking on its schedule, with its lock (${presetLock(presetAsk.lock).toLowerCase()}) already in force: making it stricter saves right away, but loosening it, switching it off or deleting it needs that lock first.`}
+          confirm="Add it"
+          busy={busy}
+          onCancel={() => setPresetAsk(null)}
+          onConfirm={() => {
+            const p = presetAsk;
+            setPresetAsk(null);
+            installPreset(p);
+          }}
         />
       )}
       {challenge && (
@@ -766,8 +879,8 @@ export function App({ connection }: { connection: Adapter | null }) {
               const done = accessNotice(challengeAction.current, reply);
               if (done) setNotice(done);
               const action = challengeAction.current;
-              if (action?.type === "requestRetreatUnlock" && reply.snapshot)
-                keepRetreatRevision(reply.snapshot.revision);
+              if (action?.type === "requestRetreatUnlock")
+                keepRetreatEditing(reply);
               // An unlock or a temporary-access grant made from the open
               // editor must not make its Save fail on a stale revision.
               if (

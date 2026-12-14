@@ -109,20 +109,29 @@ export function Modal({
   onClose,
   busy = false,
   wide = false,
+  short = false,
   dirty = false,
   discard = "Discard your changes?",
+  notice,
 }: {
   title: string;
   children: React.ReactNode;
   onClose(): void;
   busy?: boolean;
   wide?: boolean;
+  /** A short question: on a phone it stays its own height, not full screen. */
+  short?: boolean;
   /**
    * Real unsaved work (an edited draft, typed passage text): Escape, Close
    * and Cancel ask before throwing it away. Nothing is asked otherwise.
    */
   dirty?: boolean;
   discard?: string;
+  /**
+   * The host's latest message. A dialog covers the page's own notice, so
+   * one that matters while the dialog is open is shown here too.
+   */
+  notice?: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleID = useId();
@@ -133,8 +142,10 @@ export function Modal({
   }, [confirming]);
   const requestClose = () => {
     if (busy) return;
-    if (dirty && !confirming) setConfirming(true);
-    else if (!dirty) onClose();
+    if (!dirty) onClose();
+    // Asking again while the question is showing points at it once more.
+    else if (confirming) keep.current?.focus();
+    else setConfirming(true);
   };
   useEffect(() => {
     const dialog = ref.current;
@@ -151,7 +162,7 @@ export function Modal({
   return (
     <dialog
       ref={ref}
-      className={wide ? "wide" : ""}
+      className={[wide && "wide", short && "short"].filter(Boolean).join(" ")}
       tabIndex={-1}
       aria-labelledby={titleID}
       onCancel={(e) => {
@@ -161,33 +172,41 @@ export function Modal({
         else requestClose();
       }}
     >
-      <header className="dialog-heading">
-        <h2 id={titleID}>{title}</h2>
-        <button
-          disabled={busy}
-          aria-label="Close dialog"
-          onClick={requestClose}
-        >
-          Close
-        </button>
-      </header>
-      {confirming && (
-        <div className="discard-bar" role="alert" data-discard>
-          <p>{discard}</p>
-          <div className="actions">
-            <button
-              type="button"
-              ref={keep}
-              onClick={() => setConfirming(false)}
-            >
-              Keep editing
-            </button>
-            <button type="button" className="danger" onClick={onClose}>
-              Discard
-            </button>
+      {/* Heading and the discard question stay in view while the body scrolls. */}
+      <div className="dialog-top">
+        <header className="dialog-heading">
+          <h2 id={titleID}>{title}</h2>
+          <button
+            disabled={busy}
+            aria-label="Close dialog"
+            onClick={requestClose}
+          >
+            Close
+          </button>
+        </header>
+        {confirming && (
+          <div className="discard-bar" role="alert" data-discard>
+            <p>{discard}</p>
+            <div className="actions">
+              <button
+                type="button"
+                ref={keep}
+                onClick={() => setConfirming(false)}
+              >
+                Keep editing
+              </button>
+              <button type="button" className="danger" onClick={onClose}>
+                Discard
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        )}
+        {notice && (
+          <div className="dialog-notice" role="status" data-dialog-notice>
+            {notice}
+          </div>
+        )}
+      </div>
       <ModalClose.Provider value={requestClose}>{children}</ModalClose.Provider>
     </dialog>
   );
@@ -211,7 +230,7 @@ export function ConfirmDialog({
   onConfirm(): void;
 }) {
   return (
-    <Modal title={title} onClose={onCancel} busy={busy}>
+    <Modal title={title} onClose={onCancel} busy={busy} short>
       <div className="dialog-content">
         <p>{message}</p>
       </div>
@@ -231,28 +250,37 @@ export function ConfirmDialog({
     </Modal>
   );
 }
-/** An unlock the host tracks, with the next step it allows. */
+/**
+ * An unlock the host tracks, with the next step it allows: the group editor's
+ * lock, a running retreat's and the app-wide one all use this one card.
+ */
 export function UnlockCard({
   unlock,
   detail,
   busy,
   onRequest,
   onCancel,
+  title,
+  format = when,
 }: {
   unlock: UnlockState | undefined;
   detail: string;
   busy: boolean;
   onRequest?: () => void;
   onCancel?: () => void;
+  /** Replaces the phase's own title (e.g. "Not locked"). */
+  title?: string;
+  /** How an instant reads; defaults to a date and time. */
+  format?: (iso: string) => string;
 }) {
-  const view = unlockView(unlock, when);
+  const view = unlockView(unlock, format);
   const open = unlock?.phase === "unlocked";
   const Icon = open ? LockOpen : LockKey;
   return (
-    <div className="lock-card">
+    <div className="lock-card" data-lock-card>
       <Icon size={20} weight="bold" aria-hidden="true" />
       <div>
-        <strong>{view.title}</strong>
+        <strong>{title ?? view.title}</strong>
         <p>{detail}</p>
       </div>
       {(view.request && onRequest) || (view.cancel && onCancel) ? (

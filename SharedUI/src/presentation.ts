@@ -8,6 +8,7 @@ import type {
   RetreatGroup,
   Slot,
   Snapshot,
+  TemporaryPolicy,
 } from "./contract.ts";
 import { offeredDurations, waitMinutes } from "./temporary-passage.ts";
 /** The host says enforcement is on. Sample data is always shown as written. */
@@ -20,6 +21,8 @@ export function enforcementConfirmed(snapshot: Snapshot): boolean {
  * The host's summary (evaluated by its own schedule engine) is used only while
  * enforcement is confirmed; otherwise the heading says what needs attention. */
 export function nowHeadline(snapshot: Snapshot): string {
+  // No workspace, no groups to count: never "Nothing is blocked".
+  if (snapshot.workspaceUnavailable) return "Blocking status unavailable";
   if (
     snapshot.summary &&
     enforcementConfirmed(snapshot) &&
@@ -128,11 +131,6 @@ export const days = [
   { id: 7, name: "Sat" },
   { id: 1, name: "Sun" },
 ];
-export function clock(minutes: number): string {
-  return `${Math.floor(minutes / 60)
-    .toString()
-    .padStart(2, "0")}:${(minutes % 60).toString().padStart(2, "0")}`;
-}
 /** Drawing only. Native engines own schedule evaluation, DST, clocks and enforcement. */
 export function daySegments(slots: Slot[], day: number): [number, number][] {
   const segments: [number, number][] = [];
@@ -192,6 +190,8 @@ export function bypassCounts(
 
 /** "Next: Social Feeds starts at 18:00", or a fallback. */
 export function nextLine(snapshot: Snapshot): string {
+  if (snapshot.workspaceUnavailable)
+    return "Reconnecting to this device’s blocking service. Groups shown are the last it reported.";
   // A schedule's next change is not news while nothing is enforced; say what to do instead.
   if (!enforcementConfirmed(snapshot)) {
     if (snapshot.enforcement.state !== "disabled")
@@ -444,24 +444,47 @@ export function accessOffer(g: Group, now = new Date()): AccessOffer | null {
       kind: "none",
       text: `No temporary access right now${policy.unavailableReason ? `. ${policy.unavailableReason}` : ""}`,
     };
+  return { kind: "request", text: requestText(policy, g.temporaryPassageWords) };
+}
+/** "40-word passage · opens 10 min later · up to 1 h": what asking takes. */
+function requestText(policy: TemporaryPolicy, passageWords?: number): string {
   const words =
-    g.temporaryPassageWords !== undefined
-      ? `${g.temporaryPassageWords}-word passage`
+    passageWords !== undefined
+      ? `${passageWords}-word passage`
       : policy.resetDays === null
         ? `${policy.words}-word passage`
         : `passage of ${policy.words}+ words`;
   const wait = waitMinutes(policy);
-  const longest = Math.max(...offered);
-  return {
-    kind: "request",
-    text: [
-      words[0].toUpperCase() + words.slice(1),
-      wait ? `opens ${shortMinutes(wait)} later` : "",
-      `up to ${shortMinutes(longest)}`,
-    ]
-      .filter(Boolean)
-      .join(" · "),
-  };
+  const longest = Math.max(...offeredDurations(policy));
+  return [
+    words[0].toUpperCase() + words.slice(1),
+    wait ? `opens ${shortMinutes(wait)} later` : "",
+    `up to ${shortMinutes(longest)}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+/**
+ * Whether open temporary access can be extended: the host lists durations it
+ * accepts right now (an older host without the list is not asked).
+ */
+export const canExtendAccess = (policy: TemporaryPolicy) =>
+  !!policy.durations && offeredDurations(policy).length > 0;
+/**
+ * `accessOffer` for a running Retreat's copy of a group, from the policy the
+ * host sends for it. Null when it allows none or is not blocking.
+ */
+export function retreatAccessOffer(r: RetreatGroup): AccessOffer | null {
+  const policy = r.temporaryPolicy;
+  if (!policy?.allowed || !isBlockingState(r.now.state)) return null;
+  if (r.now.state === "lockdown")
+    return { kind: "none", text: "No temporary access during a lockdown" };
+  if (!offeredDurations(policy).length)
+    return {
+      kind: "none",
+      text: `No temporary access right now${policy.unavailableReason ? `. ${policy.unavailableReason}` : ""}`,
+    };
+  return { kind: "request", text: requestText(policy, r.temporaryPassageWords) };
 }
 /** "45 min", "1 h", "1 h 30 min": for one-line summaries. */
 export function shortMinutes(minutes: number): string {
@@ -513,16 +536,29 @@ export function presetLock(kind: ChangePolicy["kind"]): string {
     inherited: "App lock",
   }[kind];
 }
-export function targetSummary(g: Group): string {
-  const parts = [
-    `${g.domains.length} ${g.domains.length === 1 ? "website" : "websites"}`,
-  ];
-  if (g.applicationSummary) parts.push(g.applicationSummary);
-  else if (g.applications.length)
-    parts.push(
-      `${g.applications.length} ${g.applications.length === 1 ? "app" : "apps"}`,
-    );
-  return parts.join(" · ");
+/** Whether this host blocks websites at all (Windows does not, yet). */
+export const websiteSupport = (snapshot: Pick<Snapshot, "platform">) =>
+  snapshot.platform !== "windows";
+/**
+ * What a group blocks on this device, in a few words: "2 websites · 3 apps",
+ * or the host's own app summary. Counts of zero are left out, and websites are
+ * not mentioned at all on a host that cannot block them.
+ */
+export function targetSummary(
+  g: Pick<Group, "domains" | "applications" | "applicationSummary">,
+  websites = true,
+): string {
+  const count = (n: number, one: string) =>
+    n ? `${n} ${one}${n === 1 ? "" : "s"}` : "";
+  return (
+    [
+      websites ? count(g.domains.length, "website") : "",
+      g.applicationSummary ?? count(g.applications.length, "app"),
+    ]
+      .filter(Boolean)
+      .join(" · ") ||
+    (websites ? "No apps or websites on this device" : "No apps on this device")
+  );
 }
 
 /** "5h 30m", "45m", or "Free". */

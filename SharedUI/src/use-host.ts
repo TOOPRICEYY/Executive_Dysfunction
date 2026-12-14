@@ -38,18 +38,43 @@ export function useHost(connection: Adapter | null) {
   const [statusStale, setStatusStale] = useState(false);
   /** Groups the last snapshot carried that this screen could not read. */
   const [dropped, setDropped] = useState<string[]>([]);
+  /**
+   * The workspace (groups, retreats) from the last snapshot that had it. A
+   * host that cannot reach its workspace sends none; the screen keeps these,
+   * marked as not current, instead of an empty "nothing is blocked".
+   */
+  const lastWorkspace = useRef<Pick<
+    Snapshot,
+    "groups" | "retreats" | "retreatGroups"
+  > | null>(null);
+  const accept = (next: Snapshot) => {
+    if (!next.workspaceUnavailable)
+      lastWorkspace.current = {
+        groups: next.groups,
+        retreats: next.retreats,
+        retreatGroups: next.retreatGroups,
+      };
+    setSnapshot(next);
+  };
 
-  useEffect(() => {
-    if (!snapshot?.appearance) return;
+  /** The appearance the host last confirmed; a failed write goes back to it. */
+  const confirmedAppearance = useRef<Snapshot["appearance"]>(undefined);
+  confirmedAppearance.current = snapshot?.appearance;
+  /** Shows `appearance` and remembers it on this device, without writing it back. */
+  const showAppearance = (appearance: NonNullable<Snapshot["appearance"]>) => {
     for (const key of ["theme", "accent"] as const) {
-      document.documentElement.dataset[key] = snapshot.appearance[key];
+      document.documentElement.dataset[key] = appearance[key];
       try {
-        localStorage.setItem(`holdfast.ui.${key}`, snapshot.appearance[key]);
+        localStorage.setItem(`holdfast.ui.${key}`, appearance[key]);
       } catch {
         /* Session appearance. */
       }
     }
+    // No detail: listeners re-read it; it is not echoed back as a write.
     window.dispatchEvent(new Event("holdfast-appearance"));
+  };
+  useEffect(() => {
+    if (snapshot?.appearance) showAppearance(snapshot.appearance);
   }, [snapshot?.appearance?.theme, snapshot?.appearance?.accent]);
   const appearanceWrites = snapshot?.capabilities.includes("appearance");
   useEffect(() => {
@@ -59,13 +84,15 @@ export function useHost(connection: Adapter | null) {
         event as CustomEvent<{ key: "theme" | "accent"; value: string }>
       ).detail;
       if (!value) return; // Host snapshot updates do not echo back as writes.
-      void connection
-        .send({ type: "setAppearance", ...value })
-        .catch(() =>
+      void connection.send({ type: "setAppearance", ...value }).catch(() => {
+        // Never leave the screen showing a choice the device did not keep.
+        const saved = confirmedAppearance.current;
+        if (saved) showAppearance(saved);
+        if (mounted.current)
           setError(
-            "Appearance could not be saved on this device. Refresh to restore its current settings.",
-          ),
-        );
+            "Appearance could not be saved on this device, so it is back to its saved setting.",
+          );
+      });
     };
     window.addEventListener("holdfast-appearance", change);
     return () => window.removeEventListener("holdfast-appearance", change);
@@ -82,7 +109,7 @@ export function useHost(connection: Adapter | null) {
       const reply = await connection.send(command);
       if (!mounted.current) return null;
       if (reply.snapshot) {
-        setSnapshot(reply.snapshot);
+        accept(reply.snapshot);
         setDropped(reply.droppedGroups ?? []);
         setStatusStale(false);
       } else if (command.type === "snapshot")
@@ -129,7 +156,7 @@ export function useHost(connection: Adapter | null) {
         !reply.snapshot
       )
         return;
-      setSnapshot(reply.snapshot);
+      accept(reply.snapshot);
       setDropped(reply.droppedGroups ?? []);
       setStatusStale(false);
     } catch {
@@ -152,10 +179,30 @@ export function useHost(connection: Adapter | null) {
     };
   }, [connection]);
 
+  const workspace =
+    snapshot?.workspaceUnavailable && lastWorkspace.current
+      ? {
+          ...snapshot,
+          groups: snapshot.groups.length
+            ? snapshot.groups
+            : lastWorkspace.current.groups,
+          retreats: snapshot.retreats.length
+            ? snapshot.retreats
+            : lastWorkspace.current.retreats,
+          retreatGroups:
+            snapshot.retreatGroups ?? lastWorkspace.current.retreatGroups,
+        }
+      : snapshot;
   return {
     snapshot,
-    /** What status displays read: never confirmed blocking while reads fail. */
-    shown: snapshot && statusStale ? unconfirmedView(snapshot) : snapshot,
+    /**
+     * What status displays read: never confirmed blocking while reads fail
+     * or the workspace cannot be reached (then with the last groups seen).
+     */
+    shown:
+      workspace && (statusStale || workspace.workspaceUnavailable)
+        ? unconfirmedView(workspace)
+        : workspace,
     supports: (name: Capability) =>
       snapshot?.capabilities.includes(name) ?? false,
     request,

@@ -285,6 +285,8 @@ export function Settings({
   );
 }
 
+const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+
 /** App-wide change protection: its settings, then its unlock. */
 function AppLockForm({
   lock,
@@ -328,6 +330,7 @@ function AppLockForm({
           Turn on change protection
         </label>
         <NumberField
+          free
           label="Unlock wait (days)"
           value={draft.unlockDelayDays}
           min={0}
@@ -343,6 +346,7 @@ function AppLockForm({
           Require daily typed confirmations
         </label>
         <NumberField
+          free
           label="Passage length (words)"
           value={draft.passageWordCount}
           min={20}
@@ -351,6 +355,7 @@ function AppLockForm({
         />
         {draft.repeatConfirmations && (
           <NumberField
+            free
             label="Checkpoint window (hours)"
             value={draft.confirmationWindowHours}
             min={1}
@@ -361,6 +366,7 @@ function AppLockForm({
           />
         )}
         <NumberField
+          free
           label="Editing window (hours)"
           value={draft.editWindowHours}
           min={1}
@@ -380,7 +386,7 @@ function AppLockForm({
       {saved.enabled && (
         <UnlockCard
           unlock={unlock}
-          detail={`Unlocking needs a ${saved.passageWordCount}-word passage, then ${saved.unlockDelayDays} full day(s)${saved.repeatConfirmations ? " with a passage at each daily checkpoint" : ""}. Editing then stays open for ${saved.editWindowHours} hour(s).`}
+          detail={`Unlocking needs a ${saved.passageWordCount}-word passage${saved.unlockDelayDays ? `, then ${count(saved.unlockDelayDays, "full day")}${saved.repeatConfirmations ? " with a passage at each daily checkpoint" : ""}` : ""}. Editing then stays open for ${count(saved.editWindowHours, "hour")}.`}
           busy={busy}
           onRequest={
             send

@@ -310,6 +310,7 @@ test("a block-screen request never keeps a duration the chosen group does not of
   await dialog
     .getByLabel("What will you do with this time, and when will you stop?")
     .fill("answer one message then stop");
+  await dialog.getByRole("radio", { name: "I planned this" }).check();
   await dialog.getByRole("button", { name: "Continue to passage" }).click();
   const sent = await page.evaluate(() =>
     (window as any).commands.find((c: any) => c.type === "answerAccessRequest"),
@@ -377,6 +378,7 @@ test("temporary access asked ahead of a block, from the editor, does not make it
   await access
     .getByLabel("What will you do with this time, and when will you stop?")
     .fill("check one thing then stop");
+  await access.getByRole("radio", { name: "I planned this" }).check();
   await access.getByRole("button", { name: "Continue to passage" }).click();
   const challenge = page.getByRole("dialog", { name: "Temporary access" });
   await challenge
@@ -454,7 +456,7 @@ test("a passage whose action failed for a fixable reason can be submitted again"
   const dialog = await challengeHost(page);
   await page.evaluate(() => {
     const host = window as any;
-    host.submitReply = (c: any, s: any) =>
+    host.submitReply = (_c: any, s: any) =>
       host.submitted.length === 1
         ? { ok: false, error: "The web filter is not ready yet." }
         : ((s.groups[0].canEdit = true), undefined);
@@ -684,6 +686,16 @@ test("a host without retreats or lockdown shows no dead controls for them", asyn
   await expect(
     page.getByRole("button", { name: `Edit ${state.groups[0].name}` }),
   ).toBeVisible();
+  // Windows cannot block websites: rows never count them, the editor has no
+  // website field.
+  await expect(
+    page.getByRole("button", { name: `Edit ${state.groups[0].name}` }),
+  ).not.toContainText("website");
+  await page
+    .getByRole("button", { name: `Edit ${state.groups[0].name}` })
+    .click();
+  await expect(page.getByRole("dialog").getByLabel("Website domains")).toHaveCount(0);
+  await page.getByRole("button", { name: "Close dialog" }).click();
   for (const name of [
     "Lockdown",
     "New retreat",
@@ -697,10 +709,13 @@ test("a host without retreats or lockdown shows no dead controls for them", asyn
     0,
   );
   await page.getByRole("button", { name: "History", exact: true }).click();
+  // The History page is the bypass history itself, not a page with one button.
   await expect(
-    page.getByRole("heading", { name: "Bypasses" }),
+    page.getByRole("heading", { name: "Bypass history" }),
   ).toBeVisible();
+  await expect(page.getByLabel("Time range")).toBeVisible();
   await expect(page.getByText("Past retreats")).toHaveCount(0);
+
 });
 
 test("a scheduled retreat says when it starts instead of a disabled end button", async ({
@@ -781,7 +796,10 @@ const touchMode = (page: Page) =>
 
 test("on a touch screen, scrolling over the schedule never paints it", async ({
   page,
+  browserName,
 }) => {
+  // Raw touch input goes through the Chrome DevTools Protocol.
+  test.skip(browserName !== "chromium", "Needs Chromium's CDP touch input");
   const grid = await openPainter(page);
   test.skip(!(await touchMode(page)), "Touch screens only");
   const cdp = await page.context().newCDPSession(page);

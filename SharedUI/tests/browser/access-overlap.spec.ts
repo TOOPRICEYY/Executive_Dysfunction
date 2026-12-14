@@ -138,6 +138,7 @@ test("the access dialog names the other group before the passage", async ({
   await dialog
     .getByLabel("What will you do with this time, and when will you stop?")
     .fill("read one email then stop");
+  await dialog.getByRole("radio", { name: "I planned this" }).check();
   await expect(
     dialog.getByRole("button", { name: "Continue to passage" }),
   ).toBeEnabled();
@@ -267,6 +268,7 @@ async function grant(page: Page, state: Snapshot, pending = false) {
   await dialog
     .getByLabel("What will you do with this time, and when will you stop?")
     .fill("read one email then stop");
+  await dialog.getByRole("radio", { name: "I planned this" }).check();
   await dialog.getByRole("button", { name: "Continue to passage" }).click();
   const challenge = page.getByRole("dialog", { name: "Temporary access" });
   await challenge

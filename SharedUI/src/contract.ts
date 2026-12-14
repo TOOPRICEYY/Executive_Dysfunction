@@ -47,7 +47,9 @@ export type Capability =
    * `deviceRules` says which synced groups this device enforces; the host
    * answers `setGroupOnDevice`, `setAddsNewGroups` and `completeDeviceSetup`.
    */
-  | "deviceRules";
+  | "deviceRules"
+  /** The host enforces `budget.dailyMinutes` (a daily usage limit). */
+  | "dailyLimit";
 /** A recovery step only the host can decide to offer, e.g. clearing a safety lock. */
 export interface EnforcementAction {
   id: string;
@@ -337,6 +339,8 @@ export interface Bypass {
   startedAt: string;
   endsAt: string;
   reason: "conscious" | "edulgence" | "unspecified";
+  /** What the person wrote when asking, if anything. */
+  reflection?: string;
 }
 export interface Snapshot {
   schema: 1;
@@ -384,6 +388,17 @@ export interface Snapshot {
   accessRequest?: { id: string; groupIDs: string[]; minutes?: number };
   /** With `deviceRules`. */
   deviceRules?: DeviceRules;
+  /**
+   * A problem the host wants shown on the main screen, in its own words
+   * (e.g. it could not read the workspace). Shown, never used to decide.
+   */
+  errorMessage?: string;
+  /**
+   * The host could not reach its workspace (Windows: the service pipe), so
+   * `groups` and `retreats` are not current. The UI must not read this as
+   * "nothing is blocked"; it keeps the last groups it saw, marked stale.
+   */
+  workspaceUnavailable?: boolean;
 }
 export interface LockdownLock {
   kind: "passage" | "delay" | "checkpoints";
@@ -409,8 +424,6 @@ export type Command =
     }
   | { type: "requestGroupUnlock"; revision: string; groupID: string }
   | { type: "requestRetreatEnd"; revision: string; retreatID: string }
-  /** Without `retreatForm` the host opens its own retreat editor. */
-  | { type: "createRetreat"; revision: string }
   | { type: "saveRetreat"; revision: string; retreat: RetreatDraft }
   /** Without groups and hours the host opens its own lockdown window. */
   | {
@@ -634,8 +647,12 @@ export function isSnapshot(value: unknown): value is Snapshot {
         typeof b.groupName === "string" &&
         isDate(b.startedAt) &&
         isDate(b.endsAt) &&
-        ["conscious", "edulgence", "unspecified"].includes(b.reason),
+        ["conscious", "edulgence", "unspecified"].includes(b.reason) &&
+        (b.reflection === undefined || typeof b.reflection === "string"),
     ) &&
+    (s.errorMessage === undefined || typeof s.errorMessage === "string") &&
+    (s.workspaceUnavailable === undefined ||
+      typeof s.workspaceUnavailable === "boolean") &&
     (s.enforcement.headline === undefined ||
       typeof s.enforcement.headline === "string") &&
     (s.enforcement.problem === undefined ||

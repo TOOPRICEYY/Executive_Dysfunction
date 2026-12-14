@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ArrowUpRight, Plus, ShieldCheck } from "@phosphor-icons/react";
-import type { Group, Preset, Snapshot } from "./contract.ts";
+import type { Group, Preset, RetreatGroup, Snapshot } from "./contract.ts";
 import {
   byNow,
   changePolicyText,
@@ -13,6 +13,7 @@ import {
   relativeMoment,
   retreatGroupEnforced,
   unenforcedNote,
+  websiteSupport,
 } from "./presentation.ts";
 import { useCompact, useNow } from "./hooks.ts";
 import { GroupRow, RetreatGroupRow } from "./GroupRows.tsx";
@@ -40,6 +41,7 @@ export function Dashboard({
   onAction,
   onDiagnostics,
   onAccess,
+  onRetreatAccess,
   onCancelAccess,
 }: {
   snapshot: Snapshot;
@@ -50,14 +52,17 @@ export function Dashboard({
   /** Absent: the host has no retreats, so nothing about them is shown. */
   onRetreats?: () => void;
   onLockdown?: () => void;
-  onHistory(id: string): void;
+  onHistory(id: string, days?: number): void;
   onEnforcement?: () => void;
   onAction?: (id: string) => void;
   onDiagnostics?: () => void;
   /** Absent: the host has no temporary access. */
   onAccess?: (group: Group) => void;
+  /** Temporary access on a running Retreat's copy of a group. */
+  onRetreatAccess?: (group: RetreatGroup) => void;
   onCancelAccess?: (groupID: string) => void;
 }) {
+  const websites = websiteSupport(snapshot);
   const compact = useCompact();
   const confirmed = enforcementConfirmed(snapshot);
   useNow(30_000);
@@ -97,7 +102,14 @@ export function Dashboard({
         <h2>Blocking Groups</h2>
         <span className="count-badge">{total}</span>
       </header>
-      {total === 0 ? (
+      {total === 0 && snapshot.workspaceUnavailable ? (
+        // No groups arrived because the workspace could not be read, not
+        // because there are none: never invite starting from scratch.
+        <p className="panel-empty" data-workspace-empty>
+          Your groups cannot be shown until this device reconnects to its
+          blocking service.
+        </p>
+      ) : total === 0 ? (
         presets.length ? (
           <PresetGrid
             presets={presets}
@@ -107,8 +119,9 @@ export function Dashboard({
           />
         ) : (
           <p className="panel-empty">
-            Create a Blocking Group to choose apps, websites and when they are
-            blocked.
+            {websites
+              ? "Create a Blocking Group to choose apps, websites and when they are blocked."
+              : "Create a Blocking Group to choose apps and when they are blocked."}
           </p>
         )
       ) : (
@@ -132,6 +145,7 @@ export function Dashboard({
                 group={g}
                 note={note}
                 busy={busy}
+                websites={websites}
                 onEdit={() => edit(g)}
                 access={
                   onAccess && onCancelAccess
@@ -151,7 +165,9 @@ export function Dashboard({
                 group={g}
                 enforced={retreatGroupEnforced(g, snapshot)}
                 note={note}
+                busy={busy}
                 onOpen={() => onRetreats?.()}
+                onAccess={onRetreatAccess && (() => onRetreatAccess(g))}
               />
             ))}
           {!!search &&

@@ -5,6 +5,16 @@ import { ConfirmDialog, Modal } from "./components.tsx";
 type Send = (command: Command) => Promise<Reply | null>;
 
 /**
+ * What removing a locked group from this device takes, in the words of this
+ * host: only an iPhone has the app-wide settings lock.
+ */
+function removalUnlocks(snapshot: Snapshot): string {
+  return snapshot.protection?.appLock?.enabled
+    ? "that group’s own unlock, or the app-wide settings unlock"
+    : "that group’s own unlock";
+}
+
+/**
  * Settings section: which synced groups this device enforces. The host
  * decides every step; a removal it does not allow is shown disabled here and
  * refused there.
@@ -25,14 +35,14 @@ export function DeviceRulesSection({
   >(null);
   const device = rules.deviceName;
   const revision = snapshot.revision;
+  const unlocks = removalUnlocks(snapshot);
   return (
     <section className="panel settings" aria-labelledby="device-rules-heading">
       <h2 id="device-rules-heading">Groups on this {device}</h2>
       <p>
         Choose which of your synced groups this {device} enforces. Your other
         devices keep their own choice. Adding a group is always allowed.
-        Removing one weakens protection, so it needs the app-wide settings
-        unlock or that group&apos;s own unlock first.
+        Removing one weakens protection, so it needs {unlocks} first.
       </p>
       {rules.groups.length ? (
         <ul className="device-rules">
@@ -60,8 +70,7 @@ export function DeviceRulesSection({
                 </label>
                 {locked && (
                   <small>
-                    Locked. Unlock this group, or the app-wide settings where
-                    this {device} has them, to remove it here.
+                    Locked. To remove it here, complete {unlocks} first.
                   </small>
                 )}
                 {!g.onDevice && <small>Not enforced on this {device}.</small>}
@@ -126,12 +135,15 @@ export function DeviceSetupDialog({
   rules,
   send,
   busy = false,
+  error = "",
   onLater,
 }: {
   snapshot: Snapshot;
   rules: DeviceRules;
   send: Send;
   busy?: boolean;
+  /** Why the last answer was refused, so it is not lost behind this dialog. */
+  error?: string;
   onLater(): void;
 }) {
   const [chosen, setChosen] = useState(
@@ -139,6 +151,8 @@ export function DeviceSetupDialog({
   );
   const [addsNew, setAddsNew] = useState(rules.addsNewGroups);
   const device = rules.deviceName;
+  /** Enforced here and locked: the host would refuse leaving it off. */
+  const kept = (g: DeviceRules["groups"][number]) => g.onDevice && !g.canRemove;
   const toggle = (id: string, on: boolean) =>
     setChosen((old) => {
       const next = new Set(old);
@@ -146,6 +160,8 @@ export function DeviceSetupDialog({
       else next.delete(id);
       return next;
     });
+  const leftOff = rules.groups.filter((g) => !chosen.has(g.id) && !kept(g))
+    .length;
   return (
     <Modal
       title={`Choose groups for this ${device}`}
@@ -159,13 +175,18 @@ export function DeviceSetupDialog({
             type: "completeDeviceSetup",
             revision: snapshot.revision,
             groupIDs: rules.groups
-              .filter((g) => chosen.has(g.id))
+              .filter((g) => chosen.has(g.id) || kept(g))
               .map((g) => g.id),
             addsNewGroups: addsNew,
           });
         }}
       >
         <div className="dialog-content">
+          {error && (
+            <div className="banner error" role="alert">
+              {error}
+            </div>
+          )}
           <p>
             These groups are synced from your other devices. Choose the ones
             this {device} should enforce. You can add more later at any time;
@@ -177,10 +198,16 @@ export function DeviceSetupDialog({
               <label key={g.id} className="check">
                 <input
                   type="checkbox"
-                  checked={chosen.has(g.id)}
+                  checked={chosen.has(g.id) || kept(g)}
+                  disabled={kept(g)}
                   onChange={(e) => toggle(g.id, e.target.checked)}
                 />
-                {g.name}
+                <span>
+                  {g.name}
+                  {kept(g) && (
+                    <small> Locked here: removing it needs an unlock.</small>
+                  )}
+                </span>
               </label>
             ))}
           </fieldset>
@@ -193,11 +220,10 @@ export function DeviceSetupDialog({
             />
             Add new groups from other devices automatically
           </label>
-          {chosen.size < rules.groups.length && (
+          {leftOff > 0 && (
             <p className="banner warning">
-              {rules.groups.length - chosen.size} group
-              {rules.groups.length - chosen.size === 1 ? "" : "s"} will not be
-              enforced on this {device}.
+              {leftOff} group{leftOff === 1 ? "" : "s"} will not be enforced on
+              this {device}.
             </p>
           )}
         </div>
