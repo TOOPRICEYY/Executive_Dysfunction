@@ -208,7 +208,7 @@ Starting from the default 8-minute peek, taking bonus peeks back to back:
 | 5th | 2 min | 1 min | 1 min |
 | 6th | refused | | Peeks never go below 1 minute |
 
-Each cost expires on its own, and the screen states the price before you confirm ("Lasts 8 min. Costs 2 min: your peeks become 6 min until Fri 9:40 AM."). Unlike peek *use*, which each device counts for itself, costs are shared between Apple devices through iCloud and are built so that deleting a record on one device cannot erase them. On Windows they stay on that PC.
+Each cost expires on its own, and the screen states the price before you confirm ("Lasts 8 min. Costs 2 min: your peeks become 6 min until Fri 9:40 AM."). Unlike peek *use*, which each device counts for itself, costs are shared between Apple devices through iCloud and are built so that deleting a record on one device cannot erase them. On Windows they stay on that PC. Exact rules: [Docs/HallPassesAndPeeks.md](Docs/HallPassesAndPeeks.md).
 
 ### Changing the allowances themselves
 
@@ -559,6 +559,7 @@ Both paths take the App Store Connect API key by file path at run time. Never co
 | Shared interface and its contract with hosts | [SharedUI/README.md](SharedUI/README.md) |
 | Objects and how their Locks combine | [Docs/object_model.md](Docs/object_model.md), [Docs/BlockingGroupOwnership.md](Docs/BlockingGroupOwnership.md) |
 | Temporary access: passage growth, waits, session rules | [Docs/TemporaryAllowanceBackoff.md](Docs/TemporaryAllowanceBackoff.md), [Docs/SeparateAccessAndChangePolicies.md](Docs/SeparateAccessAndChangePolicies.md), [Docs/SharedPauses-2026-11-03.md](Docs/SharedPauses-2026-11-03.md) |
+| Hall passes, peeks and bonus peeks: exact rules | [Docs/HallPassesAndPeeks.md](Docs/HallPassesAndPeeks.md) |
 | Bypass history | [Docs/BypassHistory.md](Docs/BypassHistory.md) |
 | Lockdowns | [Docs/TimedLockdownEnforcement.md](Docs/TimedLockdownEnforcement.md) |
 | Mac web filter design | [Docs/MacApprovalFreeWebEnforcement.md](Docs/MacApprovalFreeWebEnforcement.md), [Docs/MacBlockPage.md](Docs/MacBlockPage.md), [Docs/MacCaptivePortalCompatibility.md](Docs/MacCaptivePortalCompatibility.md) |
