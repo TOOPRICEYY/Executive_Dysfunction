@@ -14,7 +14,6 @@ import {
   groupEnforced,
   groupNow,
   isBlockingState,
-  moment,
   nextLine,
   nowHeadline,
   relativeMoment,
@@ -34,40 +33,38 @@ import {
   nextBackText,
 } from "./hall-pass.ts";
 import {
+  activePeekEndText,
   activePeekText,
-  nextPeekText,
-  peekAvailability,
-  peekButtonText,
-  peekChoices,
+  peekChooserGroups,
+  peekHeaderText,
   peekRowLabel,
+  runningPeeks,
 } from "./peek.ts";
 
 /** What the dashboard can do about peeks, when the host offers them. */
 export interface PeekActions {
-  /** Opens the peek chooser. */
+  /** Opens the peek chooser: every group with its own peek's state. */
   onOpen(): void;
-  /** `usePeek` for these groups, at once. */
-  onPeek(groupIDs: string[]): void;
+  /** `usePeek` for this one group, at once, from its own peek. */
+  onPeek(groupID: string): void;
 }
 
 /**
- * The running peek, counting down every second. It has no End or extend
- * button: a peek ends on its own.
+ * The running peeks (one per group), counting down every second. No End or
+ * extend button: each peek ends on its own.
  */
 function PeekBanner({ peek, groups }: { peek: Peek; groups: Group[] }) {
   const now = useNow(1000);
   const text = activePeekText(peek, groups, now);
-  if (!text || !peek.active) return null;
+  const end = activePeekEndText(peek, now);
+  if (!text) return null;
   return (
     <div className="banner hall-pass-banner peek-banner" data-peek-active>
       <div className="hall-pass-banner-copy">
         <strong role="timer" aria-live="off" data-peek-countdown>
           {text}
         </strong>
-        <small>
-          Ends on its own {moment(peek.active.endsAt, now, true)}. Other devices
-          keep blocking.
-        </small>
+        {end && <small>{end}</small>}
       </div>
     </div>
   );
@@ -181,45 +178,35 @@ export function Dashboard({
     </div>
   );
 
+  // Each group has its own peek. The header only sums them up and opens the
+  // chooser; the row's one-tap Peek is the main way in.
   const peeks = peek && snapshot.peek;
-  const peekState = peeks ? peekAvailability(peeks) : null;
-  const peekNext = peeks ? nextPeekText(peeks) : null;
-  const peekable = peeks ? peekChoices(snapshot.groups) : [];
-  const peekAction = peeks && peekState && peek && (
+  const peekListed = peeks ? peekChooserGroups(snapshot.groups) : [];
+  const peekAction = peeks && peek && (
     <div className="hall-pass-action" data-peek-action>
       <button
         className="hall-pass-button"
-        disabled={busy || !peekState.usable || !peekable.length}
+        disabled={busy || !peekListed.length}
         onClick={peek.onOpen}
+        aria-label={`Peeks: ${peekHeaderText(peeks)}`}
       >
         <Eye size={15} aria-hidden="true" />
-        {peekButtonText(peeks)}
+        <span data-peek-summary>{peekHeaderText(peeks)}</span>
       </button>
       <p className="hall-pass-note">
-        {peekState.usable ? (
-          <span data-peek-available>
-            {peekable.length
-              ? "Peek available"
-              : "Peek available · nothing blocking it can pause"}
-          </span>
-        ) : (
-          <>
-            {peekState.reason && (
-              <span data-peek-unavailable>{peekState.reason}</span>
-            )}
-            {peekNext && <span data-peek-next>{peekNext}</span>}
-          </>
-        )}
+        <span data-peek-terms>
+          {peeks.minutes} min each · one per group every {peeks.intervalHours} h
+        </span>
       </p>
     </div>
   );
-  // A row offers a one-tap peek only while the host says yes to both.
+  // A row offers a one-tap peek only while the host says this group can.
   const rowPeek = (g: Group) =>
-    peeks && peek && peekState?.usable && g.peekEligible?.ok === true
+    peeks && peek && g.peekEligible?.ok === true
       ? {
           label: peekRowLabel(g.name, peeks.minutes),
           hint: `${peeks.minutes}-minute peek · ends on its own`,
-          onPeek: () => peek.onPeek([g.id]),
+          onPeek: () => peek.onPeek(g.id),
         }
       : undefined;
 
@@ -355,7 +342,9 @@ export function Dashboard({
           </button>
         </div>
       )}
-      {peeks?.active && <PeekBanner peek={peeks} groups={snapshot.groups} />}
+      {peeks && runningPeeks(peeks).length > 0 && (
+        <PeekBanner peek={peeks} groups={snapshot.groups} />
+      )}
       <header
         className={`now-header${compact ? " hero" : ""}${compact && blocking ? " is-blocking" : ""}`}
       >

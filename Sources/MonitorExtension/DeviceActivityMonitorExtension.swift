@@ -32,7 +32,7 @@ final class DeviceActivityMonitorExtension: DeviceActivityMonitor {
         case let .localPass(kind, id):
             // The interval may reach back before the pass started (Screen
             // Time's 15-minute minimum); only a running pass lifts anything.
-            guard let pass = SharedConfiguration.localPassLedger(kind).active(), pass.id == id,
+            guard let pass = SharedConfiguration.localPassLedger(kind).active(id: id),
                   pass.isActive(at: Date()) else { return }
             for rule in RuleScheduler.localPassSuspensions(passes: [pass], rules: SharedConfiguration.loadRules()
                 .filter { !SharedConfiguration.groupsOffThisDevice.contains($0.id) }, now: Date()) {
@@ -104,15 +104,17 @@ final class DeviceActivityMonitorExtension: DeviceActivityMonitor {
     /// A hall pass's or peek's end, with the app closed. A late or early
     /// callback (stopMonitoring during a rebuild) changes nothing unless this
     /// very pass is due: ending early would only block sooner, but a newer
-    /// pass must never be cut short by an older pass's callback.
+    /// pass must never be cut short by an older pass's callback. Peeks on
+    /// other groups keep running: each has its own monitor.
     private func endLocalPass(kind: LocalPassKind, id: UUID) {
         let ledger = SharedConfiguration.localPassLedger(kind)
         let now = Date()
-        guard let pass = ledger.active(), pass.id == id,
+        guard let pass = ledger.active(id: id),
               now.timeIntervalSince1970 >= pass.boundedEnd.timeIntervalSince1970.rounded(.down) else { return }
-        ledger.end()
+        ledger.end(id: id)
         for rule in SharedConfiguration.loadRules() where pass.ruleIDs.contains(rule.id) {
-            guard let enabled = enabledRule(id: rule.id) else { continue }
+            // Another running pass (the hall pass, say) still pauses it.
+            guard let enabled = enabledRule(id: rule.id), !SharedConfiguration.isLocallyPaused(enabled, at: now) else { continue }
             let restore = RuleScheduler.localPassRestoration(pass: pass, rule: enabled, now: now)
             for windowID in restore.windowIDs {
                 let descriptor = MonitorDescriptor.window(ruleID: enabled.id, windowID: windowID)

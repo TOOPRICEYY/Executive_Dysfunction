@@ -1787,12 +1787,18 @@ extension AppModel {
         SharedConfiguration.localPassLedger(kind)
     }
 
-    /// The pass of `kind` in force now, judged by wall and trusted time both.
-    func runningLocalPass(_ kind: LocalPassKind, at wall: Date = Date()) -> LocalPass? {
-        localPassLedger(kind).current(at: wall, trusted: ClockTamperGuard.shared.alternateDate(for: wall))
+    /// The passes of `kind` in force now (the hall pass; one peek per peeked
+    /// group), judged by wall and trusted time both.
+    func runningLocalPasses(_ kind: LocalPassKind, at wall: Date = Date()) -> [LocalPass] {
+        localPassLedger(kind).currentPasses(at: wall, trusted: ClockTamperGuard.shared.alternateDate(for: wall))
     }
 
-    var runningLocalPasses: [LocalPass] { LocalPassKind.allCases.compactMap { runningLocalPass($0) } }
+    /// The hall pass in force now (for peeks, the first; use `runningLocalPasses`).
+    func runningLocalPass(_ kind: LocalPassKind, at wall: Date = Date()) -> LocalPass? {
+        runningLocalPasses(kind, at: wall).first
+    }
+
+    var runningLocalPasses: [LocalPass] { LocalPassKind.allCases.flatMap { runningLocalPasses($0) } }
 
     /// The rule this iPhone enforces (a synced loosening still waiting for
     /// this device's unlock does not count yet).
@@ -1813,8 +1819,11 @@ extension AppModel {
             return false
         }
         let title = source.kind.title.lowercased()
-        guard RuleScheduler.requiredActivityCount(for: deviceEnforcedRules) + 1 <= RuleScheduler.maximumConcurrentActivities else {
-            errorMessage = "No Screen Time monitor slot is free for the \(title)'s end (iOS allows \(RuleScheduler.maximumConcurrentActivities)). Remove or combine a time block first."
+        // Each running pass, every peek included, holds a monitor for its end.
+        if let refusal = RuleScheduler.localPassSlotRefusal(
+            required: RuleScheduler.requiredActivityCount(for: deviceEnforcedRules), kind: source.kind,
+            runningPeeks: runningLocalPasses(.peek).count) {
+            errorMessage = refusal
             return false
         }
         var pass = source
@@ -1822,11 +1831,12 @@ extension AppModel {
         // at the end.
         pass.restoreUsageRuleIDs = pass.ruleIDs.filter { EnforcementEngine.usageShieldIsConfigured(ruleID: $0) }
         let ledger = localPassLedger(pass.kind)
-        let previousUses = ledger.storage.data(forKey: ledger.usesKey)
+        let previous = ledger.snapshot()
         ledger.start(pass)
         synchronize()
-        guard ledger.active()?.id == pass.id else {
-            ledger.storage.set(previousUses, forKey: ledger.usesKey)
+        guard ledger.active(id: pass.id) != nil else {
+            // The rebuild already ended it (no monitor): give the use back.
+            ledger.restoreUses(previous)
             if errorMessage == nil { errorMessage = "The \(title) could not start because Screen Time would not schedule its end." }
             return false
         }

@@ -1,104 +1,94 @@
-import { useState } from "react";
 import type { Snapshot } from "./contract.ts";
 import { CancelButton, Modal } from "./components.tsx";
-import { groupNow } from "./presentation.ts";
 import { useNow } from "./hooks.ts";
-import { peekAvailability, peekChoices, peekSummary } from "./peek.ts";
+import {
+  groupPeekState,
+  peekChooserGroups,
+  peekHeaderText,
+  peekRowLabel,
+  peekRuleText,
+  runningPeeks,
+} from "./peek.ts";
 
 /**
- * Chooses which blocking groups a peek pauses: only those the host says a
- * peek can pause. No passage, no reason, no wait; it ends on its own.
+ * The peek chooser: every Blocking Group on this device with its own peek's
+ * state (available, running, when it comes back, or why not), and a one-tap
+ * Peek for each group the host says yes to. A peek covers exactly one group;
+ * no passage, no reason, no wait; it ends on its own.
  */
 export function PeekDialog({
   snapshot,
   busy,
   error,
   onClose,
-  onSubmit,
+  onPeek,
 }: {
   snapshot: Snapshot;
   busy: boolean;
   error: string;
   onClose(): void;
-  onSubmit(groupIDs: string[]): Promise<void>;
+  onPeek(groupID: string): Promise<void>;
 }) {
-  const now = useNow(30_000);
+  const now = useNow(15_000);
   const peek = snapshot.peek!;
-  const choices = peekChoices(snapshot.groups);
-  // With one group to choose, it is already chosen.
-  const [picked, setPicked] = useState<Set<string>>(
-    () => new Set(choices.length === 1 ? [choices[0].id] : []),
-  );
-  const chosen = choices.filter((g) => picked.has(g.id));
-  const { usable, reason } = peekAvailability(peek);
-  const ready = usable && chosen.length > 0;
+  const groups = peekChooserGroups(snapshot.groups);
+  const running = runningPeeks(peek, now);
   return (
-    <Modal title="Peek" onClose={onClose} busy={busy}>
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (ready) void onSubmit(chosen.map((g) => g.id));
-        }}
-      >
-        <div className="dialog-content peek-dialog">
-          {error && (
-            <div className="banner error" role="alert">
-              {error}
-            </div>
-          )}
-          {!usable && (
-            <div className="banner warning" role="status" data-peek-none>
-              {reason ?? "No peek is available right now."}
-            </div>
-          )}
-          <fieldset className="hall-pass-groups">
-            <legend>Peek at which groups?</legend>
-            {choices.length === 0 && (
-              <p className="quiet-note">
-                Nothing blocking right now can be paused by a peek.
-              </p>
-            )}
-            {choices.map((g) => (
-              <label className="check" key={g.id} data-peek-group={g.id}>
-                <input
-                  type="checkbox"
-                  disabled={busy}
-                  checked={picked.has(g.id)}
-                  onChange={(e) =>
-                    setPicked((old) => {
-                      const next = new Set(old);
-                      if (e.target.checked) next.add(g.id);
-                      else next.delete(g.id);
-                      return next;
-                    })
-                  }
-                />
-                <span>
-                  {g.name}
-                  <small>{groupNow(g).headline}</small>
-                </span>
-              </label>
-            ))}
-          </fieldset>
-          <p className="hall-pass-summary" data-peek-summary>
-            {chosen.length
-              ? peekSummary({
-                  names: chosen.map((g) => g.name),
-                  minutes: peek.minutes,
-                  intervalHours: peek.intervalHours,
-                  platform: snapshot.platform,
-                  now,
-                })
-              : "Choose at least one group."}
-          </p>
-        </div>
-        <div className="dialog-actions">
-          <CancelButton disabled={busy} />
-          <button className="primary" type="submit" disabled={busy || !ready}>
-            Peek for {peek.minutes} min
-          </button>
-        </div>
-      </form>
+    <Modal title="Peeks" onClose={onClose} busy={busy}>
+      <div className="dialog-content peek-dialog">
+        {error && (
+          <div className="banner error" role="alert">
+            {error}
+          </div>
+        )}
+        <p className="quiet-note" data-peek-rule>
+          {peekRuleText(peek)}
+        </p>
+        <p className="peek-chooser-summary" data-peek-chooser-summary>
+          {peekHeaderText(peek, now)}
+        </p>
+        {peek.unavailableReason && peek.availableCount === 0 && (
+          <div className="banner warning" role="status" data-peek-none>
+            {peek.unavailableReason}
+          </div>
+        )}
+        {groups.length === 0 ? (
+          <p className="quiet-note">No Blocking Groups on this device.</p>
+        ) : (
+          <ul className="peek-chooser" aria-label="Blocking Groups">
+            {groups.map((g) => {
+              const state = groupPeekState(g, running, now);
+              return (
+                <li
+                  key={g.id}
+                  className={`peek-chooser-row is-${state.kind}`}
+                  data-peek-group={g.id}
+                  data-peek-state={state.kind}
+                >
+                  <span className="peek-chooser-copy">
+                    <strong>{g.name}</strong>
+                    <small>{state.text}</small>
+                  </span>
+                  {state.kind === "available" && (
+                    <button
+                      type="button"
+                      className="peek-button"
+                      disabled={busy}
+                      aria-label={peekRowLabel(g.name, peek.minutes)}
+                      onClick={() => void onPeek(g.id)}
+                    >
+                      Peek
+                    </button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+      <div className="dialog-actions">
+        <CancelButton disabled={busy}>Done</CancelButton>
+      </div>
     </Modal>
   );
 }

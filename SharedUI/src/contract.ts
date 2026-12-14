@@ -55,7 +55,8 @@ export type Capability =
    */
   | "hallPass"
   /**
-   * `peek` describes this device's peeks; groups carry `peekEligible` and
+   * `peek` describes this device's peeks (one per Blocking Group per
+   * interval); groups carry `peekEligible`, `peekAvailableAt` and
    * `peekUntil` (and share `hallPassAllowed`); the host answers `usePeek`,
    * `setPeekSettings` and `cancelPeekChange`.
    */
@@ -118,25 +119,36 @@ export interface HallPass {
 export const peekMinutesRange = [1, 30];
 /** Allowed time between peeks, in hours: [fewest, most]. */
 export const peekIntervalHoursRange = [1, 24];
+/** A peek running on this device: exactly one group. */
+export interface ActivePeek {
+  groupID: string;
+  startedAt: string;
+  /** Never more than 30 minutes after `startedAt`. */
+  endsAt: string;
+}
 /**
- * A peek: one short look per rolling interval on each device (default one
- * every 8 hours, for 8 minutes). No passage, no reason, no wait; it pauses
- * chosen groups that are blocking now, on this device only, and ends on its
- * own. Host-evaluated; the UI never decides eligibility.
+ * Peeks: each Blocking Group has its own, one short look per rolling interval
+ * on each device (default one every 8 hours, for 8 minutes). Peeking one
+ * group never uses another group's peek, and several groups can be peeked at
+ * once. No passage, no reason, no wait; a peek pauses one group that is
+ * blocking now, on this device only, and ends on its own. Host-evaluated:
+ * each group's `peekEligible` says whether it can be peeked now.
  */
 export interface Peek {
   /** Peek length in force now, 1–30 minutes. */
   minutes: number;
-  /** Time between peeks in force now, 1–24 hours (from when the last one started). */
+  /** Time between a group's peeks in force now, 1–24 hours (from when that group's last one started). */
   intervalHours: number;
-  /** While no peek is available because of the interval: when the next one is. */
-  availableAt?: string;
-  /** Why no peek can be used now (one running, interval not over), in the host's words. */
+  /** How many groups can be peeked at now (their `peekEligible.ok`). */
+  availableCount: number;
+  /** While some group's peek is used: the earliest instant one comes back. */
+  nextAvailableAt?: string;
+  /** Why no peek can be used on this device at all (e.g. storage it needs), in the host's words. */
   unavailableReason?: string;
   /** A loosening (longer length or shorter interval) waiting 7 days; tightening applies at once. Cancelled by `cancelPeekChange`. */
   pending?: { minutes: number; intervalHours: number; effectiveAt: string };
-  /** This device's running peek. It cannot be extended or ended early. */
-  active?: { groupIDs: string[]; startedAt: string; endsAt: string };
+  /** This device's running peeks, one per group. They cannot be extended or ended early. */
+  activePeeks?: ActivePeek[];
 }
 /** A recovery step only the host can decide to offer, e.g. clearing a safety lock. */
 export interface EnforcementAction {
@@ -351,8 +363,10 @@ export interface Group {
   hallPassEligible?: { ok: boolean; reason?: string };
   /** A hall pass on this device stops this group blocking until this instant. `status` is not "blocking" meanwhile. */
   hallPassUntil?: string;
-  /** With `peek`: whether a peek can pause this group now (blocking now, hall passes allowed, not held), and if not why. */
+  /** With `peek`: whether this group can be peeked at now (blocking now, hall passes allowed, not held, and its own peek available), and if not why. */
   peekEligible?: { ok: boolean; reason?: string };
+  /** With `peek`: while this group's own peek is used, when it comes back. */
+  peekAvailableAt?: string;
   /** A peek on this device stops this group blocking until this instant. `status` is "suspended" and `now.state` "paused" meanwhile. */
   peekUntil?: string;
 }
@@ -590,8 +604,8 @@ export type Command =
   | { type: "setHallPassesPerWeek"; revision: string; value: number }
   /** Drops a raise that has not applied yet. */
   | { type: "cancelHallPassChange"; revision: string }
-  /** With `peek`. Opens at once on this device only for the peek length; the host validates everything. */
-  | { type: "usePeek"; revision: string; groupIDs: string[] }
+  /** With `peek`. Opens one group at once on this device only, for the peek length, from that group's own peek; the host validates everything. */
+  | { type: "usePeek"; revision: string; groupID: string }
   /** Shorter or rarer applies at once; longer or more often applies 7 days later. */
   | {
       type: "setPeekSettings";
@@ -994,13 +1008,26 @@ const peekLength = (n: unknown) =>
   integer(n, peekMinutesRange[0], peekMinutesRange[1]);
 const peekInterval = (n: unknown) =>
   integer(n, peekIntervalHoursRange[0], peekIntervalHoursRange[1]);
+function isActivePeek(a: unknown): a is ActivePeek {
+  if (!a || typeof a !== "object") return false;
+  const v = a as ActivePeek;
+  return (
+    typeof v.groupID === "string" &&
+    isDate(v.startedAt) &&
+    isDate(v.endsAt) &&
+    Date.parse(v.endsAt) - Date.parse(v.startedAt) <=
+      peekMinutesRange[1] * 60_000
+  );
+}
+/** An older host's single `active` peek (before peeks were per group) is ignored, not refused. */
 export function isPeek(p: unknown): p is Peek {
   if (!p || typeof p !== "object") return false;
   const v = p as Peek;
   return (
     peekLength(v.minutes) &&
     peekInterval(v.intervalHours) &&
-    (v.availableAt === undefined || isDate(v.availableAt)) &&
+    integer(v.availableCount, 0, 10_000) &&
+    (v.nextAvailableAt === undefined || isDate(v.nextAvailableAt)) &&
     (v.unavailableReason === undefined ||
       typeof v.unavailableReason === "string") &&
     (v.pending === undefined ||
@@ -1009,15 +1036,8 @@ export function isPeek(p: unknown): p is Peek {
         peekLength(v.pending.minutes) &&
         peekInterval(v.pending.intervalHours) &&
         isDate(v.pending.effectiveAt))) &&
-    (v.active === undefined ||
-      (!!v.active &&
-        typeof v.active === "object" &&
-        strings(v.active.groupIDs) &&
-        v.active.groupIDs.length >= 1 &&
-        isDate(v.active.startedAt) &&
-        isDate(v.active.endsAt) &&
-        Date.parse(v.active.endsAt) - Date.parse(v.active.startedAt) <=
-          peekMinutesRange[1] * 60_000))
+    (v.activePeeks === undefined ||
+      (Array.isArray(v.activePeeks) && v.activePeeks.every(isActivePeek)))
   );
 }
 export function isHallPass(h: unknown): h is HallPass {
@@ -1142,6 +1162,7 @@ export function isGroup(g: unknown): g is Group {
         typeof v.peekEligible.ok === "boolean" &&
         (v.peekEligible.reason === undefined ||
           typeof v.peekEligible.reason === "string"))) &&
+    (v.peekAvailableAt === undefined || isDate(v.peekAvailableAt)) &&
     (v.peekUntil === undefined || isDate(v.peekUntil)) &&
     (v.budget === undefined ||
       (!!v.budget &&

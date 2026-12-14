@@ -72,6 +72,7 @@ function definition(g: Group | undefined): string {
     hallPassEligible: _eligible,
     hallPassUntil: _hallPass,
     peekEligible: _peekEligible,
+    peekAvailableAt: _peekAvailable,
     peekUntil: _peek,
     ...saved
   } = g;
@@ -210,8 +211,8 @@ export function App({ connection }: { connection: Adapter | null }) {
     supports("peek") && snapshot?.peek
       ? {
           onOpen: () => open(setPeekOpen)(true),
-          onPeek: (groupIDs: string[]) =>
-            void request({ type: "usePeek", revision, groupIDs }),
+          onPeek: (groupID: string) =>
+            void request({ type: "usePeek", revision, groupID }),
         }
       : undefined;
   const diagnostics = supports("diagnostics")
@@ -618,8 +619,8 @@ export function App({ connection }: { connection: Adapter | null }) {
           busy={busy}
           error={error}
           onClose={() => setPeekOpen(false)}
-          onSubmit={async (groupIDs) => {
-            if (await request({ type: "usePeek", revision, groupIDs }))
+          onPeek={async (groupID) => {
+            if (await request({ type: "usePeek", revision, groupID }))
               setPeekOpen(false);
           }}
         />

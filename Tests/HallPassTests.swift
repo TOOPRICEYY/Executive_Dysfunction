@@ -140,21 +140,154 @@ final class HallPassTests: XCTestCase {
         XCTAssertNil(Peek.availableAt(lastStartedAt: now, intervalHours: 8, now: now.addingTimeInterval(8 * 3_600)))
     }
 
-    func testPeekValidation() throws {
+    func testPeekValidationCoversExactlyOneGroup() throws {
         let id = UUID()
         let ok = [HallPassRequest.Candidate(id: id, name: "Social", verdict: .eligible)]
-        let peek = try Peek.validate(groupIDs: [id], terms: .standard, lastStartedAt: nil, active: nil,
-                                     candidates: ok, startedAt: now)
+        let peek = try Peek.validate(groupID: id, terms: .standard, uses: [], active: [], candidates: ok, startedAt: now)
         XCTAssertEqual(peek.kind, .peek)
+        XCTAssertEqual(peek.ruleIDs, [id])
         XCTAssertEqual(peek.endsAt, now.addingTimeInterval(8 * 60))
         XCTAssertEqual(peek.reason, "")
-        XCTAssertThrowsError(try Peek.validate(groupIDs: [id], terms: .standard, lastStartedAt: now.addingTimeInterval(-3_600),
-                                               active: nil, candidates: ok, startedAt: now))
+        XCTAssertThrowsError(try Peek.validate(groupID: id, terms: .standard,
+                                               uses: [PeekUse(startedAt: now.addingTimeInterval(-3_600), ruleIDs: [id])],
+                                               active: [], candidates: ok, startedAt: now, format: { _ in "9:40 PM" })) { error in
+            XCTAssertEqual((error as? HallPassRequest.Refusal)?.message, "Social: Next peek at 9:40 PM.")
+        }
         let notBlocking = [HallPassRequest.Candidate(id: id, name: "Social", verdict: .init(ok: false, reason: "Not blocking right now."))]
-        XCTAssertThrowsError(try Peek.validate(groupIDs: [id], terms: .standard, lastStartedAt: nil, active: nil,
+        XCTAssertThrowsError(try Peek.validate(groupID: id, terms: .standard, uses: [], active: [],
                                                candidates: notBlocking, startedAt: now)) { error in
             XCTAssertEqual((error as? HallPassRequest.Refusal)?.message, "Social: Not blocking right now.")
         }
+    }
+
+    // MARK: One peek per group
+
+    func testEachGroupsPeekComesBackIntervalHoursAfterThatGroupsLastPeek() {
+        let social = UUID(), news = UUID()
+        let uses = [PeekUse(startedAt: now, ruleIDs: [social]),
+                    PeekUse(startedAt: now.addingTimeInterval(2 * 3_600), ruleIDs: [news])]
+        let later = now.addingTimeInterval(3 * 3_600)
+        XCTAssertEqual(Peek.availableAt(for: social, uses: uses, intervalHours: 8, now: later), now.addingTimeInterval(8 * 3_600))
+        XCTAssertEqual(Peek.availableAt(for: news, uses: uses, intervalHours: 8, now: later), now.addingTimeInterval(10 * 3_600))
+        XCTAssertNil(Peek.availableAt(for: social, uses: uses, intervalHours: 8, now: now.addingTimeInterval(8 * 3_600)),
+                     "Rolling: back exactly at its own start plus the interval")
+        XCTAssertNotNil(Peek.availableAt(for: news, uses: uses, intervalHours: 8, now: now.addingTimeInterval(8 * 3_600)))
+        XCTAssertNil(Peek.availableAt(for: UUID(), uses: uses, intervalHours: 8, now: later), "An unpeeked group has its peek")
+    }
+
+    func testPeekingOneGroupNeverUsesAnothersAndSeveralRunAtOnce() throws {
+        let storage = InMemoryKeyValueLedger()
+        let ledger = LocalPassLedger(storage: storage, kind: .peek)
+        let social = UUID(), news = UUID()
+        let candidates = [HallPassRequest.Candidate(id: social, name: "Social", verdict: .eligible),
+                          HallPassRequest.Candidate(id: news, name: "News", verdict: .eligible)]
+        let first = try Peek.validate(groupID: social, terms: .standard, uses: ledger.peekUses(), active: ledger.activePasses(),
+                                      candidates: candidates, startedAt: now)
+        ledger.start(first)
+        XCTAssertThrowsError(try Peek.validate(groupID: social, terms: .standard, uses: ledger.peekUses(),
+                                               active: ledger.activePasses(), candidates: candidates,
+                                               startedAt: now.addingTimeInterval(60), format: { _ in "T" })) { error in
+            XCTAssertEqual((error as? HallPassRequest.Refusal)?.message, "Social: A peek is running until T.")
+        }
+        let second = try Peek.validate(groupID: news, terms: PeekTerms(minutes: 5, intervalHours: 8), uses: ledger.peekUses(),
+                                       active: ledger.activePasses(), candidates: candidates, startedAt: now.addingTimeInterval(120))
+        ledger.start(second)
+        XCTAssertEqual(Set(ledger.currentPasses(at: now.addingTimeInterval(180)).map(\.ruleIDs)), [[social], [news]],
+                       "Both peeks run at once, each on its own group")
+        // News ends first (5 min from 2 min); Social keeps running to 8 min.
+        let mid = now.addingTimeInterval(7 * 60 + 30)
+        XCTAssertEqual(ledger.currentPasses(at: mid).map(\.id), [first.id])
+        XCTAssertEqual(ledger.activePasses().map(\.id), [first.id], "Only the finished one is cleared")
+        XCTAssertTrue(ledger.currentPasses(at: now.addingTimeInterval(8 * 60)).isEmpty)
+        XCTAssertEqual(Set(ledger.peekUses().compactMap(\.ruleIDs).flatMap { $0 }), [social, news])
+    }
+
+    func testEndingOnePeekByIDLeavesTheOthersRunning() {
+        let ledger = LocalPassLedger(storage: InMemoryKeyValueLedger(), kind: .peek)
+        let a = LocalPass(kind: .peek, ruleIDs: [UUID()], startedAt: now, endsAt: now.addingTimeInterval(480))
+        let b = LocalPass(kind: .peek, ruleIDs: [UUID()], startedAt: now, endsAt: now.addingTimeInterval(480))
+        ledger.start(a)
+        ledger.start(b)
+        XCTAssertEqual(ledger.end(id: a.id), a)
+        XCTAssertEqual(ledger.activePasses(), [b])
+        XCTAssertEqual(ledger.peekUses().count, 2, "No refund")
+        var marked = b
+        marked.restoreUsageRuleIDs = b.ruleIDs
+        ledger.save(marked)
+        XCTAssertEqual(ledger.activePasses(), [marked], "Saving replaces by id")
+    }
+
+    func testPeekUsesKeepOnlyTheLatestPerGroup() {
+        let a = UUID(), b = UUID()
+        let uses = [PeekUse(startedAt: now, ruleIDs: [a]),
+                    PeekUse(startedAt: now.addingTimeInterval(10), ruleIDs: nil),
+                    PeekUse(startedAt: now.addingTimeInterval(20), ruleIDs: [a, b]),
+                    PeekUse(startedAt: now.addingTimeInterval(30), ruleIDs: [a]),
+                    PeekUse(startedAt: now.addingTimeInterval(5), ruleIDs: nil)]
+        XCTAssertEqual(LocalPassLedger.compacted(uses).map(\.startedAt),
+                       [10, 20, 30].map { now.addingTimeInterval($0) })
+    }
+
+    func testUsePeekNamesOneGroupAndAnOlderScreensSingleElementListStillWorks() throws {
+        let id = UUID()
+        XCTAssertEqual(try Peek.requestedGroupID(["groupID": id.uuidString]), id)
+        XCTAssertEqual(try Peek.requestedGroupID(["groupIDs": [id.uuidString]]), id)
+        XCTAssertThrowsError(try Peek.requestedGroupID(["groupIDs": [id.uuidString, UUID().uuidString]])) { error in
+            XCTAssertEqual((error as? HallPassRequest.Refusal)?.message, "A peek covers one group. Peek at each group on its own.")
+        }
+        XCTAssertThrowsError(try Peek.requestedGroupID(["groupIDs": [String]()]))
+        XCTAssertThrowsError(try Peek.requestedGroupID([:]))
+        XCTAssertThrowsError(try Peek.requestedGroupID(["groupID": "not a uuid"]))
+    }
+
+    // MARK: Upgrading from one device-wide peek never grants one
+
+    func testALegacyDeviceWidePeekUseCountsAgainstEveryGroupUntilItAgesOut() throws {
+        let storage = InMemoryKeyValueLedger()
+        let usedAt = now.addingTimeInterval(-3_600)
+        storage.set(try JSONEncoder().encode([usedAt]), forKey: LocalPassLedger.legacyPeekUsesKey)
+        let ledger = LocalPassLedger(storage: storage, kind: .peek)
+        XCTAssertEqual(ledger.peekUses(), [PeekUse(startedAt: usedAt, ruleIDs: nil)])
+        for group in [UUID(), UUID()] {
+            XCTAssertEqual(Peek.availableAt(for: group, uses: ledger.peekUses(), intervalHours: 8, now: now),
+                           usedAt.addingTimeInterval(8 * 3_600), "No group gets a peek from the upgrade")
+            XCTAssertNil(Peek.availableAt(for: group, uses: ledger.peekUses(), intervalHours: 8,
+                                          now: usedAt.addingTimeInterval(8 * 3_600)))
+        }
+        // The first per-group peek after it keeps the legacy use.
+        let social = UUID()
+        ledger.start(LocalPass(kind: .peek, ruleIDs: [social], startedAt: usedAt.addingTimeInterval(8 * 3_600),
+                               endsAt: usedAt.addingTimeInterval(8 * 3_600 + 480)))
+        XCTAssertEqual(ledger.peekUses().count, 2)
+        XCTAssertNotNil(storage.data(forKey: "peek.uses.v2"))
+    }
+
+    func testALegacyRunningPeekCountsOnlyAgainstTheGroupsItRecorded() throws {
+        let storage = InMemoryKeyValueLedger()
+        let social = UUID(), news = UUID(), other = UUID()
+        let older = now.addingTimeInterval(-20 * 3_600)
+        let legacy = LocalPass(kind: .peek, ruleIDs: [social, news], startedAt: now.addingTimeInterval(-60),
+                               endsAt: now.addingTimeInterval(420))
+        storage.set(try JSONEncoder().encode([older, legacy.startedAt]), forKey: LocalPassLedger.legacyPeekUsesKey)
+        storage.set(try JSONEncoder().encode(legacy), forKey: LocalPassLedger.legacyPeekActiveKey)
+        let ledger = LocalPassLedger(storage: storage, kind: .peek)
+        XCTAssertEqual(ledger.activePasses(), [legacy], "The running peek keeps running")
+        XCTAssertNotNil(Peek.availableAt(for: social, uses: ledger.peekUses(), intervalHours: 8, now: now))
+        XCTAssertNotNil(Peek.availableAt(for: news, uses: ledger.peekUses(), intervalHours: 8, now: now))
+        XCTAssertNil(Peek.availableAt(for: other, uses: ledger.peekUses(), intervalHours: 8, now: now),
+                     "The older use (20 h ago) has aged out; the running one named its groups")
+        // Starting another group's peek carries both groups' use over.
+        ledger.start(LocalPass(kind: .peek, ruleIDs: [other], startedAt: now, endsAt: now.addingTimeInterval(480)))
+        XCTAssertEqual(ledger.activePasses().count, 2)
+        XCTAssertNotNil(Peek.availableAt(for: social, uses: ledger.peekUses(), intervalHours: 8, now: now.addingTimeInterval(60)))
+        XCTAssertNotNil(Peek.availableAt(for: other, uses: ledger.peekUses(), intervalHours: 8, now: now.addingTimeInterval(60)))
+    }
+
+    func testDamagedPeekUsesNeverHandOutPeeks() {
+        let storage = InMemoryKeyValueLedger()
+        storage.set(Data("garbage".utf8), forKey: "peek.uses.v2")
+        let uses = LocalPassLedger(storage: storage, kind: .peek).peekUses()
+        XCTAssertNotNil(Peek.availableAt(for: UUID(), uses: uses, intervalHours: 1, now: Date()))
     }
 
     // MARK: Eligibility
@@ -280,7 +413,7 @@ final class HallPassTests: XCTestCase {
         XCTAssertEqual(peeks.lastStartedAt, now)
         XCTAssertNil(peeks.current(at: now.addingTimeInterval(600)), "A finished peek is cleared")
         XCTAssertNil(peeks.active())
-        XCTAssertEqual(Set(storage.values.keys), ["hall-pass.uses.v1", "peek.uses.v1"])
+        XCTAssertEqual(Set(storage.values.keys), ["hall-pass.uses.v1", "peek.uses.v2", "peek.active.v2"])
     }
 
     func testHistoryRecordsOneEventPerGroupWithTheExplanation() {

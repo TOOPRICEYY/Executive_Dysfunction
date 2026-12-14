@@ -2233,13 +2233,19 @@ extension MacAppModel {
         LocalPassLedger(storage: MacLockLedger.shared, kind: kind)
     }
 
-    /// The pass of `kind` in force now, judged by wall and trusted time both.
-    func runningLocalPass(_ kind: LocalPassKind, at wall: Date = Date()) -> LocalPass? {
-        guard !uiPreviewMode else { return nil }
-        return localPassLedger(kind).current(at: wall, trusted: ClockTamperGuard.shared.alternateDate(for: wall))
+    /// The passes of `kind` in force now (the hall pass; one peek per peeked
+    /// group), judged by wall and trusted time both.
+    func runningLocalPasses(_ kind: LocalPassKind, at wall: Date = Date()) -> [LocalPass] {
+        guard !uiPreviewMode else { return [] }
+        return localPassLedger(kind).currentPasses(at: wall, trusted: ClockTamperGuard.shared.alternateDate(for: wall))
     }
 
-    var runningLocalPasses: [LocalPass] { LocalPassKind.allCases.compactMap { runningLocalPass($0) } }
+    /// The hall pass in force now (for peeks, the first; use `runningLocalPasses`).
+    func runningLocalPass(_ kind: LocalPassKind, at wall: Date = Date()) -> LocalPass? {
+        runningLocalPasses(kind, at: wall).first
+    }
+
+    var runningLocalPasses: [LocalPass] { LocalPassKind.allCases.flatMap { runningLocalPasses($0) } }
 
     /// Both the synced group and the policy this Mac enforces must allow it:
     /// a loosening still held by `RemoteWeakeningHold` does not count yet.
@@ -2267,12 +2273,10 @@ extension MacAppModel {
             return false
         }
         let ledger = localPassLedger(pass.kind)
-        let previousUses = MacLockLedger.shared.data(forKey: ledger.usesKey)
-        let previousActive = MacLockLedger.shared.data(forKey: ledger.activeKey)
+        let previous = ledger.snapshot()
         ledger.start(pass)
         guard publishDesktopPolicy() else {
-            MacLockLedger.shared.set(previousUses, forKey: ledger.usesKey)
-            MacLockLedger.shared.set(previousActive, forKey: ledger.activeKey)
+            ledger.restore(previous)
             return false
         }
         let names = Dictionary(rules.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })

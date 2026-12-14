@@ -2,7 +2,7 @@ import type {
   Adapter,
   Command,
   HallPass,
-  Peek,
+  ActivePeek,
   Snapshot,
   Group,
   GroupNow,
@@ -595,16 +595,23 @@ class PreviewHallPasses {
 }
 
 /**
- * Fixture-only peeks for the in-memory preview: one every 8 hours (from when
- * the last one started) for 8 minutes; a loosening waits 7 days. A real host
- * owns all of this.
+ * Fixture-only peeks for the in-memory preview: each group has its own, one
+ * every 8 hours (from when that group's last one started) for 8 minutes; a
+ * loosening waits 7 days. A real host owns all of this.
  */
 class PreviewPeeks {
   minutes = 8;
   intervalHours = 8;
-  lastStart: number | null = null;
+  /** Each group's last peek start. */
+  lastStart = new Map<string, number>();
   pending: { minutes: number; intervalHours: number; at: number } | null = null;
-  active: NonNullable<Peek["active"]> | null = null;
+  active: ActivePeek[] = [];
+  private availableAt(groupID: string, now: number): number | null {
+    const last = this.lastStart.get(groupID);
+    if (last === undefined) return null;
+    const next = last + this.intervalHours * 3_600_000;
+    return next > now ? next : null;
+  }
   /** Expires what has run out and fills the host's fields, before `refresh`. */
   apply(state: Snapshot) {
     const now = Date.now();
@@ -613,24 +620,11 @@ class PreviewPeeks {
       this.intervalHours = this.pending.intervalHours;
       this.pending = null;
     }
-    if (this.active && Date.parse(this.active.endsAt) <= now)
-      this.active = null;
-    const next =
-      this.lastStart === null
-        ? null
-        : this.lastStart + this.intervalHours * 3_600_000;
-    const waiting = next !== null && next > now;
+    this.active = this.active.filter((a) => Date.parse(a.endsAt) > now);
     state.peek = {
       minutes: this.minutes,
       intervalHours: this.intervalHours,
-      ...(waiting ? { availableAt: new Date(next).toISOString() } : {}),
-      ...(this.active
-        ? { unavailableReason: "A peek is running on this device." }
-        : waiting
-          ? {
-              unavailableReason: `One peek every ${this.intervalHours} ${this.intervalHours === 1 ? "hour" : "hours"}.`,
-            }
-          : {}),
+      availableCount: 0,
       ...(this.pending
         ? {
             pending: {
@@ -640,31 +634,50 @@ class PreviewPeeks {
             },
           }
         : {}),
-      ...(this.active ? { active: structuredClone(this.active) } : {}),
+      ...(this.active.length ? { activePeeks: structuredClone(this.active) } : {}),
     };
-    for (const g of state.groups)
-      if (this.active?.groupIDs.includes(g.id))
-        g.peekUntil = this.active.endsAt;
+    for (const g of state.groups) {
+      const running = this.active.find((a) => a.groupID === g.id);
+      if (running) g.peekUntil = running.endsAt;
       else delete g.peekUntil;
+      const next = this.availableAt(g.id, now);
+      if (next !== null) g.peekAvailableAt = new Date(next).toISOString();
+      else delete g.peekAvailableAt;
+    }
     if (!state.capabilities.includes("peek"))
       state.capabilities = [...state.capabilities, "peek"];
   }
-  /** Which groups a peek can pause, after `refresh` has said what blocks now. */
+  /** Which groups can be peeked at, after `refresh` has said what blocks now. */
   judge(state: Snapshot) {
     const now = Date.now();
-    for (const g of state.groups)
-      g.peekEligible =
+    let count = 0;
+    let soonest: number | null = null;
+    for (const g of state.groups) {
+      const next = this.availableAt(g.id, now);
+      const held =
         g.lockdownUntil && Date.parse(g.lockdownUntil) > now
-          ? { ok: false, reason: "Held by a lockdown" }
+          ? "Held by a lockdown"
           : g.hallPassAllowed === false
-            ? { ok: false, reason: "Peeks are off for this group" }
-            : g.hallPassUntil
-              ? { ok: false, reason: "Already on a hall pass" }
-              : g.peekUntil
-                ? { ok: false, reason: "Already peeking" }
-                : g.now?.state !== "blocking"
-                  ? { ok: false, reason: "Not blocking right now" }
-                  : { ok: true };
+            ? "Peeks are off for this group"
+            : null;
+      if (!held && next !== null && (soonest === null || next < soonest))
+        soonest = next;
+      g.peekEligible = held
+        ? { ok: false, reason: held }
+        : g.hallPassUntil
+          ? { ok: false, reason: "Already on a hall pass" }
+          : g.peekUntil
+            ? { ok: false, reason: "A peek is running" }
+            : g.now?.state !== "blocking"
+              ? { ok: false, reason: "Not blocking right now" }
+              : next !== null
+                ? { ok: false, reason: "Next peek later" }
+                : { ok: true };
+      if (g.peekEligible.ok) count += 1;
+    }
+    state.peek!.availableCount = count;
+    if (soonest !== null)
+      state.peek!.nextAvailableAt = new Date(soonest).toISOString();
     return state;
   }
   run(state: Snapshot, command: Command): string {
@@ -673,32 +686,25 @@ class PreviewPeeks {
       case "usePeek": {
         const peek = state.peek!;
         if (peek.unavailableReason) throw new Error(peek.unavailableReason);
-        if (!command.groupIDs.length)
-          throw new Error("Choose at least one group.");
-        const groups = command.groupIDs.map((id) =>
-          state.groups.find((g) => g.id === id),
-        );
-        for (const g of groups) {
-          if (!g) throw new Error("A chosen group no longer exists.");
-          if (!g.peekEligible?.ok)
-            throw new Error(
-              `${g.name}: ${g.peekEligible?.reason ?? "cannot be peeked at"}.`,
-            );
-        }
+        const g = state.groups.find((x) => x.id === command.groupID);
+        if (!g) throw new Error("A chosen group no longer exists.");
+        if (!g.peekEligible?.ok)
+          throw new Error(
+            `${g.name}: ${g.peekEligible?.reason ?? "cannot be peeked at"}.`,
+          );
         const startedAt = new Date(now).toISOString();
         const endsAt = new Date(now + this.minutes * 60_000).toISOString();
-        this.active = { groupIDs: [...command.groupIDs], startedAt, endsAt };
-        this.lastStart = now;
-        for (const g of groups)
-          state.bypasses.push({
-            id: crypto.randomUUID(),
-            groupID: g!.id,
-            groupName: g!.name,
-            startedAt,
-            endsAt,
-            reason: "peek",
-          });
-        return "Peek started in this preview. No device settings changed.";
+        this.active.push({ groupID: g.id, startedAt, endsAt });
+        this.lastStart.set(g.id, now);
+        state.bypasses.push({
+          id: crypto.randomUUID(),
+          groupID: g.id,
+          groupName: g.name,
+          startedAt,
+          endsAt,
+          reason: "peek",
+        });
+        return `Peek at ${g.name} started in this preview. No device settings changed.`;
       }
       case "setPeekSettings": {
         const { minutes, intervalHours } = command;

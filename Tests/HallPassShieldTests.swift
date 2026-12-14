@@ -70,6 +70,25 @@ final class HallPassShieldTests: XCTestCase {
                       "A group outside the pass is untouched")
     }
 
+    func testEachRunningPeekHoldsAMonitorAndAFullBudgetRefusesClearly() {
+        XCTAssertNil(RuleScheduler.localPassSlotRefusal(required: 19, kind: .peek, runningPeeks: 3))
+        let full = RuleScheduler.localPassSlotRefusal(required: 20, kind: .peek, runningPeeks: 3)
+        XCTAssertEqual(full, "No Screen Time monitor is free for another peek's end (iOS allows 20 Screen Time monitors, and each running peek holds one). Wait for a running peek to end, or remove or combine a time block.")
+        XCTAssertEqual(RuleScheduler.localPassSlotRefusal(required: 20, kind: .peek, runningPeeks: 0),
+                       "No Screen Time monitor slot is free for the peek's end (iOS allows 20 Screen Time monitors). Remove or combine a time block first.")
+        XCTAssertNotNil(RuleScheduler.localPassSlotRefusal(required: 20, kind: .hallPass, runningPeeks: 2))
+        // Two running peeks on different groups each suspend only their own group.
+        let social = rule(), news = rule(), video = rule()
+        let a = LocalPass(kind: .peek, ruleIDs: [social.id], startedAt: now, endsAt: now.addingTimeInterval(480))
+        let b = LocalPass(kind: .peek, ruleIDs: [news.id], startedAt: now, endsAt: now.addingTimeInterval(300))
+        XCTAssertEqual(Set(RuleScheduler.localPassSuspensions(passes: [a, b], rules: [social, news, video],
+                                                              now: now.addingTimeInterval(60)).map(\.id)), [social.id, news.id])
+        XCTAssertEqual(RuleScheduler.localPassSuspensions(passes: [a, b], rules: [social, news, video],
+                                                          now: now.addingTimeInterval(400)).map(\.id), [social.id])
+        XCTAssertNotEqual(MonitorDescriptor.localPass(kind: .peek, id: a.id).activityName,
+                          MonitorDescriptor.localPass(kind: .peek, id: b.id).activityName, "One monitor per peek")
+    }
+
     func testTheEndMonitorEndsExactlyAtTheBoundedEndAndIsNeverShorterThanScreenTimeAllows() {
         let peek = LocalPass(kind: .peek, ruleIDs: [UUID()], startedAt: now, endsAt: now.addingTimeInterval(8 * 60))
         let interval = RuleScheduler.localPassMonitorInterval(for: peek, now: now)

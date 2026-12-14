@@ -494,49 +494,113 @@ void HallPassTests() {
         damaged("hallPassActive", Json{{"groupIDs", Json::array()}, {"startedAt", t}, {"endsAt", t + 60}, {"reason", "x"}});
     }
 }
-Json UsePeek(Workspace& w, const Json& groupIDs, int64_t now) { return Run(w, {{"type", "usePeek"}, {"groupIDs", groupIDs}}, now); }
+Json UsePeek(Workspace& w, const std::string& groupID, int64_t now) { return Run(w, {{"type", "usePeek"}, {"groupID", groupID}}, now); }
+// The older command form, accepted only with exactly one group.
+Json UsePeekIDs(Workspace& w, const Json& groupIDs, int64_t now) { return Run(w, {{"type", "usePeek"}, {"groupIDs", groupIDs}}, now); }
 Json SetPeek(Workspace& w, const Json& minutes, const Json& hours, int64_t now) {
     return Run(w, {{"type", "setPeekSettings"}, {"minutes", minutes}, {"intervalHours", hours}}, now);
 }
 Json PeekOf(const Workspace& w, int64_t now) { return w.Snapshot(now, 2, 600).at("peek"); }
+Json SnapAt(const Workspace& w, int64_t now, size_t index) { return w.Snapshot(now, 2, 600).at("groups")[index]; }
+std::string PeekReason(const Workspace& w, int64_t now, size_t index) { return SnapAt(w, now, index).at("peekEligible").value("reason", std::string()); }
+std::vector<std::string> Apps(const Workspace& w, int64_t now) { return w.ActiveApplications(now, 2, 600); }
+const std::string kProbe = "c:\\apps\\probe.exe", kOther = "c:\\apps\\other.exe";
 void PeekTests() {
-    const int64_t t = 10000000, hour = 3600, week = 7 * 86400; const Json test = Json::array({"test"});
-    // Defaults: 8 minutes every 8 hours, available, every blocking group eligible, nothing stored.
+    const int64_t t = 10000000, hour = 3600, day = 86400, week = 7 * 86400; const Json test = Json::array({"test"});
+    // Defaults: 8 minutes every 8 hours, every blocking group's own peek available, nothing stored.
     {
         Fixture f(0, t); const auto s = f.w.Snapshot(t, 2, 600);
         bool advertised = false; for (const auto& c : s.at("capabilities")) advertised = advertised || c == "peek";
         const auto& p = s.at("peek"); const auto& g = s.at("groups")[0];
         Check(advertised && p.at("minutes") == 8 && p.at("intervalHours") == 8, "eight-minute peeks every eight hours by default");
-        Check(!p.contains("availableAt") && !p.contains("unavailableReason") && !p.contains("pending") && !p.contains("active"), "a peek is available by default");
-        Check(g.at("peekEligible").at("ok") == true && !g.at("peekEligible").contains("reason") && !g.contains("peekUntil"), "a blocking group can be peeked");
-        Check(!f.disk.contains("peekLastStartedAt") && !f.disk.contains("peekActive") && !f.disk.contains("peekMinutes"), "nothing stored before a peek");
+        Check(p.at("availableCount") == 1 && !p.contains("nextAvailableAt") && !p.contains("unavailableReason") && !p.contains("pending")
+            && !p.contains("activePeeks") && !p.contains("active") && !p.contains("availableAt"), "a peek is available by default");
+        Check(g.at("peekEligible").at("ok") == true && !g.at("peekEligible").contains("reason") && !g.contains("peekUntil") && !g.contains("peekAvailableAt"),
+            "a blocking group can be peeked");
+        Check(!f.disk.contains("peekUses") && !f.disk.contains("peekActives") && !f.disk.contains("peekLastStartedAt") && !f.disk.contains("peekActive")
+            && !f.disk.contains("peekMinutes"), "nothing stored before a peek");
     }
-    // Using a peek: the group stops blocking for its minutes, recorded with reason "peek"; the next waits out the interval.
+    // Using a peek: the group stops blocking for its minutes, recorded with reason "peek"; its next peek waits out the interval.
     {
         Fixture f(0, t);
-        const auto reply = UsePeek(f.w, test, t);
-        Check(reply.at("message").get<std::string>() == "Peek started on this device until " + ISOTime(t + 480) + ".", "peek reply names its end");
+        const auto reply = UsePeek(f.w, "test", t);
+        Check(reply.at("message").get<std::string>() == "Peek: Test apps open on this device until " + ISOTime(t + 480) + ".", "peek reply names the group and its end");
         const auto& p = reply.at("snapshot").at("peek");
-        Check(p.at("active").at("groupIDs") == test && p.at("active").at("startedAt").get<std::string>() == ISOTime(t)
-            && p.at("active").at("endsAt").get<std::string>() == ISOTime(t + 480) && p.at("unavailableReason") == "A peek is running."
-            && p.at("availableAt").get<std::string>() == ISOTime(t + 8 * hour), "running peek reported");
+        Check(p.at("activePeeks") == Json::array({{{"groupID", "test"}, {"startedAt", ISOTime(t)}, {"endsAt", ISOTime(t + 480)}}})
+            && p.at("availableCount") == 0 && p.at("nextAvailableAt").get<std::string>() == ISOTime(t + 8 * hour)
+            && !p.contains("unavailableReason") && !p.contains("active") && !p.contains("availableAt"), "running peek reported");
         const auto g = Snap(f.w, t);
         Check(g.at("status") == "suspended" && g.at("peekUntil").get<std::string>() == ISOTime(t + 480) && g.at("now").at("state") == "paused"
             && g.at("now").at("headline").get<std::string>() == "Peek until " + ISOTime(t + 480), "group paused by the peek");
+        Check(g.at("peekEligible").at("ok") == false && g.at("peekEligible").at("reason").get<std::string>() == "A peek is running until " + ISOTime(t + 480) + "."
+            && g.at("peekAvailableAt").get<std::string>() == ISOTime(t + 8 * hour), "a peeked group reports its running peek and next peek");
         Check(!Blocked(f.w, t) && !Blocked(f.w, t + 479) && Blocked(f.w, t + 480), "peek lifts blocking for exactly its minutes");
         Check(Snap(f.w, t + 480).at("status") == "blocking" && !Snap(f.w, t + 480).contains("peekUntil"), "blocking again after the peek");
         const auto& history = f.disk.at("history");
         Check(history.size() == 1 && history[0].at("reason") == "peek" && !history[0].contains("explanation") && history[0].at("groupID") == "test"
             && history[0].at("startedAt").get<std::string>() == ISOTime(t) && history[0].at("endsAt").get<std::string>() == ISOTime(t + 480), "peek recorded in bypass history");
-        Check(f.disk.at("peekLastStartedAt") == t && f.disk.at("peekActive").at("minutes") == 8 && !f.disk.contains("hallPassUses")
-            && f.disk.at("pauses").empty() && f.disk.at("backoff").empty(), "peek touches no hall pass or temporary access");
-        Check(PeekOf(f.w, t + 480).at("unavailableReason").get<std::string>() == "Next peek at " + ISOTime(t + 8 * hour) + "."
-            && !PeekOf(f.w, t + 480).contains("active"), "interval reported after the peek");
-        Check(RejectsWith([&]{ UsePeek(f.w, test, t + 60); }, "A peek is running."), "one peek at a time");
-        Check(RejectsWith([&]{ UsePeek(f.w, test, t + 8 * hour - 1); }, "Next peek at " + ISOTime(t + 8 * hour)), "second peek refused one second early");
-        Check(!PeekOf(f.w, t + 8 * hour).contains("availableAt") && !PeekOf(f.w, t + 8 * hour).contains("unavailableReason"), "peek available exactly at the interval");
-        UsePeek(f.w, test, t + 8 * hour);
-        Check(f.disk.at("peekLastStartedAt") == t + 8 * hour && f.disk.at("history").size() == 2, "second peek at exactly last start + interval");
+        Check(f.disk.at("peekUses") == Json{{"test", t}} && f.disk.at("peekActives").size() == 1 && f.disk.at("peekActives")[0].at("minutes") == 8
+            && !f.disk.contains("peekLastStartedAt") && !f.disk.contains("peekActive") && !f.disk.contains("hallPassUses")
+            && f.disk.at("pauses").empty() && f.disk.at("backoff").empty(), "peek stored per group and touches no hall pass or temporary access");
+        Check(PeekReason(f.w, t + 480, 0) == "Next peek at " + ISOTime(t + 8 * hour) + "." && !PeekOf(f.w, t + 480).contains("activePeeks")
+            && PeekOf(f.w, t + 480).at("availableCount") == 0, "interval reported after the peek");
+        Check(RejectsWith([&]{ UsePeek(f.w, "test", t + 60); }, "Test apps: A peek is running until " + ISOTime(t + 480) + "."), "a running peek cannot be extended");
+        Check(RejectsWith([&]{ UsePeek(f.w, "test", t + 8 * hour - 1); }, "Test apps: Next peek at " + ISOTime(t + 8 * hour)), "second peek refused one second early");
+        const auto back = PeekOf(f.w, t + 8 * hour);
+        Check(back.at("availableCount") == 1 && !back.contains("nextAvailableAt") && !Snap(f.w, t + 8 * hour).contains("peekAvailableAt"), "peek available exactly at the interval");
+        UsePeek(f.w, "test", t + 8 * hour);
+        Check(f.disk.at("peekUses") == Json{{"test", t + 8 * hour}} && f.disk.at("history").size() == 2, "second peek at exactly last start + interval");
+    }
+    // One peek per group: peeking one group never uses another's; peeks on two groups run at once, each with its own end.
+    {
+        Fixture f(0, t); Run(f.w, {{"type", "saveGroup"}, {"group", OtherGroup("other", "C:\\Apps\\other.exe")}}, t);
+        Check(PeekOf(f.w, t).at("availableCount") == 2, "two blocking groups, two peeks");
+        UsePeek(f.w, "test", t);
+        Check(Apps(f.w, t) == std::vector<std::string>{kOther}, "a peek lifts only its own group");
+        auto p = PeekOf(f.w, t);
+        Check(p.at("availableCount") == 1 && p.at("nextAvailableAt").get<std::string>() == ISOTime(t + 8 * hour)
+            && SnapAt(f.w, t, 1).at("peekEligible").at("ok") == true && !SnapAt(f.w, t, 1).contains("peekAvailableAt"), "the other group's peek is still available");
+        const auto reply = UsePeek(f.w, "other", t + 120);
+        Check(reply.at("message").get<std::string>() == "Peek: other apps open on this device until " + ISOTime(t + 600) + ".", "second group peeked from its own allowance");
+        p = PeekOf(f.w, t + 130);
+        Check(p.at("activePeeks") == Json::array({{{"groupID", "test"}, {"startedAt", ISOTime(t)}, {"endsAt", ISOTime(t + 480)}},
+            {{"groupID", "other"}, {"startedAt", ISOTime(t + 120)}, {"endsAt", ISOTime(t + 600)}}}), "both running peeks reported, each with its own end");
+        Check(p.at("availableCount") == 0 && p.at("nextAvailableAt").get<std::string>() == ISOTime(t + 8 * hour), "next available is the earliest group");
+        Check(SnapAt(f.w, t + 130, 0).at("peekUntil").get<std::string>() == ISOTime(t + 480) && SnapAt(f.w, t + 130, 1).at("peekUntil").get<std::string>() == ISOTime(t + 600),
+            "each group reports its own peek end");
+        Check(Apps(f.w, t + 130).empty() && Apps(f.w, t + 480) == std::vector<std::string>{kProbe} && Apps(f.w, t + 599) == std::vector<std::string>{kProbe}
+            && Apps(f.w, t + 600).size() == 2, "each peek ends on its own");
+        Check(f.disk.at("peekUses") == Json{{"other", t + 120}, {"test", t}} && f.disk.at("peekActives").size() == 2, "both uses stored");
+        Check(f.disk.at("history").size() == 2 && f.disk.at("history")[0].at("groupID") == "test" && f.disk.at("history")[1].at("groupID") == "other",
+            "one bypass entry per peek");
+        // Rolling, per group: the first group's peek comes back first.
+        Check(SnapAt(f.w, t + 8 * hour, 0).at("peekEligible").at("ok") == true
+            && PeekReason(f.w, t + 8 * hour, 1) == "Next peek at " + ISOTime(t + 120 + 8 * hour) + "."
+            && SnapAt(f.w, t + 8 * hour, 1).at("peekAvailableAt").get<std::string>() == ISOTime(t + 120 + 8 * hour), "each group's peek returns on its own schedule");
+        p = PeekOf(f.w, t + 8 * hour);
+        Check(p.at("availableCount") == 1 && p.at("nextAvailableAt").get<std::string>() == ISOTime(t + 120 + 8 * hour), "count and next available follow the groups");
+        Check(RejectsWith([&]{ UsePeek(f.w, "other", t + 8 * hour); }, "other apps: Next peek at " + ISOTime(t + 120 + 8 * hour)), "the other group still waits");
+        UsePeek(f.w, "test", t + 8 * hour);
+        Check(f.disk.at("peekUses") == Json{{"other", t + 120}, {"test", t + 8 * hour}} && !f.disk.at("peekActives").empty(), "only the peeked group's use moves");
+        // Uses older than the longest interval (24 hours) are dropped on commit.
+        Run(f.w, {{"type", "setEnforcement"}, {"enabled", true}}, t + 120 + day);
+        Check(f.disk.at("peekUses") == Json{{"test", t + 8 * hour}} && !f.disk.contains("peekActives"), "a use is dropped after 24 hours");
+        Run(f.w, {{"type", "setEnforcement"}, {"enabled", true}}, t + 8 * hour + day);
+        Check(!f.disk.contains("peekUses"), "all uses dropped once 24 hours old");
+    }
+    // The command names one group; the older list form is accepted only with exactly one group.
+    {
+        Fixture f(0, t); Run(f.w, {{"type", "saveGroup"}, {"group", OtherGroup("other", "C:\\Apps\\other.exe")}}, t);
+        Check(RejectsWith([&]{ UsePeekIDs(f.w, Json::array({"test", "other"}), t); }, "A peek covers one group. Peek at each group on its own."), "two groups refused");
+        Check(RejectsWith([&]{ UsePeekIDs(f.w, Json::array(), t); }, "Choose a blocking group"), "empty peek group list refused");
+        Check(RejectsWith([&]{ UsePeekIDs(f.w, Json::array({"test", "test"}), t); }, "A peek covers one group"), "duplicate peek group refused");
+        Check(RejectsWith([&]{ Run(f.w, {{"type", "usePeek"}}, t); }, "Choose a blocking group"), "a peek without a group refused");
+        Check(RejectsWith([&]{ Run(f.w, {{"type", "usePeek"}, {"groupID", 5}}, t); }, "Expected text"), "a group ID must be text");
+        Check(RejectsWith([&]{ UsePeek(f.w, "missing", t); }, "no longer exists"), "unknown peek group refused");
+        Check(!f.disk.contains("peekUses") && !f.disk.contains("peekActives") && f.disk.at("history").empty(), "refused peeks are not counted");
+        const auto reply = UsePeekIDs(f.w, test, t);
+        Check(reply.at("message").get<std::string>() == "Peek: Test apps open on this device until " + ISOTime(t + 480) + "."
+            && f.disk.at("peekUses") == Json{{"test", t}} && f.disk.at("peekActives").size() == 1, "the list form with one group is accepted");
     }
     // Eligibility: hall-pass reasons first, then the running hall pass, then blocking right now.
     {
@@ -547,23 +611,31 @@ void PeekTests() {
         const auto s = f.w.Snapshot(t, 2, 600);
         Check(s.at("groups")[1].at("peekEligible").at("ok") == false && s.at("groups")[1].at("peekEligible").at("reason") == "Not blocking right now."
             && s.at("groups")[2].at("peekEligible").at("reason") == "Hall passes are turned off for this group.", "peek eligibility reasons reported");
-        Check(RejectsWith([&]{ UsePeek(f.w, Json::array({"test", "later"}), t); }, "later apps: Not blocking right now."), "group outside its window refused");
-        Check(RejectsWith([&]{ UsePeek(f.w, Json::array({"noPass"}), t); }, "Hall passes are turned off for this group."), "group with hall passes off refused");
-        Check(RejectsWith([&]{ UsePeek(f.w, Json::array(), t); }, "Choose at least one"), "empty peek group list refused");
-        Check(RejectsWith([&]{ UsePeek(f.w, Json::array({"test", "test"}), t); }, "chosen once"), "duplicate peek group refused");
-        Check(RejectsWith([&]{ UsePeek(f.w, Json::array({"missing"}), t); }, "no longer exists"), "unknown peek group refused");
-        Check(!f.disk.contains("peekLastStartedAt"), "refused peeks are not counted");
+        Check(s.at("peek").at("availableCount") == 1 && !s.at("peek").contains("nextAvailableAt") && !s.at("peek").contains("unavailableReason"),
+            "only eligible groups are counted");
+        Check(RejectsWith([&]{ UsePeek(f.w, "later", t); }, "later apps: Not blocking right now."), "group outside its window refused");
+        Check(RejectsWith([&]{ UsePeek(f.w, "noPass", t); }, "Hall passes are turned off for this group."), "group with hall passes off refused");
+        Check(!f.disk.contains("peekUses"), "refused peeks are not counted");
         UseHallPass(f.w, test, 60, kExplanation, t);
-        Check(Snap(f.w, t).at("peekEligible").at("reason") == "Already paused by the hall pass.", "hall-passed group reported");
-        Check(RejectsWith([&]{ UsePeek(f.w, test, t); }, "Already paused by the hall pass."), "hall-passed group refused");
+        Check(Snap(f.w, t).at("peekEligible").at("reason") == "Already paused by the hall pass." && PeekOf(f.w, t).at("availableCount") == 0, "hall-passed group reported");
+        Check(RejectsWith([&]{ UsePeek(f.w, "test", t); }, "Already paused by the hall pass."), "hall-passed group refused");
+    }
+    // Enforcement off is the one device-wide reason.
+    {
+        Json saved = Workspace::Empty(); saved["groups"].push_back(Group());
+        Workspace w(saved, [](auto&){});
+        const auto p = PeekOf(w, t);
+        Check(p.at("unavailableReason") == "Blocking is off on this device." && p.at("availableCount") == 0
+            && SnapAt(w, t, 0).at("peekEligible").at("reason") == "Not blocking right now.", "enforcement off reported for the device");
+        Check(RejectsWith([&]{ UsePeek(w, "test", t); }, "Blocking is off on this device."), "no peek while enforcement is off");
     }
     {
         Fixture f(0, t); Submit(f.w, Request(f.w, 10, t), t);
-        Check(RejectsWith([&]{ UsePeek(f.w, test, t); }, "Not blocking right now."), "temporarily open group refused");
+        Check(RejectsWith([&]{ UsePeek(f.w, "test", t); }, "Not blocking right now."), "temporarily open group refused");
     }
     {
         // As with hall passes, a group that stops being eligible during the peek blocks again at once.
-        Fixture f(0, t); UsePeek(f.w, test, t);
+        Fixture f(0, t); UsePeek(f.w, "test", t);
         auto stricter = WaitGroup(0); stricter["hallPassAllowed"] = false;
         Run(f.w, {{"type", "saveGroup"}, {"group", stricter}}, t + 60);
         Check(Blocked(f.w, t + 60) && !Snap(f.w, t + 60).contains("peekUntil"), "an ineligible group in the peek keeps blocking");
@@ -571,21 +643,71 @@ void PeekTests() {
     // Saved state: never more than 30 minutes, nor more than the peek's own length; an ended one is cleared on commit.
     {
         Json saved = Workspace::Empty(); saved["enabled"] = true; saved["groups"].push_back(Group());
-        saved["peekLastStartedAt"] = t; saved["peekActive"] = {{"groupIDs", test}, {"startedAt", t}, {"endsAt", t + 24 * hour}};
+        saved["peekUses"] = {{"test", t}}; saved["peekActives"] = Json::array({{{"groupID", "test"}, {"startedAt", t}, {"endsAt", t + 24 * hour}}});
         Json disk; Workspace w(saved, [&](const Json& value){ disk = value; });
-        Check(!Blocked(w, t + 1799) && Blocked(w, t + 1800) && PeekOf(w, t + 60).at("active").at("endsAt").get<std::string>() == ISOTime(t + 1800),
-            "a stored peek never lasts past 30 minutes");
-        saved["peekActive"]["minutes"] = 8;
+        Check(!Blocked(w, t + 1799) && Blocked(w, t + 1800) && PeekOf(w, t + 60).at("activePeeks")[0].at("endsAt").get<std::string>() == ISOTime(t + 1800)
+            && Snap(w, t + 60).at("peekUntil").get<std::string>() == ISOTime(t + 1800), "a stored peek never lasts past 30 minutes");
+        saved["peekActives"][0]["minutes"] = 8;
         Workspace eight(saved, [](auto&){});
         Check(!Blocked(eight, t + 479) && Blocked(eight, t + 480), "a stored peek never outlasts its own length");
         Run(w, {{"type", "setEnforcement"}, {"enabled", true}}, t + 1800);
-        Check(!disk.contains("peekActive") && disk.at("peekLastStartedAt") == t, "an ended peek is cleared on the next commit");
+        Check(!disk.contains("peekActives") && disk.at("peekUses") == Json{{"test", t}}, "an ended peek is cleared on the next commit");
+        Workspace restored(disk, [](auto&){});
+        Check(PeekReason(restored, t + 1800, 0) == "Next peek at " + ISOTime(t + 8 * hour) + ".", "uses survive a restart");
         auto damaged = [&](const char* key, const Json& value) {
             Json doc = disk; doc[key] = value;
             Reject([&]{ Workspace broken(doc, [](auto&){}); }, "damaged peek state refused");
         };
-        damaged("peekMinutes", 31); damaged("peekIntervalHours", 0); damaged("peekPending", Json{{"minutes", 8}}); damaged("peekLastStartedAt", "x");
+        const auto active = [&](const Json& groupID, const Json& minutes) {
+            Json a{{"groupID", groupID}, {"startedAt", t}, {"endsAt", t + 60}}; if (!minutes.is_null()) a["minutes"] = minutes; return a;
+        };
+        damaged("peekMinutes", 31); damaged("peekIntervalHours", 0); damaged("peekPending", Json{{"minutes", 8}});
+        damaged("peekUses", Json::array({t})); damaged("peekUses", Json{{"test", "soon"}}); damaged("peekUses", Json{{"", t}});
+        damaged("peekActives", active("test", 8)); damaged("peekActives", Json::array({active("test", 31)})); damaged("peekActives", Json::array({active(5, 8)}));
+        damaged("peekActives", Json::array({active("", 8)})); damaged("peekActives", Json::array({active("test", 8), active("test", 8)}));
+        damaged("peekActives", Json::array({Json{{"groupID", "test"}, {"startedAt", t}}}));
+        damaged("peekLastStartedAt", "x");
         damaged("peekActive", Json{{"groupIDs", test}, {"startedAt", t}, {"endsAt", t + 60}, {"minutes", 31}});
+    }
+    // Upgrade from the shared peek: the old last start counts against every group until it ages out, and never gives a peek back.
+    {
+        Json saved = Workspace::Empty(); saved["enabled"] = true; saved["groups"].push_back(Group());
+        saved["groups"].push_back(OtherGroup("other", "C:\\Apps\\other.exe")); saved["peekLastStartedAt"] = t;
+        Json disk; Workspace w(saved, [&](const Json& value){ disk = value; });
+        const auto p = PeekOf(w, t + 60);
+        Check(p.at("availableCount") == 0 && p.at("nextAvailableAt").get<std::string>() == ISOTime(t + 8 * hour)
+            && PeekReason(w, t + 60, 0) == "Next peek at " + ISOTime(t + 8 * hour) + "." && PeekReason(w, t + 60, 1) == "Next peek at " + ISOTime(t + 8 * hour) + "."
+            && SnapAt(w, t + 60, 1).at("peekAvailableAt").get<std::string>() == ISOTime(t + 8 * hour), "the old last start blocks every group's peek");
+        Check(RejectsWith([&]{ UsePeek(w, "test", t + 60); }, "Next peek at") && RejectsWith([&]{ UsePeek(w, "other", t + 8 * hour - 1); }, "Next peek at"),
+            "no group can peek before the old interval ends");
+        Check(PeekOf(w, t + 8 * hour).at("availableCount") == 2, "every group's peek is back once the old interval ends");
+        UsePeek(w, "test", t + 8 * hour);
+        Check(disk.at("peekLastStartedAt") == t && disk.at("peekUses") == Json{{"test", t + 8 * hour}} && PeekOf(w, t + 8 * hour).at("availableCount") == 1,
+            "the old start is kept while it could matter and no longer written");
+        Run(w, {{"type", "setEnforcement"}, {"enabled", true}}, t + day);
+        Check(!disk.contains("peekLastStartedAt") && disk.at("peekUses") == Json{{"test", t + 8 * hour}}, "the old start is dropped after 24 hours");
+    }
+    // Upgrade: an old shared peek on two groups becomes two running peeks, and both groups' peeks count as used; a group it did not name is unaffected.
+    {
+        Json saved = Workspace::Empty(); saved["enabled"] = true; saved["groups"].push_back(Group());
+        saved["groups"].push_back(OtherGroup("other", "C:\\Apps\\other.exe")); saved["groups"].push_back(OtherGroup("third", "C:\\Apps\\third.exe"));
+        saved["peekActive"] = {{"groupIDs", Json::array({"test", "other"})}, {"startedAt", t}, {"endsAt", t + 480}, {"minutes", 8}};
+        Json disk; Workspace w(saved, [&](const Json& value){ disk = value; });
+        const auto& doc = w.document();
+        Check(!doc.contains("peekActive") && doc.at("peekActives") == Json::array({
+                {{"groupID", "test"}, {"startedAt", t}, {"endsAt", t + 480}, {"minutes", 8}}, {{"groupID", "other"}, {"startedAt", t}, {"endsAt", t + 480}, {"minutes", 8}}})
+            && doc.at("peekUses") == Json{{"other", t}, {"test", t}}, "the old peek becomes one running peek per group");
+        Check(Apps(w, t + 60) == std::vector<std::string>{"c:\\apps\\third.exe"} && Apps(w, t + 480).size() == 3, "both groups stay paused until the old end");
+        const auto p = PeekOf(w, t + 60);
+        Check(p.at("activePeeks").size() == 2 && p.at("activePeeks")[1].at("groupID") == "other" && p.at("availableCount") == 1
+            && PeekReason(w, t + 60, 0) == "A peek is running until " + ISOTime(t + 480) + "." && PeekReason(w, t + 60, 1) == "A peek is running until " + ISOTime(t + 480) + "."
+            && SnapAt(w, t + 60, 2).at("peekEligible").at("ok") == true, "both migrated peeks running; the group it did not name can still peek");
+        Check(PeekReason(w, t + 480, 0) == "Next peek at " + ISOTime(t + 8 * hour) + "." && PeekReason(w, t + 480, 1) == "Next peek at " + ISOTime(t + 8 * hour) + ".",
+            "both groups' peeks count as used");
+        Check(RejectsWith([&]{ UsePeek(w, "other", t + 600); }, "other apps: Next peek at " + ISOTime(t + 8 * hour)), "a migrated group cannot peek again early");
+        UsePeek(w, "third", t + 600);
+        Check(!disk.contains("peekActive") && disk.at("peekUses") == Json{{"other", t}, {"test", t}, {"third", t + 600}}
+            && disk.at("peekActives").size() == 1 && disk.at("peekActives")[0].at("groupID") == "third", "migration saved on the next commit; ended peeks dropped");
     }
     // Settings: tightening applies at once; loosening waits 7 days; cancel drops it; out-of-range values refused.
     {
@@ -622,12 +744,13 @@ void PeekTests() {
     }
     // A mixed change: the longer interval applies now, the longer peek waits 7 days.
     {
-        Fixture f(0, t); UsePeek(f.w, test, t);
+        Fixture f(0, t); UsePeek(f.w, "test", t);
         SetPeek(f.w, 15, 12, t + 600);
         const auto p = PeekOf(f.w, t + 600);
         Check(f.disk.at("peekMinutes") == 8 && f.disk.at("peekIntervalHours") == 12 && p.at("minutes") == 8 && p.at("intervalHours") == 12
             && p.at("pending").at("minutes") == 15 && p.at("pending").at("intervalHours") == 12, "mixed change: interval now, length pending");
-        Check(p.at("availableAt").get<std::string>() == ISOTime(t + 12 * hour), "the interval in force now decides the next peek");
+        Check(p.at("nextAvailableAt").get<std::string>() == ISOTime(t + 12 * hour) && Snap(f.w, t + 600).at("peekAvailableAt").get<std::string>() == ISOTime(t + 12 * hour),
+            "the interval in force now decides the group's next peek");
         Check(PeekOf(f.w, t + 600 + week).at("minutes") == 15, "longer peek applies after seven days");
     }
 }

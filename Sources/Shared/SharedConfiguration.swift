@@ -162,10 +162,10 @@ enum SharedConfiguration {
         LocalPassLedger(storage: defaults, kind: kind)
     }
 
-    /// The hall pass and peek running at `date` (wall time; the app also
-    /// checks trusted time before it relies on one).
+    /// The hall pass and peeks (one per group) running at `date` (wall time;
+    /// the app also checks trusted time before it relies on one).
     static func runningLocalPasses(at date: Date = Date()) -> [LocalPass] {
-        LocalPassKind.allCases.compactMap { localPassLedger($0).active() }.filter { $0.isActive(at: date) }
+        LocalPassKind.allCases.flatMap { localPassLedger($0).activePasses() }.filter { $0.isActive(at: date) }
     }
 
     /// Whether a hall pass or peek keeps `rule`'s time-block and usage shields
@@ -181,10 +181,11 @@ enum SharedConfiguration {
     static func markLocalPassUsageRestore(ruleID: UUID, at date: Date = Date()) {
         for kind in LocalPassKind.allCases {
             let ledger = localPassLedger(kind)
-            guard var pass = ledger.active(), pass.isActive(at: date), pass.ruleIDs.contains(ruleID),
-                  !pass.restoreUsageRuleIDs.contains(ruleID) else { continue }
-            pass.restoreUsageRuleIDs.append(ruleID)
-            ledger.save(pass)
+            for var pass in ledger.activePasses() where pass.isActive(at: date) && pass.ruleIDs.contains(ruleID)
+                && !pass.restoreUsageRuleIDs.contains(ruleID) {
+                pass.restoreUsageRuleIDs.append(ruleID)
+                ledger.save(pass)
+            }
         }
     }
 
@@ -226,8 +227,9 @@ enum MonitorDescriptor: Equatable {
     case usage(ruleID: UUID)
     case allowance(ruleID: UUID)
     case usageBatch
-    /// The end of this device's hall pass or peek: its `intervalDidEnd`
-    /// restores the shields with the app closed. One monitor per running pass.
+    /// The end of this device's hall pass or a peek: its `intervalDidEnd`
+    /// restores the shields with the app closed. One monitor per running pass
+    /// (several peeks, one per group, each have their own).
     case localPass(kind: LocalPassKind, id: UUID)
 
     var activityName: DeviceActivityName {

@@ -185,7 +185,7 @@ struct RuleScheduler {
             } catch {
                 // Never leave shields off without the callback that restores
                 // them: end the pass and put its usage shields back now.
-                SharedConfiguration.localPassLedger(pass.kind).end()
+                SharedConfiguration.localPassLedger(pass.kind).end(id: pass.id)
                 for rule in enabledRules where rule.usageLimitEnabled && pass.restoreUsageRuleIDs.contains(rule.id) {
                     EnforcementEngine.apply(rule, to: ManagedSettingsStore(named: MonitorDescriptor.usage(ruleID: rule.id).storeName))
                 }
@@ -427,6 +427,19 @@ struct RuleScheduler {
         let interval = Self.allowanceInterval(for: allowance, now: now)
         return DeviceActivitySchedule(intervalStart: Self.absoluteComponents(interval.start),
                                       intervalEnd: Self.absoluteComponents(interval.end), repeats: false)
+    }
+
+    /// Why a new hall pass or peek cannot start for want of a Screen Time
+    /// monitor for its end (each running pass, every peek included, holds
+    /// one of iOS's 20), or nil when one is free. `required` counts what is
+    /// already scheduled, running passes included.
+    static func localPassSlotRefusal(required: Int, kind: LocalPassKind, runningPeeks: Int) -> String? {
+        guard required + 1 > maximumConcurrentActivities else { return nil }
+        let limit = "iOS allows \(maximumConcurrentActivities) Screen Time monitors"
+        if kind == .peek, runningPeeks > 0 {
+            return "No Screen Time monitor is free for another peek's end (\(limit), and each running peek holds one). Wait for a running peek to end, or remove or combine a time block."
+        }
+        return "No Screen Time monitor slot is free for the \(kind.title.lowercased())'s end (\(limit)). Remove or combine a time block first."
     }
 
     /// The monitor for a hall pass's or peek's end. The end is exact; the

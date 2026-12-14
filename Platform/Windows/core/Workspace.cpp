@@ -341,15 +341,22 @@ Json HallPassSnapshot(const Json& doc, int64_t now) {
     }
     return result;
 }
-// Peeks: one short pause of groups that are blocking right now, on this device only, at most once
-// per interval. Stored only in this device's document: `peekMinutes` (absent: 8), `peekIntervalHours`
-// (absent: 8), `peekPending` ({minutes, intervalHours, effectiveAt}), `peekLastStartedAt` (unix
-// seconds) and `peekActive` ({groupIDs, startedAt, endsAt, minutes}).
+// Peeks: each blocking group has its own short pause on this device only, at most once per interval
+// for that group. Stored only in this device's document: `peekMinutes` (absent: 8), `peekIntervalHours`
+// (absent: 8), `peekPending` ({minutes, intervalHours, effectiveAt}), `peekUses` ({groupID: unix seconds
+// of that group's last peek start}) and `peekActives` ([{groupID, startedAt, endsAt, minutes}], one
+// group each). Saved data from before per-group peeks may hold `peekLastStartedAt` (unix seconds),
+// still read as a start that counts against every group's peek until 24 hours have passed, and
+// `peekActive` ({groupIDs, startedAt, endsAt, minutes?}), turned into one entry per group on load.
 constexpr int kPeekDefaultMinutes = 8;
 constexpr int kPeekDefaultIntervalHours = 8;
 constexpr int kPeekMaximumMinutes = 30;
 constexpr int kPeekMaximumIntervalHours = 24;
+constexpr int64_t kPeekLongestInterval = static_cast<int64_t>(kPeekMaximumIntervalHours) * 3600;
+// At most one use and one running peek per group, and at most 256 groups.
+constexpr size_t kPeekRecordsLimit = 256;
 struct PeekSettings { int minutes; int intervalHours; };
+bool PeekGroupID(const Json& value) { return value.is_string() && !value.get<std::string>().empty() && value.get<std::string>().size() <= 80; }
 void ValidatePeekState(const Json& doc) {
     Require(!doc.contains("peekMinutes") || Integer(doc.at("peekMinutes"), 1, kPeekMaximumMinutes), "Invalid saved peek setting.");
     Require(!doc.contains("peekIntervalHours") || Integer(doc.at("peekIntervalHours"), 1, kPeekMaximumIntervalHours), "Invalid saved peek setting.");
@@ -359,6 +366,25 @@ void ValidatePeekState(const Json& doc) {
             && pending.contains("intervalHours") && Integer(pending.at("intervalHours"), 1, kPeekMaximumIntervalHours)
             && pending.contains("effectiveAt") && pending.at("effectiveAt").is_number_integer(), "Invalid saved peek setting.");
     }
+    if (doc.contains("peekUses")) {
+        const auto& uses = doc.at("peekUses");
+        Require(uses.is_object() && uses.size() <= kPeekRecordsLimit, "Invalid saved peek.");
+        for (auto it = uses.begin(); it != uses.end(); ++it)
+            Require(PeekGroupID(Json(it.key())) && it.value().is_number_integer(), "Invalid saved peek.");
+    }
+    if (doc.contains("peekActives")) {
+        const auto& actives = doc.at("peekActives");
+        Require(actives.is_array() && actives.size() <= kPeekRecordsLimit, "Invalid saved peek.");
+        std::set<std::string> seen;
+        for (const auto& active : actives) {
+            Require(active.is_object() && active.contains("groupID") && PeekGroupID(active.at("groupID"))
+                && seen.insert(active.at("groupID").get<std::string>()).second
+                && active.contains("startedAt") && active.at("startedAt").is_number_integer()
+                && active.contains("endsAt") && active.at("endsAt").is_number_integer()
+                && (!active.contains("minutes") || Integer(active.at("minutes"), 1, kPeekMaximumMinutes)), "Invalid saved peek.");
+        }
+    }
+    // Legacy, from before per-group peeks.
     Require(!doc.contains("peekLastStartedAt") || doc.at("peekLastStartedAt").is_number_integer(), "Invalid saved peek.");
     if (doc.contains("peekActive")) {
         const auto& active = doc.at("peekActive");
@@ -368,6 +394,31 @@ void ValidatePeekState(const Json& doc) {
             && (!active.contains("minutes") || Integer(active.at("minutes"), 1, kPeekMaximumMinutes)), "Invalid saved peek.");
         for (const auto& id : active.at("groupIDs")) Require(id.is_string(), "Invalid saved peek.");
     }
+}
+// Turns a legacy shared `peekActive` into one running peek per group it named, each group's peek
+// counted as used at its start. The upgrade never gives a peek back: `peekLastStartedAt` stays and
+// still counts against every group until it ages out.
+void MigratePeek(Json& doc) {
+    if (!doc.contains("peekActive")) return;
+    const Json legacy = doc.at("peekActive");
+    doc.erase("peekActive");
+    const int64_t startedAt = legacy.at("startedAt").get<int64_t>();
+    if (!doc.contains("peekActives")) doc["peekActives"] = Json::array();
+    if (!doc.contains("peekUses")) doc["peekUses"] = Json::object();
+    for (const auto& id : legacy.at("groupIDs")) {
+        if (!PeekGroupID(id)) continue; // Cannot name a group, so it never paused one.
+        const auto groupID = id.get<std::string>();
+        auto& uses = doc["peekUses"];
+        if (!uses.contains(groupID) || uses.at(groupID).get<int64_t>() < startedAt) uses[groupID] = startedAt;
+        bool present = false;
+        for (const auto& active : doc.at("peekActives")) present = present || active.at("groupID") == groupID;
+        if (present) continue;
+        Json active{{"groupID", groupID}, {"startedAt", legacy.at("startedAt")}, {"endsAt", legacy.at("endsAt")}};
+        if (legacy.contains("minutes")) active["minutes"] = legacy.at("minutes");
+        doc["peekActives"].push_back(std::move(active));
+    }
+    if (doc.at("peekActives").empty()) doc.erase("peekActives");
+    if (doc.at("peekUses").empty()) doc.erase("peekUses");
 }
 // The length and interval in force at `now`: a loosening applies whole once its 7 days have passed.
 PeekSettings PeekInForce(const Json& doc, int64_t now) {
@@ -384,70 +435,116 @@ int64_t PeekStoredEnd(const Json& active) {
     const int minutes = active.contains("minutes") ? std::min(kPeekMaximumMinutes, active.at("minutes").get<int>()) : kPeekMaximumMinutes;
     return std::min(active.at("endsAt").get<int64_t>(), started + static_cast<int64_t>(minutes) * 60);
 }
-// The running peek's end, or 0 when no peek is running at `now`.
-int64_t PeekEnd(const Json& doc, int64_t now) {
-    if (!doc.contains("peekActive")) return 0;
-    const auto& active = doc.at("peekActive");
-    const int64_t end = PeekStoredEnd(active);
-    return active.at("startedAt").get<int64_t>() <= now && now < end ? end : 0;
+bool PeekRunning(const Json& active, int64_t now) { return active.at("startedAt").get<int64_t>() <= now && now < PeekStoredEnd(active); }
+// The end of the peek running on this group, or 0 when none is running at `now`.
+int64_t PeekEnd(const Json& doc, const std::string& id, int64_t now) {
+    if (!doc.contains("peekActives")) return 0;
+    for (const auto& active : doc.at("peekActives"))
+        if (active.at("groupID") == id && PeekRunning(active, now)) return PeekStoredEnd(active);
+    return 0;
 }
 // As with hall passes, a running peek stops a group blocking only while the group stays eligible.
 bool PeekCovers(const Json& doc, const Json& group, int64_t now) {
-    if (PeekEnd(doc, now) == 0 || !HallPassEligible(group).at("ok").get<bool>()) return false;
-    for (const auto& id : doc.at("peekActive").at("groupIDs")) if (id == group.at("id")) return true;
-    return false;
+    return HallPassEligible(group).at("ok").get<bool>() && PeekEnd(doc, group.at("id").get<std::string>(), now) != 0;
 }
-// Whether a peek may pause this group now: hall-pass eligible, not already in the hall pass, and blocking right now.
+// When this group's own peek is next available (the interval in force now after its last start, or
+// after a legacy device-wide start), or 0 when it is available now.
+int64_t PeekAvailableAt(const Json& doc, const std::string& id, int64_t now) {
+    const int64_t interval = static_cast<int64_t>(PeekInForce(doc, now).intervalHours) * 3600;
+    int64_t at = 0;
+    const auto count = [&](const Json& started) { const int64_t next = started.get<int64_t>() + interval; if (now < next) at = std::max(at, next); };
+    if (doc.contains("peekLastStartedAt")) count(doc.at("peekLastStartedAt"));
+    if (doc.contains("peekUses") && doc.at("peekUses").contains(id)) count(doc.at("peekUses").at(id));
+    return at;
+}
+// Whether a peek may pause this group now: hall-pass eligible, not already in the hall pass, blocking
+// right now, and this group's own peek not running or used within the interval.
 Json PeekEligible(const Json& doc, const Json& group, int64_t now, int weekday, int minute) {
     auto result = HallPassEligible(group);
     if (!result.at("ok").get<bool>()) return result;
     if (HallPassCovers(doc, group, now)) return Eligibility("Already paused by the hall pass.");
-    if (!doc.at("enabled").get<bool>() || PauseOpen(doc, group.at("id").get<std::string>(), now) || PeekCovers(doc, group, now)
-        || !Workspace::Scheduled(group, weekday, minute)) return Eligibility("Not blocking right now.");
+    const auto id = group.at("id").get<std::string>();
+    if (!doc.at("enabled").get<bool>() || PauseOpen(doc, id, now) || !Workspace::Scheduled(group, weekday, minute)) return Eligibility("Not blocking right now.");
+    if (const int64_t end = PeekEnd(doc, id, now); end != 0) {
+        const auto reason = "A peek is running until " + ISOTime(end) + ".";
+        return Eligibility(reason.c_str());
+    }
+    if (const int64_t availableAt = PeekAvailableAt(doc, id, now); availableAt != 0) {
+        const auto reason = "Next peek at " + ISOTime(availableAt) + ".";
+        return Eligibility(reason.c_str());
+    }
     return result;
 }
-// When the interval next allows a peek (the interval in force now), or 0 when it already does.
-int64_t PeekAvailableAt(const Json& doc, int64_t now) {
-    if (!doc.contains("peekLastStartedAt")) return 0;
-    const int64_t at = doc.at("peekLastStartedAt").get<int64_t>() + static_cast<int64_t>(PeekInForce(doc, now).intervalHours) * 3600;
-    return now < at ? at : 0;
-}
-// Why no peek can be used now, in the host's words; empty when one can.
-std::string PeekUnavailable(const Json& doc, int64_t now) {
-    if (PeekEnd(doc, now) != 0) return "A peek is running.";
-    const int64_t availableAt = PeekAvailableAt(doc, now);
-    if (availableAt != 0) return "Next peek at " + ISOTime(availableAt) + ".";
+// Why no group can be peeked on this device at all, in the host's words; empty otherwise.
+std::string PeekUnavailable(const Json& doc) {
+    if (!doc.at("enabled").get<bool>()) return "Blocking is off on this device.";
     return {};
 }
-// Tidied before every commit: a loosening now in force applies and an ended peek is dropped.
+// Tidied before every commit: a loosening now in force applies, a legacy shared peek becomes per-group,
+// ended peeks are dropped, and uses older than the longest interval (24 hours) are dropped.
 void NormalizePeek(Json& doc, int64_t now) {
     if (doc.contains("peekPending") && now >= doc.at("peekPending").at("effectiveAt").get<int64_t>()) {
         const int minutes = doc.at("peekPending").at("minutes").get<int>(), hours = doc.at("peekPending").at("intervalHours").get<int>();
         doc["peekMinutes"] = minutes; doc["peekIntervalHours"] = hours; doc.erase("peekPending");
     }
-    if (doc.contains("peekActive") && now >= PeekStoredEnd(doc.at("peekActive"))) doc.erase("peekActive");
+    MigratePeek(doc);
+    if (doc.contains("peekLastStartedAt") && now >= doc.at("peekLastStartedAt").get<int64_t>() + kPeekLongestInterval) doc.erase("peekLastStartedAt");
+    if (doc.contains("peekUses")) {
+        Json kept = Json::object();
+        for (auto it = doc.at("peekUses").begin(); it != doc.at("peekUses").end(); ++it)
+            if (now < it.value().get<int64_t>() + kPeekLongestInterval) kept[it.key()] = it.value();
+        // Only past the limit (groups deleted and others added within a day) are uses of deleted groups dropped.
+        if (kept.size() > kPeekRecordsLimit) {
+            std::set<std::string> ids;
+            for (const auto& group : doc.at("groups")) ids.insert(group.at("id").get<std::string>());
+            Json existing = Json::object();
+            for (auto it = kept.begin(); it != kept.end(); ++it) if (ids.contains(it.key())) existing[it.key()] = it.value();
+            kept = std::move(existing);
+        }
+        if (kept.empty()) doc.erase("peekUses"); else doc["peekUses"] = std::move(kept);
+    }
+    if (doc.contains("peekActives")) {
+        Json kept = Json::array();
+        for (const auto& active : doc.at("peekActives")) if (now < PeekStoredEnd(active)) kept.push_back(active);
+        if (kept.empty()) doc.erase("peekActives"); else doc["peekActives"] = std::move(kept);
+    }
 }
 std::string PeekDescription(int minutes, int hours) {
     return Minutes(minutes) + " every " + std::to_string(hours) + (hours == 1 ? " hour" : " hours");
 }
-Json PeekSnapshot(const Json& doc, int64_t now) {
+Json PeekSnapshot(const Json& doc, int64_t now, int weekday, int minute) {
     const auto settings = PeekInForce(doc, now);
     Json result = Json::object();
     result["minutes"] = settings.minutes; result["intervalHours"] = settings.intervalHours;
-    const int64_t availableAt = PeekAvailableAt(doc, now);
-    if (availableAt != 0) result["availableAt"] = ISOTime(availableAt);
-    const auto unavailable = PeekUnavailable(doc, now);
+    // How many groups can be peeked now, and when the next hall-pass-eligible group's own peek comes back.
+    int availableCount = 0; int64_t nextAvailableAt = 0;
+    Json activePeeks = Json::array();
+    for (const auto& group : doc.at("groups")) {
+        const auto id = group.at("id").get<std::string>();
+        if (PeekEligible(doc, group, now, weekday, minute).at("ok").get<bool>()) ++availableCount;
+        if (HallPassEligible(group).at("ok").get<bool>()) {
+            const int64_t availableAt = PeekAvailableAt(doc, id, now);
+            if (availableAt != 0 && (nextAvailableAt == 0 || availableAt < nextAvailableAt)) nextAvailableAt = availableAt;
+        }
+    }
+    result["availableCount"] = availableCount;
+    if (nextAvailableAt != 0) result["nextAvailableAt"] = ISOTime(nextAvailableAt);
+    const auto unavailable = PeekUnavailable(doc);
     if (!unavailable.empty()) result["unavailableReason"] = unavailable;
     if (doc.contains("peekPending")) {
         const auto& pending = doc.at("peekPending");
         const int64_t effectiveAt = pending.at("effectiveAt").get<int64_t>();
         if (now < effectiveAt) result["pending"] = {{"minutes", pending.at("minutes")}, {"intervalHours", pending.at("intervalHours")}, {"effectiveAt", ISOTime(effectiveAt)}};
     }
-    const int64_t end = PeekEnd(doc, now);
-    if (end != 0) {
-        const auto& active = doc.at("peekActive");
-        result["active"] = {{"groupIDs", active.at("groupIDs")}, {"startedAt", ISOTime(active.at("startedAt").get<int64_t>())}, {"endsAt", ISOTime(end)}};
+    // Every peek running now on a group that still exists, each with its own end.
+    if (doc.contains("peekActives")) for (const auto& active : doc.at("peekActives")) {
+        if (!PeekRunning(active, now)) continue;
+        bool exists = false;
+        for (const auto& group : doc.at("groups")) exists = exists || group.at("id") == active.at("groupID");
+        if (exists) activePeeks.push_back({{"groupID", active.at("groupID")}, {"startedAt", ISOTime(active.at("startedAt").get<int64_t>())},
+            {"endsAt", ISOTime(PeekStoredEnd(active))}});
     }
+    if (!activePeeks.empty()) result["activePeeks"] = std::move(activePeeks);
     return result;
 }
 }
@@ -493,6 +590,9 @@ Workspace::Workspace(Json document, Save save) : document_(std::move(document)),
     for (const auto* key : {"pauses", "unlocks", "backoff"}) Require(document_.at(key).is_object(), "Invalid saved authorization state.");
     Require(document_.at("history").is_array() && document_.at("history").size() <= 10000, "Invalid saved history.");
     ValidateHallPassState(document_);
+    ValidatePeekState(document_);
+    // A legacy shared peek becomes one running peek per group; saved at the next commit.
+    MigratePeek(document_);
     ValidatePeekState(document_);
 }
 void Workspace::Commit(Json next, int64_t now) {
@@ -637,7 +737,7 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
     if (type == "submitChallenge") reply = ApplyChallenge(command, now);
     else {
         Require(command.at("revision") == std::to_string(document_.at("revision").get<uint64_t>()), "Settings changed. Close this dialog and refresh before saving.");
-        // The groups a hall pass or peek names: a non-empty list of distinct existing groups, each eligible now.
+        // The groups a hall pass names: a non-empty list of distinct existing groups, each eligible now.
         const auto chosenGroups = [this](const Json& requested, const auto& eligibility) {
             Require(requested.is_array() && !requested.empty() && requested.size() <= kHallPassGroupsLimit, "Choose at least one blocking group.");
             Json ids = Json::array(); std::set<std::string> seen;
@@ -782,20 +882,34 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
                 reply["message"] = "Hall pass change cancelled. " + std::to_string(HallPassesPerWeek(document_, now)) + " per week still apply.";
             }
         } else if (type == "usePeek") {
-            // No passage, no explanation, no end-early and no extension: one short look per interval.
-            const auto unavailable = PeekUnavailable(document_, now);
+            // No passage, no explanation, no end-early and no extension: one short look at one group, from
+            // that group's own allowance. `groupIDs` with exactly one group is accepted from older screens.
+            const auto unavailable = PeekUnavailable(document_);
             if (!unavailable.empty()) throw std::runtime_error(unavailable);
-            const Json groupIDs = chosenGroups(command.at("groupIDs"), [&](const Json& group) { return PeekEligible(document_, group, now, weekday, minute); });
+            Json requested;
+            if (command.contains("groupID")) requested = command.at("groupID");
+            else {
+                Require(command.contains("groupIDs") && command.at("groupIDs").is_array() && !command.at("groupIDs").empty(), "Choose a blocking group to peek at.");
+                Require(command.at("groupIDs").size() == 1, "A peek covers one group. Peek at each group on its own.");
+                requested = command.at("groupIDs")[0];
+            }
+            const auto groupID = Text(requested, 80);
+            const auto& group = Group(groupID);
+            const auto groupName = group.at("name").get<std::string>();
+            const Json eligible = PeekEligible(document_, group, now, weekday, minute);
+            if (!eligible.at("ok").get<bool>()) throw std::runtime_error(groupName + ": " + eligible.at("reason").get<std::string>());
             const int minutes = std::min(kPeekMaximumMinutes, PeekInForce(document_, now).minutes);
             const int64_t endsAt = now + static_cast<int64_t>(minutes) * 60;
             auto next = document_;
-            next["peekLastStartedAt"] = now;
-            next["peekActive"] = {{"groupIDs", groupIDs}, {"startedAt", now}, {"endsAt", endsAt}, {"minutes", minutes}};
-            // One bypass entry per group. Hall passes, temporary-access pauses, budget and backoff are untouched.
-            for (const auto& groupID : groupIDs) next["history"].push_back({{"id", NewIdentifier()}, {"groupID", groupID},
-                {"groupName", Group(groupID.get<std::string>()).at("name")}, {"startedAt", ISOTime(now)}, {"endsAt", ISOTime(endsAt)}, {"reason", "peek"}});
+            if (!next.contains("peekUses")) next["peekUses"] = Json::object();
+            next["peekUses"][groupID] = now;
+            if (!next.contains("peekActives")) next["peekActives"] = Json::array();
+            next["peekActives"].push_back({{"groupID", groupID}, {"startedAt", now}, {"endsAt", endsAt}, {"minutes", minutes}});
+            // One bypass entry. Other groups' peeks, hall passes, temporary-access pauses, budget and backoff are untouched.
+            next["history"].push_back({{"id", NewIdentifier()}, {"groupID", groupID}, {"groupName", groupName},
+                {"startedAt", ISOTime(now)}, {"endsAt", ISOTime(endsAt)}, {"reason", "peek"}});
             Commit(std::move(next), now);
-            reply["message"] = "Peek started on this device until " + ISOTime(endsAt) + ".";
+            reply["message"] = "Peek: " + groupName + " open on this device until " + ISOTime(endsAt) + ".";
         } else if (type == "setPeekSettings") {
             Require(Integer(command.at("minutes"), 1, kPeekMaximumMinutes) && Integer(command.at("intervalHours"), 1, kPeekMaximumIntervalHours),
                 "Choose a peek of 1 to 30 minutes, every 1 to 24 hours.");
@@ -853,8 +967,9 @@ Json Workspace::Snapshot(int64_t now, int weekday, int minute) const {
         g["hallPassEligible"] = HallPassEligible(g);
         // A peek on this device is reported the same way.
         const bool peek = PeekCovers(document_, g, now);
-        const int64_t peekEnd = PeekEnd(document_, now);
+        const int64_t peekEnd = PeekEnd(document_, id, now), peekAvailableAt = PeekAvailableAt(document_, id, now);
         g["peekEligible"] = PeekEligible(document_, g, now, weekday, minute);
+        if (peekAvailableAt != 0) g["peekAvailableAt"] = ISOTime(peekAvailableAt);
         g["temporaryPolicy"]["waitMinutes"] = WaitMinutes(g.at("temporaryPolicy"));
         g["temporaryPolicy"]["durations"] = Durations(document_, g, now);
         g["unlock"] = UnlockState(document_, g, now);
@@ -889,6 +1004,6 @@ Json Workspace::Snapshot(int64_t now, int weekday, int minute) const {
         {"enforcement", {{"state", "unknown"}, {"title", "Waiting for filter acknowledgement"}, {"detail", "Application-network enforcement only. Website filtering and all-device sync are not available on Windows yet."}}},
         {"sync", {{"state", "unavailable"}, {"detail", "Stored securely on this Windows device. All-device lockdowns and retreats are unavailable until sync is connected."}}},
         {"groups", groups}, {"retreats", Json::array()}, {"bypasses", document_.at("history")}, {"lockdown", nullptr},
-        {"hallPass", HallPassSnapshot(document_, now)}, {"peek", PeekSnapshot(document_, now)}};
+        {"hallPass", HallPassSnapshot(document_, now)}, {"peek", PeekSnapshot(document_, now, weekday, minute)}};
 }
 }

@@ -417,8 +417,9 @@ function PeekSettings({
     >
       <h2 id="peek-heading">Peeks</h2>
       <p>
-        A peek is a short look at a blocking group on one device, with no
-        passage and no reason, and it ends on its own. Shorter peeks or longer
+        A peek is a short look at one blocking group on one device, with no
+        passage and no reason, and it ends on its own. Each group has its own
+        peek, so peeking one never uses another's. Shorter peeks or longer
         gaps apply now; longer peeks or shorter gaps apply 7 days later.
       </p>
       <label>
@@ -438,7 +439,7 @@ function PeekSettings({
         </select>
       </label>
       <label>
-        Time between peeks
+        Time between a group's peeks
         <select
           value={intervalHours}
           disabled={busy || !send}
@@ -454,7 +455,7 @@ function PeekSettings({
         </select>
       </label>
       <p data-peek-now>
-        {peek.minutes} min every {peek.intervalHours} h now, on this{" "}
+        {peek.minutes} min per group every {peek.intervalHours} h now, on this{" "}
         {deviceWord(snapshot.platform)}
         {next ? ` · ${next.charAt(0).toLowerCase()}${next.slice(1)}` : ""}
       </p>

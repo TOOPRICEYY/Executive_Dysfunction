@@ -313,7 +313,8 @@ enum LocalPassSettingsRetention {
     }
 }
 
-/// Peeks: one per rolling interval, a few minutes long.
+/// Peeks: each Blocking Group has its own, one per rolling interval on this
+/// device, a few minutes long. Peeking one group never uses another's.
 enum Peek {
     static let minutesRange = 1...30
     static let intervalHoursRange = 1...24
@@ -332,31 +333,76 @@ enum Peek {
         return now < next ? next : nil
     }
 
-    static func unavailableReason(availableAt: Date?, active: LocalPass?, now: Date, format: (Date) -> String) -> String? {
-        if let active, active.isActive(at: now) { return "A peek is running until \(format(active.boundedEnd))." }
+    /// When `groupID`'s own peek comes back: `intervalHours` after the last
+    /// use that covered it (a use from before peeks were per group covers
+    /// every group), or nil when it may peek now.
+    static func availableAt(for groupID: UUID, uses: [PeekUse], intervalHours: Int, now: Date) -> Date? {
+        availableAt(lastStartedAt: uses.filter { $0.covers(groupID) }.map(\.startedAt).max(),
+                    intervalHours: intervalHours, now: now)
+    }
+
+    /// Why `groupID`'s own peek cannot start now, or nil when it can.
+    static func unavailableReason(for groupID: UUID, availableAt: Date?, active: [LocalPass], now: Date,
+                                  format: (Date) -> String) -> String? {
+        if let running = active.first(where: { $0.ruleIDs.contains(groupID) && $0.isActive(at: now) }) {
+            return "A peek is running until \(format(running.boundedEnd))."
+        }
         if let availableAt { return "Next peek at \(format(availableAt))." }
         return nil
     }
 
-    /// The peek to start, or why not. The groups are checked by the caller's
-    /// eligibility (which includes "blocking right now").
+    /// The peek to start on one group, or why not. The group is checked by
+    /// the caller's eligibility (which includes "blocking right now").
     static func validate(
-        groupIDs: [UUID],
+        groupID: UUID,
         terms: PeekTerms,
-        lastStartedAt: Date?,
-        active: LocalPass?,
+        uses: [PeekUse],
+        active: [LocalPass],
         candidates: [HallPassRequest.Candidate],
         startedAt: Date,
         format: (Date) -> String = { "\($0)" }
     ) throws -> LocalPass {
-        let next = availableAt(lastStartedAt: lastStartedAt, intervalHours: terms.intervalHours, now: startedAt)
-        if let refusal = unavailableReason(availableAt: next, active: active, now: startedAt, format: format) {
-            throw HallPassRequest.Refusal(message: refusal)
+        try HallPassRequest.checkGroups([groupID], candidates: candidates, noun: "peek")
+        let next = availableAt(for: groupID, uses: uses, intervalHours: terms.intervalHours, now: startedAt)
+        if let refusal = unavailableReason(for: groupID, availableAt: next, active: active, now: startedAt, format: format) {
+            let name = candidates.first { $0.id == groupID }?.name
+            throw HallPassRequest.Refusal(message: name.map { "\($0): \(refusal)" } ?? refusal)
         }
-        try HallPassRequest.checkGroups(groupIDs, candidates: candidates, noun: "peek")
-        return LocalPass(kind: .peek, ruleIDs: groupIDs, startedAt: startedAt,
+        return LocalPass(kind: .peek, ruleIDs: [groupID], startedAt: startedAt,
                          endsAt: startedAt.addingTimeInterval(TimeInterval(terms.minutes) * 60))
     }
+
+    /// The one group a `usePeek` names: `groupID`, or an older screen's
+    /// `groupIDs` with exactly one element. More than one is refused: a peek
+    /// covers one group.
+    static func requestedGroupID(_ command: [String: Any]) throws -> UUID {
+        let text: String?
+        if let single = command["groupID"] as? String {
+            text = single
+        } else if let list = command["groupIDs"] as? [String] {
+            guard list.count <= 1 else {
+                throw HallPassRequest.Refusal(message: "A peek covers one group. Peek at each group on its own.")
+            }
+            text = list.first
+        } else {
+            text = nil
+        }
+        guard let text else { throw HallPassRequest.Refusal(message: "Choose a group to peek at.") }
+        guard let id = UUID(uuidString: text) else {
+            throw HallPassRequest.Refusal(message: "A chosen group no longer exists. Reopen the peek and choose again.")
+        }
+        return id
+    }
+}
+
+/// One recorded peek start on this device. `ruleIDs` is nil for a use
+/// recorded before peeks were per group: it named no group, so it counts
+/// against every group until it ages out.
+struct PeekUse: Codable, Equatable, Sendable {
+    var startedAt: Date
+    var ruleIDs: [UUID]?
+
+    func covers(_ ruleID: UUID) -> Bool { ruleIDs?.contains(ruleID) ?? true }
 }
 
 /// Whether a hall pass may pause a group now. The host decides; the screens
@@ -464,10 +510,13 @@ enum HallPassRequest {
     }
 }
 
-/// This device's hall-pass or peek use and its running one, in protected
+/// This device's hall-pass or peek use and its running ones, in protected
 /// storage: the Keychain-backed `MacLockLedger` on the Mac, the app group on
 /// the iPhone (out of the person's reach). Never written to any synced store,
 /// and kept apart from the temporary-access ledger, budget and backoff.
+///
+/// A hall pass runs one at a time. Peeks are per group, so several may run
+/// at once (one per group), and each use records the group it covered.
 struct LocalPassLedger {
     /// Uses older than this are dropped: a week plus the longest hall pass
     /// covers every rolling window either kind needs.
@@ -477,58 +526,173 @@ struct LocalPassLedger {
     let storage: any KeyValueLedger
     var kind: LocalPassKind = .hallPass
 
-    var usesKey: String { kind == .hallPass ? "hall-pass.uses.v1" : "peek.uses.v1" }
-    var activeKey: String { kind == .hallPass ? "hall-pass.active.v1" : "peek.active.v1" }
+    var usesKey: String { kind == .hallPass ? "hall-pass.uses.v1" : "peek.uses.v2" }
+    var activeKey: String { kind == .hallPass ? "hall-pass.active.v1" : "peek.active.v2" }
+    /// Before peeks were per group: one device-wide list of start dates and
+    /// one running peek. Read (never written) while the v2 keys are absent.
+    static let legacyPeekUsesKey = "peek.uses.v1"
+    static let legacyPeekActiveKey = "peek.active.v1"
 
-    func uses() -> [Date] {
-        storage.data(forKey: usesKey).flatMap { try? JSONDecoder().decode([Date].self, from: $0) } ?? []
+    /// The stored bytes of both keys, to put back if starting fails.
+    struct Snapshot { fileprivate var uses: Data?; fileprivate var active: Data? }
+    func snapshot() -> Snapshot { Snapshot(uses: storage.data(forKey: usesKey), active: storage.data(forKey: activeKey)) }
+    func restore(_ snapshot: Snapshot) {
+        storage.set(snapshot.uses, forKey: usesKey)
+        storage.set(snapshot.active, forKey: activeKey)
     }
+    /// Gives the use back only; the running passes stay as they are now.
+    func restoreUses(_ snapshot: Snapshot) { storage.set(snapshot.uses, forKey: usesKey) }
+
+    /// Start dates of every recorded use.
+    func uses() -> [Date] {
+        kind == .peek ? peekUses().map(\.startedAt) : decodedDates(usesKey)
+    }
+
+    /// Peeks: each recorded use with the groups it covered. Upgrading from a
+    /// device-wide peek never grants one: a legacy use counts against the
+    /// groups of the legacy running peek it started, or against every group.
+    func peekUses() -> [PeekUse] {
+        if let data = storage.data(forKey: usesKey) {
+            return (try? JSONDecoder().decode([PeekUse].self, from: data)) ?? Self.unreadablePeekUses(data)
+        }
+        let legacyActive = decodedPass(Self.legacyPeekActiveKey)
+        var result = decodedDates(Self.legacyPeekUsesKey).map { date in
+            PeekUse(startedAt: date, ruleIDs: legacyActive?.startedAt == date ? legacyActive?.ruleIDs : nil)
+        }
+        if let legacyActive, !result.contains(where: { $0.startedAt == legacyActive.startedAt }) {
+            result.append(PeekUse(startedAt: legacyActive.startedAt, ruleIDs: legacyActive.ruleIDs))
+        }
+        return result
+    }
+
+    /// Damaged peek uses must not hand every group a peek: read them as one
+    /// use covering every group, now.
+    private static func unreadablePeekUses(_ data: Data) -> [PeekUse] { [PeekUse(startedAt: Date(), ruleIDs: nil)] }
 
     var lastStartedAt: Date? { uses().max() }
 
-    func active() -> LocalPass? {
-        storage.data(forKey: activeKey)
-            .flatMap { try? JSONDecoder().decode(LocalPass.self, from: $0) }
-            .flatMap { $0.kind == kind ? $0 : nil }
+    /// Every stored pass of this kind (running or not yet cleared).
+    func activePasses() -> [LocalPass] {
+        let passes: [LocalPass]
+        if kind == .peek {
+            if let data = storage.data(forKey: activeKey) {
+                passes = (try? JSONDecoder().decode([LocalPass].self, from: data)) ?? []
+            } else {
+                passes = decodedPass(Self.legacyPeekActiveKey).map { [$0] } ?? []
+            }
+        } else {
+            passes = decodedPass(activeKey).map { [$0] } ?? []
+        }
+        return passes.filter { $0.kind == kind }
     }
+
+    /// The stored pass (a hall pass; the first peek).
+    func active() -> LocalPass? { activePasses().first }
+
+    func active(id: UUID) -> LocalPass? { activePasses().first { $0.id == id } }
 
     func allowance(perWeek: Int, now: Date) -> HallPassAllowance {
         HallPassAllowance.evaluate(uses: uses(), perWeek: perWeek, now: now)
     }
 
-    /// Records the use (at the pass's start) and makes it the running one.
+    /// Records the use (at the pass's start) and makes it a running one.
     func start(_ pass: LocalPass) {
-        var all = uses().filter { pass.startedAt < $0.addingTimeInterval(Self.retention) }
-        all.append(pass.startedAt)
-        all = Array(all.sorted().suffix(Self.maximumUses))
-        storage.set(try? JSONEncoder().encode(all), forKey: usesKey)
-        save(pass)
+        if kind == .peek {
+            var all = peekUses().filter { pass.startedAt < $0.startedAt.addingTimeInterval(Self.retention) }
+            all.append(PeekUse(startedAt: pass.startedAt, ruleIDs: pass.ruleIDs))
+            storage.set(try? JSONEncoder().encode(Self.compacted(all)), forKey: usesKey)
+            // Finished peeks are dropped; the others keep running beside it.
+            var running = activePasses().filter { $0.id != pass.id && pass.startedAt < $0.boundedEnd }
+            running.append(pass)
+            write(running)
+        } else {
+            var all = uses().filter { pass.startedAt < $0.addingTimeInterval(Self.retention) }
+            all.append(pass.startedAt)
+            all = Array(all.sorted().suffix(Self.maximumUses))
+            storage.set(try? JSONEncoder().encode(all), forKey: usesKey)
+            save(pass)
+        }
     }
 
-    func save(_ pass: LocalPass?) {
-        if let pass, let data = try? JSONEncoder().encode(pass) {
+    /// Only the latest use per group (and the latest legacy use) decides when
+    /// a peek comes back, so the list never outgrows the groups.
+    static func compacted(_ uses: [PeekUse]) -> [PeekUse] {
+        var seen = Set<UUID>()
+        var legacySeen = false
+        var kept: [PeekUse] = []
+        for use in uses.sorted(by: { $0.startedAt > $1.startedAt }) {
+            if let ids = use.ruleIDs {
+                let fresh = ids.filter { !seen.contains($0) }
+                guard !fresh.isEmpty else { continue }
+                seen.formUnion(fresh)
+            } else {
+                guard !legacySeen else { continue }
+                legacySeen = true
+            }
+            kept.append(use)
+        }
+        return kept.sorted { $0.startedAt < $1.startedAt }
+    }
+
+    /// Stores `pass`, replacing the stored one with its id (a hall pass:
+    /// replacing the stored one).
+    func save(_ pass: LocalPass) {
+        if kind == .peek {
+            var passes = activePasses().filter { $0.id != pass.id }
+            passes.append(pass)
+            write(passes)
+        } else if let data = try? JSONEncoder().encode(pass) {
             storage.set(data, forKey: activeKey)
-        } else {
+        }
+    }
+
+    func remove(id: UUID) {
+        if kind == .peek {
+            write(activePasses().filter { $0.id != id })
+        } else if active()?.id == id {
             storage.removeObject(forKey: activeKey)
         }
     }
 
-    /// Ends the running one now. The use stays recorded: no refund.
+    /// Ends the running one with `id` (nil: every one) now. The use stays
+    /// recorded: no refund.
     @discardableResult
-    func end() -> LocalPass? {
-        let pass = active()
-        storage.removeObject(forKey: activeKey)
-        return pass
+    func end(id: UUID? = nil) -> LocalPass? {
+        let passes = activePasses().filter { id == nil || $0.id == id }
+        if let id { remove(id: id) } else if kind == .peek { write([]) } else { storage.removeObject(forKey: activeKey) }
+        return passes.first
     }
 
-    /// The one in force now, clearing one that has finished.
+    /// The ones in force now, clearing those that have finished.
+    func currentPasses(at wall: Date, trusted: Date? = nil) -> [LocalPass] {
+        var running: [LocalPass] = []
+        for pass in activePasses() {
+            if pass.isActive(at: wall, trusted: trusted) {
+                running.append(pass)
+            } else if max(wall, trusted ?? wall) >= pass.boundedEnd {
+                // Not yet started at one clock (it was moved back) keeps the
+                // record; anything past its end is finished for good.
+                remove(id: pass.id)
+            }
+        }
+        return running
+    }
+
+    /// The one in force now (a hall pass; the first peek).
     func current(at wall: Date, trusted: Date? = nil) -> LocalPass? {
-        guard let pass = active() else { return nil }
-        if pass.isActive(at: wall, trusted: trusted) { return pass }
-        // Not yet started at one clock (it was moved back) keeps the record;
-        // anything past its end is finished for good.
-        if max(wall, trusted ?? wall) >= pass.boundedEnd { save(nil) }
-        return nil
+        currentPasses(at: wall, trusted: trusted).first
+    }
+
+    private func write(_ passes: [LocalPass]) {
+        storage.set(try? JSONEncoder().encode(passes), forKey: activeKey)
+    }
+
+    private func decodedDates(_ key: String) -> [Date] {
+        storage.data(forKey: key).flatMap { try? JSONDecoder().decode([Date].self, from: $0) } ?? []
+    }
+
+    private func decodedPass(_ key: String) -> LocalPass? {
+        storage.data(forKey: key).flatMap { try? JSONDecoder().decode(LocalPass.self, from: $0) }
     }
 }
 

@@ -513,7 +513,7 @@ enum IOSDiagnosticsReport {
         )
     }
 
-    /// This iPhone's hall pass and peek: a legitimate, local reason for a
+    /// This iPhone's hall pass and peeks: a legitimate, local reason for a
     /// group's shields to be off, and the monitor that restores them.
     static func localPassSection(
         document: CloudPreferencesDocument,
@@ -536,16 +536,20 @@ enum IOSDiagnosticsReport {
                 .map { "\($0.value.perWeek) from \(HoldfastDiagnosticReport.format($0.effectiveAt))" } ?? "none"),
             HoldfastDiagnosticRow("peek length (minutes)", terms.minutes),
             HoldfastDiagnosticRow("hours between peeks", terms.intervalHours),
-            HoldfastDiagnosticRow("next peek available", Peek.availableAt(lastStartedAt: peekLedger.lastStartedAt,
-                intervalHours: terms.intervalHours, now: trusted).map(HoldfastDiagnosticReport.format) ?? "now"),
+            HoldfastDiagnosticRow("peeks used and not yet back", peekLedger.peekUses().filter {
+                Peek.availableAt(lastStartedAt: $0.startedAt, intervalHours: terms.intervalHours, now: trusted) != nil
+            }.map { use in
+                (use.ruleIDs?.map { redactor.identifier($0) }.joined(separator: ", ") ?? "every group (recorded before per-group peeks)")
+                    + " until " + HoldfastDiagnosticReport.format(use.startedAt.addingTimeInterval(TimeInterval(terms.intervalHours) * 3_600))
+            }.joined(separator: "; ")),
             HoldfastDiagnosticRow("pending peek change", peeks.waiting(at: trusted)
                 .map { "\($0.value.minutes) min every \($0.value.intervalHours) h from \(HoldfastDiagnosticReport.format($0.effectiveAt))" } ?? "none")
         ]
         rows.append(HoldfastDiagnosticRow("recorded hall-pass uses (last 7 days)",
             hallLedger.uses().filter { trusted < $0.addingTimeInterval(HallPass.returnInterval) }.count))
-        let passes = [hallLedger.active(), peekLedger.active()].compactMap { $0 }
+        let passes = hallLedger.activePasses() + peekLedger.activePasses()
         let table = HoldfastDiagnosticTable(
-            title: "Running or stored hall pass and peek",
+            title: "Running or stored hall pass and peeks",
             columns: ["kind", "groups", "started", "ends", "active now", "end monitor registered", "restores usage shield"],
             rows: passes.map { pass in
                 [pass.kind.title,
@@ -560,7 +564,7 @@ enum IOSDiagnosticsReport {
         )
         return HoldfastDiagnosticSection(
             title: "Hall pass",
-            explanation: "A running hall pass or peek keeps its groups' time-block and usage shields off on this iPhone only (never a lockdown's). Its own Device Activity monitor restores them at the end with the app closed; \"NO\" there means the end could not be scheduled. Use is counted here, never synced.",
+            explanation: "A running hall pass or peek (one per group; several may run at once) keeps its groups' time-block and usage shields off on this iPhone only (never a lockdown's). Its own Device Activity monitor restores them at the end with the app closed; \"NO\" there means the end could not be scheduled. Use is counted here, never synced.",
             rows: rows,
             tables: [table]
         )

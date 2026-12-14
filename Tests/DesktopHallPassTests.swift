@@ -76,6 +76,43 @@ final class DesktopHallPassTests: XCTestCase {
         XCTAssertTrue(p.blocksDomain("news.com", at: now.addingTimeInterval(60)))
     }
 
+    func testConcurrentPeeksOnTwoRulesEachBoundIndependently() {
+        var social = rule()
+        social.peekStartedAt = now
+        social.peekUntil = now.addingTimeInterval(86_400)
+        var news = rule()
+        news.id = UUID()
+        news.name = "News"
+        news.domains = ["news.example"]
+        news.peekStartedAt = now.addingTimeInterval(10 * 60)
+        news.peekUntil = now.addingTimeInterval(15 * 60)
+        let p = policy([social, news])
+        XCTAssertTrue(p.blocksDomain("news.example", at: now.addingTimeInterval(5 * 60)), "News's peek has not started")
+        XCTAssertFalse(p.blocksDomain("example.com", at: now.addingTimeInterval(5 * 60)))
+        XCTAssertFalse(p.blocksDomain("news.example", at: now.addingTimeInterval(12 * 60)))
+        XCTAssertFalse(p.blocksDomain("example.com", at: now.addingTimeInterval(12 * 60)))
+        XCTAssertTrue(p.blocksDomain("news.example", at: now.addingTimeInterval(15 * 60)), "News ends at its own end")
+        XCTAssertFalse(p.blocksDomain("example.com", at: now.addingTimeInterval(29 * 60)))
+        XCTAssertTrue(p.blocksDomain("example.com", at: now.addingTimeInterval(30 * 60)), "Social capped 30 min from its own start")
+    }
+
+    func testProfilePublishesEachConcurrentPeekOnItsOwnRule() {
+        var social = CloudRulePreference(id: ruleID)
+        social.name = "Social"
+        var news = CloudRulePreference(id: UUID())
+        news.name = "News"
+        let a = LocalPass(kind: .peek, ruleIDs: [social.id], startedAt: now, endsAt: now.addingTimeInterval(480))
+        let b = LocalPass(kind: .peek, ruleIDs: [news.id], startedAt: now.addingTimeInterval(120), endsAt: now.addingTimeInterval(420))
+        let profile = DesktopBlockProfile(cloudRules: [social, news], localPasses: [a, b], now: now.addingTimeInterval(180))
+        XCTAssertEqual(profile.rules[0].peekStartedAt, now)
+        XCTAssertEqual(profile.rules[0].peekUntil, now.addingTimeInterval(480))
+        XCTAssertEqual(profile.rules[1].peekStartedAt, now.addingTimeInterval(120))
+        XCTAssertEqual(profile.rules[1].peekUntil, now.addingTimeInterval(420))
+        let later = DesktopBlockProfile(cloudRules: [social, news], localPasses: [a, b], now: now.addingTimeInterval(450))
+        XCTAssertNil(later.rules[1].peekStartedAt, "A finished peek drops off its rule")
+        XCTAssertEqual(later.rules[0].peekUntil, now.addingTimeInterval(480), "The other keeps running")
+    }
+
     func testProfilePublishesPassesOnlyOnRulesThatAllowThemAndOnlyWhileRunning() {
         var allowed = CloudRulePreference(id: ruleID)
         allowed.name = "Social"

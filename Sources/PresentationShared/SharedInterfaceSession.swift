@@ -592,6 +592,7 @@ final class SharedInterfaceSession: ObservableObject {
             if let verdict = localVerdicts[group.id] {
                 value["hallPassEligible"] = verdictObject(verdict.hallPass)
                 value["peekEligible"] = verdictObject(verdict.peek)
+                if let at = verdict.peekAvailableAt { value["peekAvailableAt"] = iso(at) }
             }
             if onDevice, case .paused = state, let local = localPassUntil(group.id, now: now) {
                 let label = "\(local.kind.title) until \(Self.shortTime(local.until))"
@@ -704,7 +705,7 @@ final class SharedInterfaceSession: ObservableObject {
             "summary": ["headline": summary.headline, "next": summary.nextLine(now: now) ?? NSNull()] as [String: Any],
             "retreatGroups": retreatGroups, "schedule": ["days": scheduleDays(now: now)], "presets": presets]
         result["hallPass"] = hallPassObject(now: now)
-        result["peek"] = peekObject(now: now)
+        result["peek"] = peekObject(now: now, verdicts: localVerdicts)
         let selection = model.deviceRules
         result["deviceRules"] = [
             "deviceName": Self.deviceName,
@@ -1383,25 +1384,43 @@ final class SharedInterfaceSession: ObservableObject {
         return model.isAuthorized
         #endif
     }
+    typealias LocalPassVerdicts = [UUID: (name: String, hallPass: HallPassEligibility.Verdict,
+                                          peek: HallPassEligibility.Verdict, peekAvailableAt: Date?)]
     /// Each Blocking Group's hall-pass and peek verdict. The snapshot shows
     /// these and the commands check against these, so they never disagree.
-    private func localPassVerdicts(now: Date) -> [UUID: (name: String, hallPass: HallPassEligibility.Verdict, peek: HallPassEligibility.Verdict)] {
+    /// A peek's verdict includes the group's own peek: one per group per
+    /// interval, so peeking one group never uses another's.
+    private func localPassVerdicts(now: Date) -> LocalPassVerdicts {
+        let trusted = CloudTrustedTime.now()
         let hallPass = model.runningLocalPass(.hallPass)
-        var result: [UUID: (name: String, hallPass: HallPassEligibility.Verdict, peek: HallPassEligibility.Verdict)] = [:]
+        let peeks = model.runningLocalPasses(.peek)
+        let uses = model.localPassLedger(.peek).peekUses()
+        let interval = model.peekSettings.effective(at: trusted).intervalHours
+        let storageProblem = model.localPassStorageProblem
+        var result: LocalPassVerdicts = [:]
         for group in model.baseline.blockingGroups {
             let hall = HallPassEligibility.evaluate(
                 isOnDevice: model.deviceRules.enforces(group.id), isEnabled: group.isEnabled,
                 lockdownUntil: model.lockdownExpirations[group.id], retreatName: runningRetreatName(holding: group.id),
                 allowsHallPasses: model.allowsLocalPasses(for: group.id), deviceName: Self.deviceName, now: now)
+            let availableAt = Peek.availableAt(for: group.id, uses: uses, intervalHours: interval, now: trusted)
             var peek = hall
             if hall.ok {
+                let running = peeks.first { $0.ruleIDs.contains(group.id) }
                 if hallPass?.ruleIDs.contains(group.id) == true {
                     peek = .init(ok: false, reason: "Already paused by the hall pass.")
+                } else if let running {
+                    peek = .init(ok: false, reason: "A peek is running until \(Self.shortTime(running.boundedEnd)).")
                 } else if !enforcementOn || !groupState(group, now: now).isBlocking {
                     peek = .init(ok: false, reason: "Not blocking right now.")
+                } else if let reason = Peek.unavailableReason(for: group.id, availableAt: availableAt, active: peeks,
+                                                             now: trusted, format: Self.shortTime) {
+                    peek = .init(ok: false, reason: reason)
+                } else if let storageProblem {
+                    peek = .init(ok: false, reason: storageProblem)
                 }
             }
-            result[group.id] = (group.name, hall, peek)
+            result[group.id] = (group.name, hall, peek, model.deviceRules.enforces(group.id) ? availableAt : nil)
         }
         return result
     }
@@ -1427,26 +1446,30 @@ final class SharedInterfaceSession: ObservableObject {
         }
         return value
     }
-    private func peekObject(now: Date) -> [String: Any] {
+    /// This device's peeks: the settings, how many groups can peek now, when
+    /// the next group's peek comes back, and every running peek (one group
+    /// each).
+    private func peekObject(now: Date, verdicts: LocalPassVerdicts) -> [String: Any] {
         let trusted = CloudTrustedTime.now()
         let settings = model.peekSettings
         let terms = settings.effective(at: trusted)
-        let active = model.runningLocalPass(.peek)
-        let next = Peek.availableAt(lastStartedAt: model.localPassLedger(.peek).lastStartedAt,
-                                    intervalHours: terms.intervalHours, now: trusted)
-        var value: [String: Any] = ["minutes": terms.minutes, "intervalHours": terms.intervalHours]
-        if let next { value["availableAt"] = iso(next) }
-        if let reason = model.localPassStorageProblem
-            ?? Peek.unavailableReason(availableAt: next, active: active, now: now, format: Self.shortTime) {
-            value["unavailableReason"] = reason
-        }
+        var value: [String: Any] = ["minutes": terms.minutes, "intervalHours": terms.intervalHours,
+                                    "availableCount": verdicts.values.filter { $0.peek.ok }.count]
+        let comingBack = verdicts.values.filter { $0.hallPass.ok }.compactMap { $0.peekAvailableAt }
+        if let next = comingBack.min() { value["nextAvailableAt"] = iso(next) }
+        if let reason = model.localPassStorageProblem { value["unavailableReason"] = reason }
         if let waiting = settings.waiting(at: trusted) {
             value["pending"] = ["minutes": waiting.value.minutes, "intervalHours": waiting.value.intervalHours,
                                 "effectiveAt": iso(waiting.effectiveAt)] as [String: Any]
         }
-        if let active {
-            value["active"] = ["groupIDs": active.ruleIDs.map(\.uuidString), "startedAt": iso(active.startedAt),
-                               "endsAt": iso(active.boundedEnd)] as [String: Any]
+        let running = model.runningLocalPasses(.peek).flatMap { pass in
+            pass.ruleIDs.map { (groupID: $0, pass: pass) }
+        }.sorted { $0.pass.boundedEnd < $1.pass.boundedEnd }
+        if !running.isEmpty {
+            value["activePeeks"] = running.map {
+                ["groupID": $0.groupID.uuidString, "startedAt": iso($0.pass.startedAt),
+                 "endsAt": iso($0.pass.boundedEnd)] as [String: Any]
+            }
         }
         return value
     }
@@ -1504,9 +1527,10 @@ final class SharedInterfaceSession: ObservableObject {
             let verdicts = localPassVerdicts(now: now)
             let pass: LocalPass
             do {
+                // One group per peek, from that group's own allowance.
                 pass = try Peek.validate(
-                    groupIDs: try requestedGroupIDs(c), terms: model.peekSettings.effective(at: trusted),
-                    lastStartedAt: model.localPassLedger(.peek).lastStartedAt, active: model.runningLocalPass(.peek),
+                    groupID: try Peek.requestedGroupID(c), terms: model.peekSettings.effective(at: trusted),
+                    uses: model.localPassLedger(.peek).peekUses(), active: model.runningLocalPasses(.peek),
                     candidates: verdicts.map { .init(id: $0.key, name: $0.value.name, verdict: $0.value.peek) },
                     startedAt: trusted, format: Self.shortTime)
             } catch let refusal as HallPassRequest.Refusal { throw SharedInterfaceError(refusal.message) }

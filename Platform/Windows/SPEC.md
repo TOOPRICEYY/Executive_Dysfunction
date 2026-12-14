@@ -73,10 +73,18 @@ bypass history is trimmed oldest-first to about 1 MiB.
   eligible groups (enabled, `hallPassAllowed` not false), 30/60/120/240/480
   minutes and an explanation of 20–1000 code points after trimming. One runs
   at a time, never longer than 8 hours from its start; `endHallPass` ends it
-  without a refund. Peeks: one per `peekIntervalHours` (default 8, 1–24),
-  `peekMinutes` long (default 8, 1–30, never more than 30), only for groups
-  that are blocking now and not under the hall pass; no passage, no
-  explanation, no early end. Lowering the weekly count, shorter peeks and
+  without a refund. Peeks: one per blocking group per `peekIntervalHours`
+  (default 8, 1–24) on this device; a group's peek is available again the
+  interval in force now after that group's last peek started, and peeking one
+  group never uses another's. `usePeek` names one `groupID` (an older
+  `groupIDs` list is accepted only with exactly one group). Each peek is
+  `peekMinutes` long (default 8, 1–30, never more than 30 from its start),
+  only for a group that is blocking now and not under the hall pass; several
+  groups may be peeked at once, each with its own end; no passage, no
+  explanation, no early end, no extension. Stored as `peekUses` (group ID to
+  last start) and `peekActives`; an older shared `peekLastStartedAt` still
+  counts against every group until it ages out, and an older `peekActive`
+  becomes one running peek per group it named, each counted as used. Lowering the weekly count, shorter peeks and
   longer gaps apply at once; anything looser applies 7 days later and can be
   cancelled. Turning `hallPassAllowed` back on is a loosening. Neither touches
   temporary-access pauses, budget or backoff, and all of it stays in the local

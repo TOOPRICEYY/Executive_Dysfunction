@@ -28,21 +28,25 @@ async function host(page: Page, state: Snapshot) {
         const s = w.state;
         const bump = () => (s.revision = `r${w.commands.length}`);
         if (c.type === "usePeek") {
+          // One group per peek, from that group's own peek.
           const now = Date.now();
           const endsAt = new Date(now + s.peek.minutes * 60_000).toISOString();
-          s.peek.active = {
-            groupIDs: c.groupIDs,
-            startedAt: new Date(now).toISOString(),
-            endsAt,
-          };
-          s.peek.availableAt = new Date(
+          const back = new Date(
             now + s.peek.intervalHours * 3_600_000,
           ).toISOString();
-          s.peek.unavailableReason = "A peek is running on this device.";
-          for (const g of s.groups) {
-            delete g.peekEligible;
-            if (c.groupIDs.includes(g.id)) {
+          s.peek.activePeeks = [
+            ...(s.peek.activePeeks ?? []),
+            {
+              groupID: c.groupID,
+              startedAt: new Date(now).toISOString(),
+              endsAt,
+            },
+          ];
+          for (const g of s.groups)
+            if (g.id === c.groupID) {
               g.peekUntil = endsAt;
+              g.peekAvailableAt = back;
+              g.peekEligible = { ok: false, reason: "A peek is running." };
               g.status = "suspended";
               g.now = {
                 state: "paused",
@@ -50,7 +54,13 @@ async function host(page: Page, state: Snapshot) {
                 headline: "Paused",
               };
             }
-          }
+          s.peek.availableCount = s.groups.filter(
+            (g: any) => g.peekEligible?.ok,
+          ).length;
+          s.peek.nextAvailableAt = s.groups
+            .map((g: any) => g.peekAvailableAt)
+            .filter(Boolean)
+            .sort()[0];
           bump();
         }
         if (c.type === "setPeekSettings") {
@@ -149,41 +159,49 @@ function peekState(): Snapshot {
     durations: [30, 60, 120, 240, 480],
     minimumReason: 20,
   };
-  s.peek = { minutes: 8, intervalHours: 8 };
+  s.peek = { minutes: 8, intervalHours: 8, availableCount: 2 };
   return s;
 }
-/** A peek running on Social (6 minutes left) and a hall pass on News. */
+/**
+ * Peeks running on Social (6 minutes left) and News (3 minutes left), each
+ * from its own peek, and a hall pass on Video.
+ */
 function activeState(): Snapshot {
   const s = peekState();
-  const peekEnds = later(6);
+  const socialEnds = later(6);
+  const newsEnds = later(3);
   const passEnds = later(90);
   const social = s.groups.find((g) => g.id === "social")!;
   const news = s.groups.find((g) => g.id === "news")!;
-  social.peekUntil = peekEnds;
-  social.status = "suspended";
-  social.now = { state: "paused", changesAt: peekEnds, headline: "Paused" };
-  social.peekEligible = { ok: false, reason: "Already peeking" };
-  news.hallPassUntil = passEnds;
-  news.status = "suspended";
-  news.now = { state: "paused", changesAt: passEnds, headline: "Paused" };
-  news.peekEligible = { ok: false, reason: "Already on a hall pass" };
+  const video = s.groups.find((g) => g.id === "video")!;
+  for (const [g, ends] of [
+    [social, socialEnds],
+    [news, newsEnds],
+  ] as const) {
+    g.peekUntil = ends;
+    g.status = "suspended";
+    g.now = { state: "paused", changesAt: ends, headline: "Paused" };
+    g.peekEligible = { ok: false, reason: "A peek is running." };
+    g.peekAvailableAt = later(8 * 60 - 5);
+  }
+  video.hallPassUntil = passEnds;
+  video.peekEligible = { ok: false, reason: "Already paused by the hall pass." };
   s.peek = {
     minutes: 8,
     intervalHours: 8,
-    availableAt: later(8 * 60 - 2),
-    unavailableReason: "A peek is running on this device.",
-    active: {
-      groupIDs: ["social"],
-      startedAt: later(-2),
-      endsAt: peekEnds,
-    },
+    availableCount: 0,
+    nextAvailableAt: later(8 * 60 - 5),
+    activePeeks: [
+      { groupID: "news", startedAt: later(-5), endsAt: newsEnds },
+      { groupID: "social", startedAt: later(-2), endsAt: socialEnds },
+    ],
   };
   s.hallPass = {
     ...s.hallPass!,
     left: 1,
     unavailableReason: "A hall pass is already running on this device.",
     active: {
-      groupIDs: ["news"],
+      groupIDs: ["video"],
       startedAt: later(-30),
       endsAt: passEnds,
       reason: "Reading the long article for the book club",
@@ -192,7 +210,7 @@ function activeState(): Snapshot {
   return s;
 }
 
-test("a row's Peek button starts a peek for that group in one tap", async ({
+test("each row's Peek button peeks at that group alone, and the others keep theirs", async ({
   page,
 }) => {
   await host(page, peekState());
@@ -201,108 +219,132 @@ test("a row's Peek button starts a peek for that group in one tap", async ({
   await expect(
     page.getByRole("button", { name: "Peek at Video for 8 minutes" }),
   ).toHaveCount(0);
-  const button = page.getByRole("button", {
+  const social = page.getByRole("button", {
     name: "Peek at Social feeds for 8 minutes",
   });
-  await expect(button).toHaveText("Peek");
+  const news = page.getByRole("button", {
+    name: "Peek at News & opinion for 8 minutes",
+  });
+  await expect(social).toHaveText("Peek");
+  await expect(news).toHaveText("Peek");
   // It sits beside the temporary-access button.
   await expect(
     page
       .locator('[data-group-access="social"]')
       .getByRole("button", { name: "Temporary access for Social feeds" }),
   ).toBeVisible();
-  await button.click();
+  await social.click();
   expect(await sent(page, "usePeek")).toEqual([
-    { type: "usePeek", revision: "preview-1", groupIDs: ["social"] },
+    { type: "usePeek", revision: "preview-1", groupID: "social" },
   ]);
   await expect(page.locator("[data-peek-active]")).toContainText(
     "Peek · Social feeds · 8 min left",
   );
-  // No row offers another peek while one runs.
+  // Social's peek is used; News still has its own.
+  await expect(social).toHaveCount(0);
+  await expect(news).toBeVisible();
+  await expect(page.locator("[data-peek-summary]")).toHaveText(
+    "1 peek available",
+  );
+  await news.click();
+  expect((await sent(page, "usePeek"))[1]).toEqual(
+    expect.objectContaining({ type: "usePeek", groupID: "news" }),
+  );
+  await expect(page.locator("[data-peek-countdown]")).toHaveText(
+    /^Peeks · (News & opinion 8 min, Social feeds 8 min|Social feeds 8 min, News & opinion 8 min)$/,
+  );
   await expect(page.locator(".peek-button")).toHaveCount(0);
+  await expect(page.locator("[data-peek-summary]")).toHaveText(
+    /^Next peek (at|tomorrow) /,
+  );
 });
 
-test("the header says a peek is available, and the chooser peeks at chosen groups", async ({
+test("the header sums up the peeks and opens a chooser with each group's state", async ({
   page,
 }) => {
   await host(page, peekState());
   await page.goto("/");
   const action = page.locator("[data-peek-action]");
-  await expect(action.getByRole("button")).toHaveText("Peek · 8 min");
-  await expect(action.locator("[data-peek-available]")).toHaveText(
-    "Peek available",
+  await expect(action.getByRole("button")).toHaveText("2 peeks available");
+  await expect(action.locator("[data-peek-terms]")).toHaveText(
+    "8 min each · one per group every 8 h",
   );
   await action.getByRole("button").click();
-  const dialog = page.getByRole("dialog", { name: "Peek" });
-  // Only blocking groups the host allows, blocking-first order.
-  const names = await dialog
-    .locator("[data-peek-group] > span")
-    .evaluateAll((spans) => spans.map((s) => s.firstChild?.textContent));
-  expect(names).toEqual(["Social feeds", "News & opinion"]);
-  const confirm = dialog.getByRole("button", { name: "Peek for 8 min" });
-  await expect(confirm).toBeDisabled();
-  await dialog.getByRole("checkbox", { name: /^News & opinion/ }).check();
-  await dialog.getByRole("checkbox", { name: /^Social feeds/ }).check();
-  await expect(dialog.locator("[data-peek-summary]")).toHaveText(
-    /^Social feeds and News & opinion stop blocking on this iPhone until .*, then blocking comes back on its own\. Your next peek is 8 hours after this one starts\.$/,
+  const dialog = page.getByRole("dialog", { name: "Peeks" });
+  await expect(dialog.locator("[data-peek-rule]")).toHaveText(
+    "Each group has its own peek: 8 minutes, once every 8 hours. Peeking one group never uses another's.",
   );
+  // Every group with its own state, peekable ones first; no multi-select.
+  const rows = dialog.locator("[data-peek-group]");
+  expect(
+    await rows.evaluateAll((els) =>
+      els.map((e) => [
+        e.querySelector("strong")!.textContent,
+        e.getAttribute("data-peek-state"),
+        e.querySelector("small")!.textContent,
+      ]),
+    ),
+  ).toEqual([
+    ["Social feeds", "available", "Peek available"],
+    ["News & opinion", "available", "Peek available"],
+    ["Video", "unavailable", "Not blocking right now"],
+  ]);
+  await expect(dialog.getByRole("checkbox")).toHaveCount(0);
   expect(await noHorizontalOverflow(page)).toBe(true);
-  await confirm.click();
+  await dialog
+    .getByRole("button", { name: "Peek at News & opinion for 8 minutes" })
+    .click();
   await expect(dialog).toHaveCount(0);
   expect(await sent(page, "usePeek")).toEqual([
-    {
-      type: "usePeek",
-      revision: "preview-1",
-      groupIDs: ["social", "news"],
-    },
+    { type: "usePeek", revision: "preview-1", groupID: "news" },
   ]);
-  await expect(page.locator("[data-peek-active]")).toContainText(
-    "Peek · Social feeds, News & opinion · 8 min left",
-  );
-  // The header now says when the next one is, with the host's reason.
-  await expect(action.getByRole("button")).toBeDisabled();
-  await expect(action.locator("[data-peek-next]")).toHaveText(
-    /^Next peek (at|tomorrow) /,
-  );
-  await expect(action.locator("[data-peek-unavailable]")).toHaveText(
-    "A peek is running on this device.",
-  );
+  await expect(action.getByRole("button")).toHaveText("1 peek available");
+  // Reopened, News says it is peeking and Social still has its peek.
+  await action.getByRole("button").click();
+  await expect(
+    dialog.locator('[data-peek-group="news"] small'),
+  ).toHaveText("Peeking · 8 min left");
+  await expect(
+    dialog.locator('[data-peek-group="social"]'),
+  ).toHaveAttribute("data-peek-state", "available");
+  await dialog.getByRole("button", { name: "Done" }).click();
+  await expect(dialog).toHaveCount(0);
 });
 
-test("a running peek counts down with no end or extend button, beside a running hall pass", async ({
+test("several running peeks count down together, with no end or extend button, beside a hall pass", async ({
   page,
 }) => {
   await page.clock.install();
   await host(page, activeState());
   await page.goto("/");
   const banner = page.locator("[data-peek-active]");
-  await expect(banner).toContainText("Peek · Social feeds · 6 min left");
-  await expect(banner.getByRole("button")).toHaveCount(0);
-  // Both banners show.
-  await expect(page.locator("[data-hall-pass-active]")).toContainText(
-    "Hall pass · News & opinion · until",
+  await expect(banner.locator("[data-peek-countdown]")).toHaveText(
+    "Peeks · Social feeds 6 min, News & opinion 3 min",
   );
-  // It ticks on its own.
+  await expect(banner).toContainText(/Each ends on its own, the last at /);
+  await expect(banner.getByRole("button")).toHaveCount(0);
+  await expect(page.locator("[data-hall-pass-active]")).toContainText(
+    "Hall pass · Video · until",
+  );
+  // It ticks on its own, and News drops off when its peek ends.
   await page.clock.runFor(61_000);
-  await expect(banner).toContainText("Peek · Social feeds · 5 min left");
+  await expect(banner.locator("[data-peek-countdown]")).toHaveText(
+    "Peeks · Social feeds 5 min, News & opinion 2 min",
+  );
+  await page.clock.runFor(2 * 60_000);
+  await expect(banner.locator("[data-peek-countdown]")).toHaveText(
+    "Peek · Social feeds · 3 min left",
+  );
   // Rows say what is pausing them, and never offer to cancel it.
-  await expect(
-    page
-      .getByRole("button", { name: "Edit Social feeds" })
-      .locator(".row-headline"),
-  ).toHaveText(/^Peek until /);
-  await expect(
-    page
-      .getByRole("button", { name: "Edit News & opinion" })
-      .locator(".row-headline"),
-  ).toHaveText(/^Hall pass until /);
+  for (const name of ["Social feeds", "News & opinion"])
+    await expect(
+      page.getByRole("button", { name: `Edit ${name}` }).locator(".row-headline"),
+    ).toHaveText(/^Peek until /);
   await expect(
     page.getByRole("button", { name: "Resume blocking" }),
   ).toHaveCount(0);
   await expect(page.locator('[data-group-access="social"]')).toHaveCount(0);
-  await expect(
-    page.locator("[data-peek-action]").locator("[data-peek-next]"),
-  ).toHaveText(/^Next peek /);
+  await expect(page.locator("[data-peek-summary]")).toHaveText(/^Next peek /);
 });
 
 test("settings: peek length and gap, a delayed loosening that can be cancelled", async ({
@@ -330,7 +372,7 @@ test("settings: peek length and gap, a delayed loosening that can be cancelled",
     );
   expect(order).toEqual(["hall", "peek"]);
   const length = section.getByRole("combobox", { name: "Peek length" });
-  const gap = section.getByRole("combobox", { name: "Time between peeks" });
+  const gap = section.getByRole("combobox", { name: "Time between a group's peeks" });
   await expect(length).toHaveValue("8");
   await expect(gap).toHaveValue("8");
   for (const control of [length, gap])
@@ -349,7 +391,7 @@ test("settings: peek length and gap, a delayed loosening that can be cancelled",
     /^Changes to 10 min every 8 h (on|at|tomorrow) /,
   );
   await expect(section.locator("[data-peek-now]")).toContainText(
-    "8 min every 8 h now",
+    "8 min per group every 8 h now",
   );
   // The second control sends both values, starting from the waiting change.
   await gap.selectOption("6");
@@ -367,7 +409,7 @@ test("settings: peek length and gap, a delayed loosening that can be cancelled",
   // Tightening applies at once.
   await length.selectOption("5");
   await expect(section.locator("[data-peek-now]")).toContainText(
-    "5 min every 8 h now",
+    "5 min per group every 8 h now",
   );
   expect(await noHorizontalOverflow(page)).toBe(true);
 });
@@ -427,7 +469,7 @@ test("nothing about peeks shows without the capability", async ({ page }) => {
   await expect(page.locator(".peek-button")).toHaveCount(0);
 });
 
-test("at 390px rows, header and banners fit without scrolling sideways", async ({
+test("at 390px rows, header, chooser and banners fit without scrolling sideways", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -448,13 +490,21 @@ test("at 390px rows, header and banners fit without scrolling sideways", async (
     expect(box.height).toBeGreaterThanOrEqual(44);
     expect(box.x + box.width).toBeLessThanOrEqual(rowBox.x + rowBox.width);
   }
-  expect(
-    (await page
-      .locator("[data-peek-action]")
-      .getByRole("button")
-      .boundingBox())!.height,
-  ).toBeGreaterThanOrEqual(44);
-  await peek.click();
-  await expect(page.locator("[data-peek-active]")).toBeVisible();
+  const header = page.locator("[data-peek-action]").getByRole("button");
+  expect((await header.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await header.click();
+  const dialog = page.getByRole("dialog", { name: "Peeks" });
+  await expect(dialog.locator("[data-peek-group]")).toHaveCount(3);
+  for (const button of await dialog.locator(".peek-button").all())
+    expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
   expect(await noHorizontalOverflow(page)).toBe(true);
+  await dialog.getByRole("button", { name: "Done" }).click();
+  await peek.click();
+  await page
+    .getByRole("button", { name: /^Peek at News & opinion/ })
+    .click();
+  await expect(page.locator("[data-peek-countdown]")).toHaveText(/^Peeks · /);
+  expect(await noHorizontalOverflow(page)).toBe(true);
+  const banner = (await page.locator("[data-peek-active]").boundingBox())!;
+  expect(banner.x + banner.width).toBeLessThanOrEqual(390);
 });
