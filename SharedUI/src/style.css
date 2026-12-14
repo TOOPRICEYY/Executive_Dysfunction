@@ -205,6 +205,15 @@
     height: 44px;
     overflow: hidden;
   }
+  /* On WebKitGTK (CI's phone WebKit) a menulist's longest option counts as
+     scrollable overflow of every ancestor even though the select's own box
+     fits, so "Everything except the apps and websites below" made the group
+     editor scroll sideways at 390px. Layout containment turns that into ink
+     overflow, which scrolls nothing and clips nothing (focus rings stay). */
+  select,
+  label:has(> select) {
+    contain: layout;
+  }
   input[type="checkbox"],
   input[type="radio"] {
     width: 18px;
