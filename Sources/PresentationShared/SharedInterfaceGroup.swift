@@ -137,9 +137,7 @@ struct SharedInterfaceGroup: Codable {
             }
         }
         // Classification updates metadata without undoing a category deselection.
-        // A website is enforced only while its category is on. Adding one turns
-        // its category on, exactly as the native editors' add does, so a site
-        // typed here is never silently left out on iPhone.
+        // Enable the category of each new website so the iPhone enforces it.
         for added in targets.domains where !known.contains(added.domain) {
             targets.websiteCategories.insert(added.category)
         }

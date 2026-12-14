@@ -1,12 +1,13 @@
+import Combine
 import CryptoKit
 import Foundation
-import SwiftUI
 #if os(macOS)
 import AppKit
 import UniformTypeIdentifiers
 typealias SharedInterfaceNativeModel = MacAppModel
 #else
 import FamilyControls
+import UIKit
 typealias SharedInterfaceNativeModel = AppModel
 #endif
 
@@ -15,8 +16,6 @@ typealias SharedInterfaceNativeModel = AppModel
 @MainActor
 final class SharedInterfaceSession: ObservableObject {
     let model: SharedInterfaceNativeModel
-    /// Native controls remain available if the shared interface fails to load.
-    @Published var showAdvancedControls = false
     /// Files the host offers through the system share sheet (iPhone diagnostics export).
     @Published var sharing: [URL]?
     private var generation = 0
@@ -107,7 +106,7 @@ final class SharedInterfaceSession: ObservableObject {
     }
     private func pause(_ id: UUID) -> Date? {
         #if os(macOS)
-        // Same source as the native dashboard: local pauses plus the filter's own report.
+        // Include local pauses and the filter's own report.
         return model.temporaryAllowanceExpirations[id] ?? model.temporaryPause(for: id)?.expiresAt
         #else
         return model.activeTimeAllowance(for: id)?.expiresAt
@@ -342,8 +341,8 @@ final class SharedInterfaceSession: ObservableObject {
         default: return ["phase": "idle"]
         }
     }
-    /// Concrete blocked intervals for the next seven local days, using the same
-    /// calendar rules as the native lanes (retreat runs, lockdowns, DST).
+    /// Blocked intervals for the next seven local days, including retreats,
+    /// lockdowns and daylight saving transitions.
     private func scheduleDays(now: Date) -> [[String: Any]] {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: now)
@@ -757,8 +756,7 @@ final class SharedInterfaceSession: ObservableObject {
             || (retreat.state == .active && retreat.isActive(at: now))
     }
     #if os(iOS)
-    /// The block screen's request, if a group it names still allows extra time;
-    /// the same filter the native sheet applied before showing it.
+    /// Show the block screen's request only if a named group still allows extra time.
     private func pendingAccessRequest(now: Date) -> PendingTemporaryAccessRequest? {
         guard let request = ShieldTemporaryAccessCoordinator.loadPendingRequest(now: now) else { return nil }
         let allowed = Set(model.rules.lazy.filter { $0.isEnabled && $0.lockdownPolicy.allowsTimeExtensions }.map(\.id))
@@ -768,9 +766,8 @@ final class SharedInterfaceSession: ObservableObject {
     private static func retreatPolicy(_ retreat: CloudRetreat) -> CloudRuleLockdownPreference {
         retreat.currentVersion?.modificationPolicy ?? retreat.modificationPolicy
     }
-    /// The groups a retreat can be built from, exactly as the native editors
-    /// offer them: its own copies first, so saving keeps them rather than
-    /// re-copying the Blocking Group, then groups it does not hold yet.
+    /// Offer the retreat's saved copies first so editing preserves their versions,
+    /// followed by any groups the retreat does not hold yet.
     private func retreatChoices(_ retreat: CloudRetreat?) -> [CloudBlockingGroup] {
         guard let retreat else { return model.baseline.blockingGroups }
         let historical = retreat.currentVersion?.blockingGroups ?? []
@@ -810,7 +807,6 @@ final class SharedInterfaceSession: ObservableObject {
         }
         let start = SharedInterfaceInstant.keepingStored(sentStart, stored: existing?.plannedStart)
         let end = SharedInterfaceInstant.keepingStored(sentEnd, stored: existing?.plannedEnd)
-        // Starting is offered for a new retreat or a draft, as in the native editors.
         if startNow {
             guard existing == nil || existing?.state == .draft else {
                 throw SharedInterfaceError(existing?.state == .active ? "This retreat is already running." : "This retreat is already scheduled.")

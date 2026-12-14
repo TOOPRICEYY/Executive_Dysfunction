@@ -8,7 +8,6 @@ struct HoldfastApp: App {
     var body: some Scene {
         WindowGroup {
             SharedInterfaceScreen(model: model)
-                .environmentObject(model)
                 .onReceive(NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification)) { _ in
                     model.syncICloudPreferences()
                     model.refreshSharedTemporaryAccess()

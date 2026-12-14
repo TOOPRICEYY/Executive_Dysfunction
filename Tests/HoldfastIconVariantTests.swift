@@ -16,7 +16,7 @@ final class HoldfastIconVariantTests: XCTestCase {
     func testUnknownValuesFallBackToLightThemeDefault() {
         XCTAssertEqual(
             HoldfastIconVariant.assetName(theme: "system", highlight: "unknown"),
-            "HoldfastIconLightThemeDefault"
+            "AppIcon"
         )
     }
 }
@@ -27,7 +27,7 @@ extension HoldfastIconVariantTests {
     /// alternate and make iOS report an icon change on every fresh install.
     func testDefaultAppearanceResolvesToThePrimaryIcon() {
         XCTAssertTrue(HoldfastIconVariant.isPrimary(theme: "light", highlight: "themeDefault"))
-        XCTAssertEqual(HoldfastIconVariant.primaryAssetName, "HoldfastIconLightThemeDefault")
+        XCTAssertEqual(HoldfastIconVariant.primaryAssetName, "AppIcon")
     }
 
     func testNonDefaultAppearancesRequireAnAlternateIcon() {
@@ -41,8 +41,9 @@ extension HoldfastIconVariantTests {
         XCTAssertTrue(HoldfastIconVariant.isPrimary(theme: "light", highlight: "notAColor"))
     }
 
-    func testEveryGeneratedVariantIsNamedInTheAllAssetNamesList() {
-        XCTAssertTrue(HoldfastIconVariant.allAssetNames.contains(HoldfastIconVariant.primaryAssetName))
-        XCTAssertEqual(HoldfastIconVariant.allAssetNames.count, 14)
+    func testOnlyOneAppearanceUsesThePrimaryIcon() {
+        let alternates = HoldfastIconVariant.allAssetNames.filter { $0 != "AppIcon" }
+        XCTAssertEqual(alternates.count, 13)
+        XCTAssertTrue(alternates.allSatisfy { $0.hasPrefix("HoldfastIcon") })
     }
 }
