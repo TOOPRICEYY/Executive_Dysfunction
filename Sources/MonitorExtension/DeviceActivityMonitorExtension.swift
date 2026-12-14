@@ -51,8 +51,11 @@ final class DeviceActivityMonitorExtension: DeviceActivityMonitor {
         guard let descriptor = MonitorDescriptor.parse(activity) else { return }
         switch descriptor {
         case let .lockdown(sessionID):
-            // Delayed callbacks from stopMonitoring — or an early end caused by
-            // advancing the wall clock — must not release an active commitment.
+            // A segment's end (a lockdown longer than a week is a chain of
+            // them), a delayed callback from stopMonitoring or an early end
+            // caused by advancing the wall clock must not release an active
+            // commitment: re-apply it and register the next segment. Only
+            // trusted time past the exact end lifts the shields.
             let now = trustedNow()
             if let session = SharedConfiguration.loadTimedLockdowns().first(where: { $0.id == sessionID }) {
                 session.reconcile(at: now)
@@ -106,19 +109,14 @@ final class DeviceActivityMonitorExtension: DeviceActivityMonitor {
         return ClockTamperGuard.shared.conservativeNow()
     }
 
+    /// Continue the session's monitor chain under the same name, so it keeps
+    /// its single slot. If Screen Time refuses, the shields stay applied
+    /// (fail closed) and the app registers the segment when it next opens.
     private func rescheduleLockdownMonitor(_ session: TimedLockdownSession, trustedNow: Date) {
-        let wallNow = Date()
-        let remaining = max(15 * 60, session.endsAt.timeIntervalSince(trustedNow))
-        let calendar = Calendar.current
-        let components: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
-        let schedule = DeviceActivitySchedule(
-            intervalStart: calendar.dateComponents(components, from: wallNow),
-            intervalEnd: calendar.dateComponents(components, from: wallNow.addingTimeInterval(remaining)),
-            repeats: false
-        )
+        guard let segment = session.monitorChain.continuationSegment(wallNow: Date(), trustedNow: trustedNow) else { return }
         try? DeviceActivityCenter().startMonitoring(
             MonitorDescriptor.lockdown(sessionID: session.id).activityName,
-            during: schedule
+            during: RuleScheduler.lockdownSchedule(segment)
         )
     }
 

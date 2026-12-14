@@ -26,9 +26,16 @@ struct RuleScheduler {
         sessions.append(session)
         try SharedConfiguration.saveTimedLockdowns(sessions)
         do {
+            // A lockdown longer than Screen Time's one-week limit registers
+            // its first segment; the monitor extension chains the rest.
+            guard let segment = session.monitorChain.registrationSegment(at: session.startedAt) else {
+                throw NSError(domain: "Holdfast.Lockdown", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: "This lockdown has already ended."
+                ])
+            }
             try center.startMonitoring(
                 MonitorDescriptor.lockdown(sessionID: session.id).activityName,
-                during: lockdownSchedule(session)
+                during: Self.lockdownSchedule(segment)
             )
             session.reconcile(at: session.startedAt)
         } catch {
@@ -51,10 +58,12 @@ struct RuleScheduler {
         session.clear()
     }
 
-    private func lockdownSchedule(_ session: TimedLockdownSession) -> DeviceActivitySchedule {
+    /// One non-repeating segment of a lockdown's monitor chain, in absolute
+    /// components. Also used by the monitor extension to continue the chain.
+    static func lockdownSchedule(_ segment: DateInterval) -> DeviceActivitySchedule {
         DeviceActivitySchedule(
-            intervalStart: Self.absoluteComponents(session.monitoringInterval.start),
-            intervalEnd: Self.absoluteComponents(session.monitoringInterval.end),
+            intervalStart: absoluteComponents(segment.start),
+            intervalEnd: absoluteComponents(segment.end),
             repeats: false
         )
     }
@@ -82,6 +91,8 @@ struct RuleScheduler {
             allowance.isActive(at: now) && enabledIDs.contains(allowance.ruleID)
         }.count
         return windowCount + (enabled.contains(where: \.usageLimitEnabled) ? 1 : 0) + allowanceCount
+            // One monitor per running lockdown, however long: a chained
+            // lockdown reuses its one name for every segment.
             + SharedConfiguration.loadTimedLockdowns().filter { $0.isActive(at: now) }.count
             + SharedConfiguration.runningLocalPasses(at: now).count
     }
@@ -118,16 +129,29 @@ struct RuleScheduler {
                             throw NSError(domain: "Holdfast.Lockdown", code: 2, userInfo: [NSLocalizedDescriptionKey:
                                 "A shared lockdown exceeds this device's Screen Time store budget. Existing monitored lockdowns remain active."])
                         }
-                        try center.startMonitoring(name, during: lockdownSchedule(session))
+                        // A missing segment (a broken chain, or a session
+                        // that arrived by sync) is registered from now. A
+                        // registered one is left alone: never shortened.
+                        guard let segment = session.monitorChain.registrationSegment(at: lockdownNow) else { continue }
+                        try center.startMonitoring(name, during: Self.lockdownSchedule(segment))
                         admittedSessions.append(session)
                     }
                     preserved.insert(name)
                     session.reconcile(at: lockdownNow)
                 } catch {
-                    // An unmonitored shield must not trap the device past its
-                    // promised end. Keep the persisted intent for a later retry.
-                    session.clear()
-                    errors.append("Lockdown could not be restored: \(error.localizedDescription)")
+                    // Fail closed: a lockdown already shielding this device
+                    // keeps its shields until trusted time passes its end
+                    // (this reconciliation clears it then, or the next one
+                    // registers the missing segment). One never admitted here
+                    // applies nothing. Keep the persisted intent for a retry.
+                    switch LockdownMonitorChain.onRegistrationFailure(shieldsApplied: session.hasAppliedShields) {
+                    case .keepShields:
+                        session.reconcile(at: lockdownNow)
+                        errors.append("Lockdown stays in force, but Screen Time could not schedule its next check: \(error.localizedDescription)")
+                    case .applyNothing:
+                        session.clear()
+                        errors.append("Lockdown could not be restored: \(error.localizedDescription)")
+                    }
                 }
             } else {
                 session.clear()
