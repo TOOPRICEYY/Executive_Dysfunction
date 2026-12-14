@@ -24,6 +24,23 @@ struct TimedLockdownSession: Codable, Equatable, Identifiable {
         return config
     }
 
+    /// One correctly typed passage toward ending this session early, under
+    /// its saved exit lock whichever device started it. Returns the request
+    /// to keep and whether the session may be released now: a wait or a
+    /// checkpoint still ahead records progress and releases nothing.
+    func advancingExit(_ process: UnlockProcess?, at now: Date) -> (process: UnlockProcess?, releases: Bool) {
+        let configuration = exitConfiguration
+        var process = process
+        switch Lockdown.phase(of: process, configuration: configuration, at: now) {
+        case .idle, .cancelled: process = UnlockProcess(startedAt: now)
+        case .confirmationDue: process?.confirmedAt.append(now)
+        case .waiting, .unlocked: break
+        }
+        guard configuration.isEnabled else { return (process, true) }
+        if case .unlocked = Lockdown.phase(of: process, configuration: configuration, at: now) { return (process, true) }
+        return (process, false)
+    }
+
     func isActive(at date: Date) -> Bool { startedAt <= date && date < endsAt }
 
     /// Screen Time owns the coarse wake-up; app foreground reconciliation owns

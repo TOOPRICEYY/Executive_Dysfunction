@@ -1045,3 +1045,27 @@ final class ShieldBlockerNamingTests: XCTestCase {
         XCTAssertLessThanOrEqual(ShieldBlockerNaming.lead(long)!.count, "Blocked by ".count + 28)
     }
 }
+
+/// The iPhone uses the Mac's lockdown rules, less only what Screen Time
+/// cannot release on time.
+final class IOSLockdownRuleTests: XCTestCase {
+    func testIPhoneOffersEveryMacLengthThatOneScreenTimeScheduleCanHold() {
+        let ios = LockdownSessionRules.durationHours(for: .iOS)
+        XCTAssertEqual(ios, LockdownSessionRules.durationHours(for: .macOS).filter { $0 <= 168 })
+        XCTAssertFalse(ios.contains(720))
+        XCTAssertEqual(LockdownSessionRules.longestIOSHours, 7 * 24)
+        XCTAssertEqual(LockdownSessionRules.snapshotOptions(for: .iOS)["locks"] as? [String],
+                       LockdownSessionRules.snapshotOptions(for: .macOS)["locks"] as? [String])
+    }
+
+    func testIPhoneHostRefusesThirtyDaysAndUnofferedLocks() {
+        guard case .failure(.duration) = LockdownSessionRules.validate(hours: 720, lock: nil, platform: .iOS) else {
+            return XCTFail("30 days cannot be monitored on iOS")
+        }
+        guard case .failure(.lock) = LockdownSessionRules.validate(hours: 24,
+            lock: ["kind": "none", "words": 80, "delayDays": 0], platform: .iOS) else {
+            return XCTFail("An unlocked lockdown is never offered")
+        }
+        XCTAssertFalse(LockdownSessionRules.isOffered(CloudLockdownExitPolicy(severity: "none")))
+    }
+}
