@@ -464,6 +464,7 @@ private struct MacDashboardEnforcementStatus: View {
 
     private var hasWarning: Bool {
         controller.activationSafetyRequiresRestart
+            || controller.filterHandoffNotice != nil
             || controller.recoveryWarning != nil
             || controller.deliveryError != nil
             || (!controller.isBlockingDisabled && !FilterEnforcementSummary.isHealthy(enforcementHealth))
@@ -474,6 +475,11 @@ private struct MacDashboardEnforcementStatus: View {
         if controller.recoveryWarning != nil { return "NEEDS ATTENTION" }
         if controller.deliveryError != nil { return "DELIVERY ERROR" }
         if controller.isBlockingDisabled { return "WEB FILTER OFF" }
+        switch controller.filterHandoffHold {
+        case .replacementUnfinished: return "UPDATE UNFINISHED"
+        case .installedFilterKept, .installedFilterCannotBeEnabled: return "APP OUT OF DATE"
+        case nil: break
+        }
         if controller.status == .active {
             return FilterEnforcementSummary.isHealthy(enforcementHealth) ? "WEB FILTER ON" : "NEEDS ATTENTION"
         }
@@ -545,6 +551,7 @@ private struct MacEnforcementStatusMenu: View {
 
     private var hasWarning: Bool {
         controller.activationSafetyRequiresRestart
+            || controller.filterHandoffNotice != nil
             || controller.recoveryWarning != nil
             || controller.deliveryError != nil
             || (!controller.isBlockingDisabled && !FilterEnforcementSummary.isHealthy(enforcementHealth))
@@ -555,6 +562,11 @@ private struct MacEnforcementStatusMenu: View {
         if controller.recoveryWarning != nil { return "NEEDS ATTENTION" }
         if controller.deliveryError != nil { return "DELIVERY ERROR" }
         if controller.isBlockingDisabled { return "WEB FILTER OFF" }
+        switch controller.filterHandoffHold {
+        case .replacementUnfinished: return "UPDATE UNFINISHED"
+        case .installedFilterKept, .installedFilterCannotBeEnabled: return "APP OUT OF DATE"
+        case nil: break
+        }
         if controller.status == .active {
             return FilterEnforcementSummary.isHealthy(enforcementHealth) ? "WEB FILTER ON" : "NEEDS ATTENTION"
         }
@@ -617,6 +629,12 @@ private struct MacEnforcementBanner: View {
                         : Color.red
                 )
                 .textSelection(.enabled)
+                if let notice = controller.filterHandoffNotice, !controller.isBlockingDisabled {
+                    Label(notice, systemImage: "arrow.triangle.2.circlepath.circle")
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                        .textSelection(.enabled)
+                }
                 if let warning = controller.recoveryWarning {
                     Label(warning, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)

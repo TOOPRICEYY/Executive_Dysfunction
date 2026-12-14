@@ -1558,6 +1558,8 @@ final class MacAppModel: ObservableObject {
             removalState: enforcement.removalState,
             deliveryError: enforcement.deliveryError,
             recoveryWarning: enforcement.recoveryWarning,
+            filterHandoffHold: enforcement.filterHandoffHold,
+            filterHandoffNotice: enforcement.filterHandoffNotice,
             activationSafetyRequiresRestart: enforcement.activationSafetyRequiresRestart,
             activationSafetyReason: enforcement.activationSafetyReason,
             retreatUnlockPhases: retreatUnlockPhases,
@@ -1657,6 +1659,9 @@ final class MacAppModel: ObservableObject {
             published: published > 0 ? published : nil,
             status: filterStatus
         )
+        // A kept previous (or newer) filter is shown as running only while its
+        // own heartbeat says so.
+        enforcement.observeFilterHeartbeat(filterStatus, now: now)
         logHealthTransition(
             enforcementHealth,
             published: published > 0 ? published : nil,

@@ -20,6 +20,8 @@ enum MacDiagnosticsReport {
         removalState: DesktopRemovalGate.State,
         deliveryError: String?,
         recoveryWarning: String? = nil,
+        filterHandoffHold: MacFilterReplacementHandoff.Hold? = nil,
+        filterHandoffNotice: String? = nil,
         activationSafetyRequiresRestart: Bool,
         activationSafetyReason: String?,
         retreatUnlockPhases: [UUID: UnlockPhase],
@@ -41,6 +43,8 @@ enum MacDiagnosticsReport {
                 removalState: removalState,
                 deliveryError: deliveryError,
                 recoveryWarning: recoveryWarning,
+                filterHandoffHold: filterHandoffHold,
+                filterHandoffNotice: filterHandoffNotice,
                 activationSafetyRequiresRestart: activationSafetyRequiresRestart,
                 activationSafetyReason: activationSafetyReason,
                 syncStatus: syncStatus
@@ -71,6 +75,28 @@ enum MacDiagnosticsReport {
             document: document,
             now: now
         ))
+        if let filterHandoffHold, let filterHandoffNotice {
+            switch filterHandoffHold {
+            case .replacementUnfinished:
+                warnings.append(HoldfastDiagnosticWarning(
+                    code: "enforcement.filter-update-unfinished", severity: .warning,
+                    message: filterHandoffNotice,
+                    hint: "Holdfast kept the previous web filter and its configuration enabled and retries the update with backoff, and again at every launch."
+                ))
+            case .installedFilterKept:
+                warnings.append(HoldfastDiagnosticWarning(
+                    code: "enforcement.app-older-than-filter", severity: .warning,
+                    message: filterHandoffNotice,
+                    hint: "Install the current Holdfast. This copy leaves the newer filter and its rules in place."
+                ))
+            case .installedFilterCannotBeEnabled:
+                warnings.append(HoldfastDiagnosticWarning(
+                    code: "enforcement.app-older-than-filter", severity: .critical,
+                    message: filterHandoffNotice,
+                    hint: "Install the current Holdfast to turn web blocking back on."
+                ))
+            }
+        }
         if let recoveryWarning {
             warnings.append(HoldfastDiagnosticWarning(
                 code: "enforcement.recovery-warning", severity: .warning,
@@ -205,6 +231,8 @@ enum MacDiagnosticsReport {
         removalState: DesktopRemovalGate.State,
         deliveryError: String?,
         recoveryWarning: String?,
+        filterHandoffHold: MacFilterReplacementHandoff.Hold?,
+        filterHandoffNotice: String?,
         activationSafetyRequiresRestart: Bool,
         activationSafetyReason: String?,
         syncStatus: String
@@ -225,6 +253,8 @@ enum MacDiagnosticsReport {
                 HoldfastDiagnosticRow("restart reason", activationSafetyReason ?? "—"),
                 HoldfastDiagnosticRow("delivery error", deliveryError ?? "—"),
                 HoldfastDiagnosticRow("recovery warning", recoveryWarning ?? "—"),
+                HoldfastDiagnosticRow("filter handoff", filterHandoffHold.map { String(describing: $0) } ?? "—"),
+                HoldfastDiagnosticRow("problem", filterHandoffNotice ?? "—"),
                 HoldfastDiagnosticRow("icloud sync", syncStatus)
             ]
         )

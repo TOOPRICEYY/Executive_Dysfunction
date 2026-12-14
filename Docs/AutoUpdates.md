@@ -278,11 +278,15 @@ Until the key is set:
    sandboxed.
 5. Sparkle quits the app, replaces `/Applications/Holdfast.app` and relaunches
    it.
-6. The relaunched app runs its normal `reassert()`, which submits an
-   `OSSystemExtensionRequest` activation. The delegate already answers
-   `.replace`, so macOS swaps in the new web filter build. The existing
-   exact-build verification then runs before the filter preference is enabled
-   again.
+6. The relaunched app runs its normal `reassert()`. It first asks macOS which
+   web filter build is installed. Finding the older build running behind an
+   enabled filter preference, it leaves that preference enabled and submits an
+   `OSSystemExtensionRequest` activation. The delegate answers `.replace` for a
+   newer or identical build, so macOS swaps in the new web filter build while
+   the old one keeps enforcing. Once a fresh properties read shows the new
+   build enabled, the existing exact-build path runs: preference disabled,
+   activation, verification, DNS preparation, preference enabled, ready
+   heartbeat.
 
 **Windows.**
 1. WinSparkle checks daily, or when you choose **Check for updates…** in the
@@ -346,46 +350,79 @@ touched:
 The bundle ID, team and entitlements stay the same, so the new build opens the
 same containers.
 
-**System extension replacement.** No enforcement logic was changed. The
-relaunch reuses the existing launch path. Every launch already:
+**System extension replacement.** The standard launch path is:
 
-1. saves the filter preference **disabled**;
-2. submits activation (`.replace`);
-3. proves the exact new build is `enabled` through a properties request;
-4. prepares DNS guards;
-5. re-enables the preference;
-6. waits for a matching ready heartbeat.
+1. save the filter preference **disabled**;
+2. submit activation;
+3. prove the exact new build is `enabled` through a properties request;
+4. prepare DNS guards;
+5. re-enable the preference;
+6. wait for a matching ready heartbeat.
+
+Since build 123, every activation is preceded by a properties read
+(`preflight-properties`). The decision is pure and unit-tested
+(`MacFilterReplacementHandoff.plan` in
+`Sources/DesktopShared/MacFilterActivationAuthorization.swift`). If an
+**older** build is running (enabled, approved, not uninstalling) and the
+loaded preference is enabled and names the filter, the app writes nothing to
+the preference. It submits a `replacement` activation and lets the old filter
+keep enforcing. The standard path above runs only after a fresh properties
+read shows the new build enabled.
 
 What that means for an update:
 
 - *While the old app is quitting and the new one launches*, the old system
   extension and its enabled preference keep enforcing. Replacing the app on
   disk does not touch the copy under `/Library/SystemExtensions`.
-- *During the relaunch* there is the same brief window of disabled web
-  filtering that every app launch already has. It lasts from step 1 to step 5,
-  usually seconds. An update causes one such window, exactly like quitting and
-  reopening the app. Only the web filter is affected.
-- **If the replacement fails, the old extension does *not* keep enforcing.**
-  The existing failure path (`request(_:didFailWithError:)`,
-  `action == "activation"`) calls `disableBlockingForSafety`. That removes the
-  filter preference and latches blocking off until a restart. Blocking then
-  stays disabled until it is explicitly re-enabled, because the
-  `blockingDisabledKey` is persisted. If macOS never confirms the new build,
-  the 60 s evidence deadline leaves the preference disabled with a recovery
-  warning. A later launch retries.
+- *After the replacement has taken* there is the same brief window of
+  disabled web filtering that every app launch already has. It lasts from
+  step 1 to step 5, usually seconds. An update causes one such window, exactly
+  like quitting and reopening the app. Only the web filter is affected. The
+  window opens only once the new build is proven enabled, never before the
+  swap.
+- **If the replacement fails or stays pending, the old extension keeps
+  enforcing** (met since build 123). Every outcome is followed by a fresh
+  properties read (`replacement-properties`, decided by
+  `MacFilterReplacementHandoff.next`). This covers a failed request (including
+  a `.cancel` from the delegate), `.willCompleteAfterReboot`, no answer within
+  60 s, and even `.completed`, which is not evidence on its own.
+  - **Old build still running:** the preference and its configuration stay
+    enabled. The app shows "The web filter update didn't finish; the previous
+    filter is still blocking." It retries with backoff (30 s, doubling, capped
+    at 30 minutes), and again at every launch and every policy change. Nothing
+    sets the activation-safety latch or disabled intent on this path. The
+    notice is not a recovery warning or delivery error, so a broken update
+    cannot unlock immediate removal while the old filter is healthy.
+  - **New build running:** the standard path continues and delivers the
+    current policy.
+  - **No build running:** the old extension really is gone. An enabled
+    preference would point at nothing and could take connectivity down, so
+    the standard path runs: it saves the preference disabled first, tries the
+    install again, and says plainly that web blocking is off if that fails.
+    This is the only failure branch that turns the configuration off, and it
+    runs only when macOS reports no running filter at all.
+  - **Honest health:** the status shows `.active` and "still blocking" only
+    while the filter's own heartbeat is fresh. Otherwise it says the previous
+    filter isn't reporting and that Holdfast can't confirm anything is being
+    blocked. Health itself is unchanged and heartbeat-based. New rules
+    published while the old filter runs show as "behind", because they cannot
+    reach a filter whose build the exact-build authorization does not accept.
+    The diagnostics report carries the text as warning
+    `enforcement.filter-update-unfinished` and in the Enforcement section's
+    "problem" row.
 
-  This is deliberate, availability-first behaviour. It guards against a
-  provider-less filter taking the whole network down, and the exact-build
-  authorization (`MacFilterActivationAuthorization`) cannot accept the old
-  build once the app is new. Keeping the old extension enforcing would mean
-  changing that design, which was out of scope. **This requirement is not
-  met.**
+  Remaining edges, all on the standard path:
+  - If the pre-flight properties read fails four times (about a minute), the
+    app falls back to the standard path, as before this change. An unanswered
+    read says nothing about whether a provider sits behind an enabled
+    preference, and connectivity comes first.
+  - A failure after a replacement has already taken (DNS preparation, the
+    enabled save) behaves as on any launch. The old filter is gone by then.
 
-  What the release tooling does about it: it makes replacement failure
-  unlikely for a *well-formed* release. It checks that the app and filter
-  builds match, the signature, the entitlements, notarization and stapling,
-  and that the build increases. It cannot stop the key holder from shipping a
-  broken build on purpose. See the shared risks below.
+  The release tooling still makes replacement failure unlikely for a
+  *well-formed* release. It checks that the app and filter builds match, the
+  signature, the entitlements, notarization and stapling, and that the build
+  increases.
 
 **No downgrades or tampering.**
 - The feed is HTTPS-only. Both scripts refuse anything else, and Sparkle
@@ -402,6 +439,40 @@ What that means for an update:
   security keys (`SUPublicEDKey`, `SUVerifyUpdateBeforeExtraction`,
   `SURequireSignedFeed`) from the Info.plist only, never from user defaults.
   Channels are not used. `SUEnableJavaScript` and system profiling are off.
+
+**Downgrades by hand (an older Holdfast copy).** Sparkle never offers one, but
+an older signed copy can be installed manually. Since build 123:
+- `actionForReplacingExtension` compares `CFBundleVersion` of the installed
+  and proposed filter (`MacFilterReplacementPolicy`). Older → `.cancel`, same
+  → `.replace` (needed for re-signed and development copies), newer →
+  `.replace`. An unparseable build on either side → `.cancel`, which keeps
+  what is installed.
+- The app does not even ask. If the pre-flight finds a newer filter running
+  behind an enabled preference, the older app leaves the filter and its
+  configuration alone: no preference write, no activation. It shows "This copy
+  of Holdfast is older than the installed web filter. The filter keeps its
+  newer rules." It journals the downgrade once as a local-state edit, so it
+  reaches the iCloud tamper mirror. A build that cannot be compared is treated
+  the same way, with its own wording.
+- **Policy.** The older app does not write the filter configuration in this
+  state. Its exact-build authorization cannot accept the newer filter anyway.
+  The newer filter keeps its last accepted policy, and with it its newer
+  rules. If anything did deliver an older app's policy, the filter's
+  `DesktopPublisherBuildFloor` refuses a policy from an app build older than
+  one it has already accepted, on both the vendor-configuration and the
+  shared-file paths. Older policy *formats* still decode: every field added
+  since is optional. A downgrade therefore cannot weaken the active policy.
+  Rule changes made in the older copy do not reach the filter. Health shows
+  that as "behind" and the notice says so.
+- **Known limit.** If the newer filter is installed but *not* running (blocking
+  was paused, or it was switched off in System Settings), the older app cannot
+  prove or enable it. It keeps the preference disabled, so it never points at
+  a stopped provider. It says plainly that web blocking is off until the
+  current Holdfast is installed, sets a delivery error (so the filter counts
+  as unhealthy) and journals the event. In that one case a pause outlives its
+  time box for as long as the older copy is the installed app. Before build
+  123 the older copy would instead have replaced the filter with its own
+  older build.
 
 ### Windows
 
@@ -446,11 +517,15 @@ What that means for an update:
 
 ### Shared risks that remain
 
-1. **Mac replacement failure fails open.** Covered above. This is the main gap
-   against the brief. Fixing it means teaching the activation path to
-   recognise "replacement of an enabled older build failed" and to keep, or
-   restore, the old provider's enabled preference. That touches the exact-build
-   authorization and needs its own tests and live validation.
+1. **Mac replacement failure.** Fixed in build 123: a failed or pending
+   replacement keeps the old filter and its enabled configuration, and
+   retries (see above). The decision logic is unit-tested
+   (`MacFilterReplacementTests`), but the asynchronous controller path has not
+   yet been exercised against a real failing `sysextd` replacement. The first
+   release that carries it should be watched on one Mac: diagnostics trace
+   events `replacement_requested` and `replacement_decided`. The relaunched
+   *new* app drives the replacement, so every update to build 123 or later is
+   covered, including the update to 123 itself.
 2. **The key holder is the adversary.** The person bound by Holdfast holds the
    EdDSA key, the Developer ID identity and the source. The update channel makes
    shipping a weakened build to their own machines more convenient, but no
