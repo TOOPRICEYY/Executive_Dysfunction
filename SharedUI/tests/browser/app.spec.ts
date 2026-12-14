@@ -689,17 +689,41 @@ const noOverflow = async (page: import("@playwright/test").Page) => {
     // dialog, so an engine-only overflow can be traced from the CI log.
     const culprits = await d.evaluate((v) => {
       const edge = v.getBoundingClientRect().left + v.clientWidth + 0.5;
-      const out = [...v.querySelectorAll("*")].filter(
+      const describe = (e: Element, what: string, right: number) => {
+        const cls = typeof e.className === "string" ? e.className : "";
+        const style = getComputedStyle(e);
+        return `${what} ${e.tagName.toLowerCase()}.${cls} "${(e.textContent ?? "").trim().slice(0, 40)}" right=${Math.round(right)} edge=${Math.round(edge)} white-space=${style.whiteSpace} font=${style.fontFamily.slice(0, 30)} parent=${e.parentElement?.tagName.toLowerCase()}.${e.parentElement?.className}`;
+      };
+      const found: string[] = [];
+      // Boxes past the edge (innermost only).
+      const boxes = [...v.querySelectorAll("*")].filter(
         (e) => e.getBoundingClientRect().right > edge,
       );
-      return out
-        .filter((e) => !out.some((o) => o !== e && e.contains(o)))
-        .slice(0, 8)
-        .map((e) => {
-          const r = e.getBoundingClientRect();
-          const cls = typeof e.className === "string" ? e.className : "";
-          return `${e.tagName.toLowerCase()}.${cls} "${(e.textContent ?? "").trim().slice(0, 40)}" left=${Math.round(r.left)} width=${Math.round(r.width)} parent=${e.parentElement?.tagName.toLowerCase()}.${e.parentElement?.className}`;
-        });
+      for (const e of boxes)
+        if (!boxes.some((o) => o !== e && e.contains(o)))
+          found.push(describe(e, "box", e.getBoundingClientRect().right));
+      // Text that runs past its own box (a box check cannot see this).
+      const walker = document.createTreeWalker(v, NodeFilter.SHOW_TEXT);
+      const range = document.createRange();
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        if (!n.textContent?.trim() || !n.parentElement) continue;
+        range.selectNodeContents(n);
+        const right = Math.max(
+          ...[...range.getClientRects()].map((r) => r.right),
+          -Infinity,
+        );
+        if (right > edge) found.push(describe(n.parentElement, "text", right));
+      }
+      // Boxes whose own content is wider than they are.
+      for (const e of v.querySelectorAll("*"))
+        if (e.scrollWidth > e.clientWidth + 1 && e.clientWidth > 0)
+          found.push(
+            describe(e, `inner(${e.scrollWidth}>${e.clientWidth})`, 0),
+          );
+      found.push(
+        `dialog client=${v.clientWidth} scroll=${v.scrollWidth} offset=${(v as HTMLElement).offsetWidth} overflowY=${getComputedStyle(v).overflowY}`,
+      );
+      return found.slice(0, 14);
     });
     expect(
       await d.evaluate((v) => v.scrollWidth - v.clientWidth),
