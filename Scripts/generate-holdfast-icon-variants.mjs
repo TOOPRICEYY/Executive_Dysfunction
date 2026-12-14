@@ -7,7 +7,6 @@ import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const source = join(root, "Brand/Exports/Holdfast-AppIcon-1024.png");
-const exportDirectory = join(root, "Brand/Exports/Variants");
 const iosCatalog = join(root, "Sources/App/Assets.xcassets");
 
 function resolveMagick() {
@@ -36,7 +35,6 @@ const accents = {
   TerminalViolet: { light: "#A87DFF", dark: "#A87DFF" }
 };
 
-mkdirSync(exportDirectory, { recursive: true });
 const scratch = mkdtempSync(join(tmpdir(), "holdfast-icon-variants-"));
 
 function run(...arguments_) {
@@ -87,16 +85,16 @@ try {
   for (const [accentName, colors] of Object.entries(accents)) {
     for (const theme of ["Light", "Dark"]) {
       const assetName = `HoldfastIcon${theme}${accentName}`;
-      const output = join(exportDirectory, `${assetName}.png`);
+      const output = join(scratch, `${assetName}.png`);
       const color = theme === "Dark" ? colors.dark : colors.light;
       const base = theme === "Dark" ? darkBase : lightBase;
       run(base, "-size", "1024x1024", `xc:${color}`, accentMask, "-composite", output);
-      writeIOSIconSet(assetName, output);
-      // The primary AppIcon has to hold the default variant. When it does not,
-      // a fresh install shows one icon and the app immediately replaces it with
-      // another, which iOS reports to the user as an icon change.
+      // The primary AppIcon holds the light theme-default variant (so a fresh
+      // install never reports an icon change); the other 13 are alternate icons.
       if (assetName === "HoldfastIconLightThemeDefault") {
         writePrimaryIOSIconSet(output);
+      } else {
+        writeIOSIconSet(assetName, output);
       }
     }
   }
