@@ -115,7 +115,8 @@ export function LockdownDialog({
           <p>
             The groups you pick stay blocked for the whole period on all your
             devices, whatever their schedules say and whether or not they are
-            switched on. Ending early needs a typed passage.
+            switched on. Ending early needs a typed passage
+            {options ? ", and any wait or checkpoints you choose below." : "."}
           </p>
           <fieldset>
             <legend>Which groups?</legend>
