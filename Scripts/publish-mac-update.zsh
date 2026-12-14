@@ -11,14 +11,20 @@
 #    The private key comes from the login Keychain (generate_keys' default), or
 #    from HOLDFAST_SPARKLE_ED_KEY_FILE, which must be outside this repository.
 # 3. With --upload, pushes the zip to the GitHub release "mac-<version>-<build>"
-#    and then the appcast to the fixed "update-feed" release (gh CLI required).
-#    Without it, prints the files to upload by hand.
+#    and then the appcast to the fixed "update-feed" release of the public
+#    update repository (gh CLI, signed in with write access to it). Without it,
+#    prints the files to upload by hand.
+#
+# Updates are hosted in a separate public repository, because Sparkle sends no
+# credentials and the source repository is private. HOLDFAST_UPDATE_REPO names
+# it (default TOOPRICEYY/holdfast-updates); the app's compiled-in SUFeedURL must
+# point at that repository's feed release, or the script refuses to publish.
 #
 # Docs/AutoUpdates.md describes the whole release flow.
 set -euo pipefail
 
 ROOT="${0:A:h:h}"
-REPO="${HOLDFAST_UPDATE_REPO:-TOOPRICEYY/Executive_Dysfunction}"
+REPO="${HOLDFAST_UPDATE_REPO:-TOOPRICEYY/holdfast-updates}"
 FEED_TAG="${HOLDFAST_UPDATE_FEED_TAG:-update-feed}"
 FEED_DIR="${HOLDFAST_MAC_FEED_DIR:-$ROOT/build/update-feed/mac}"
 DERIVED="${HOLDFAST_DERIVED_DATA:-$ROOT/build/mac-release/DerivedData}"
@@ -76,6 +82,8 @@ FEED_URL="$(plist_value "$INFO" SUFeedURL)"
 [[ "$(plist_value "$INFO" SUPublicEDKey)" == "$SPARKLE_KEY" ]] || die "SUPublicEDKey in the app differs from Config/SparklePublicEDKey.txt"
 [[ "$FEED_URL" == https://* ]] || die "SUFeedURL must be https, got '$FEED_URL'"
 FEED_NAME="${FEED_URL:t}"
+[[ "$FEED_URL" == "https://github.com/$REPO/releases/download/$FEED_TAG/$FEED_NAME" ]] \
+  || die "the app reads its feed from $FEED_URL, but this run would publish to release $FEED_TAG of $REPO; set HOLDFAST_UPDATE_REPO to match, or fix HOLDFAST_SPARKLE_FEED_URL and rebuild"
 FILTER_INFO="$APP/Contents/Library/SystemExtensions/com.GabrielPrice.ExecutiveDysfunction.WebFilter.systemextension/Contents/Info.plist"
 [[ "$(plist_value "$FILTER_INFO" CFBundleVersion)" == "$BUILD" ]] || die "web filter build differs from the app build"
 

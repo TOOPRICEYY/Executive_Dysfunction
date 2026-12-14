@@ -142,7 +142,7 @@ targets:
         # Sparkle keys only; merged with the generated Info.plist.
         INFOPLIST_FILE: Config/Mac-Info.plist
         # The one Mac appcast URL (HTTPS only). Docs/AutoUpdates.md.
-        HOLDFAST_SPARKLE_FEED_URL: https://github.com/TOOPRICEYY/Executive_Dysfunction/releases/download/update-feed/appcast-mac.xml
+        HOLDFAST_SPARKLE_FEED_URL: https://github.com/TOOPRICEYY/holdfast-updates/releases/download/update-feed/appcast-mac.xml
         # Placeholder on purpose: the release script substitutes the key from
         # Config/SparklePublicEDKey.txt and refuses to build while it is unset.
         # With the placeholder the app runs with the updater switched off.

@@ -30,7 +30,7 @@ target_link_libraries(HoldfastUI PRIVATE nlohmann_json::nlohmann_json
 # WinSparkle auto-updates (Docs/AutoUpdates.md). Pinned archive and SHA-256,
 # like the dependencies above. 0.9 is the first release with EdDSA signatures.
 option(HOLDFAST_AUTO_UPDATE "Link WinSparkle and check the signed update feed" ON)
-set(HOLDFAST_UPDATE_FEED_URL "https://github.com/TOOPRICEYY/Executive_Dysfunction/releases/download/update-feed/appcast-windows.xml"
+set(HOLDFAST_UPDATE_FEED_URL "https://github.com/TOOPRICEYY/holdfast-updates/releases/download/update-feed/appcast-windows.xml"
     CACHE STRING "The one Windows appcast URL (HTTPS only)")
 set(HOLDFAST_UPDATE_PUBLIC_KEY_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../../../Config/SparklePublicEDKey.txt"
     CACHE FILEPATH "Sparkle/WinSparkle public EdDSA key shared with the Mac app")

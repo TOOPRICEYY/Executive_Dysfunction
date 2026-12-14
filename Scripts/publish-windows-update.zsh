@@ -13,14 +13,21 @@
 # Running again for an already-prepared build with identical zips resumes
 # (e.g. --upload after a dry run, or after a failed upload); a different zip
 # under an existing build number, or an older build, is refused.
+#
+# Updates are hosted in a separate public repository, because WinSparkle sends
+# no credentials and the source repository is private. HOLDFAST_UPDATE_REPO
+# names it (default TOOPRICEYY/holdfast-updates). --upload needs the gh CLI,
+# signed in with write access to it. HoldfastUI.exe must embed this
+# repository's feed URL, or the script refuses to publish.
 # Docs/AutoUpdates.md describes the whole flow.
 set -euo pipefail
 
 ROOT="${0:A:h:h}"
-REPO="${HOLDFAST_UPDATE_REPO:-TOOPRICEYY/Executive_Dysfunction}"
+REPO="${HOLDFAST_UPDATE_REPO:-TOOPRICEYY/holdfast-updates}"
 FEED_TAG="${HOLDFAST_UPDATE_FEED_TAG:-update-feed}"
-# Must equal HOLDFAST_UPDATE_FEED_URL in Platform/Windows/ui/CMakeLists.txt.
-FEED_URL="${HOLDFAST_WINDOWS_FEED_URL:-https://github.com/$REPO/releases/download/$FEED_TAG/appcast-windows.xml}"
+# Must equal HOLDFAST_UPDATE_FEED_URL in Platform/Windows/ui/CMakeLists.txt;
+# checked below against the URL compiled into HoldfastUI.exe.
+FEED_URL="https://github.com/$REPO/releases/download/$FEED_TAG/appcast-windows.xml"
 FEED_DIR="${HOLDFAST_WINDOWS_FEED_DIR:-$ROOT/build/update-feed/windows}"
 DERIVED="${HOLDFAST_DERIVED_DATA:-$ROOT/build/mac-release/DerivedData}"
 SPARKLE_BIN="${HOLDFAST_SPARKLE_BIN:-$DERIVED/SourcePackages/artifacts/sparkle/Sparkle/bin}"
@@ -77,6 +84,10 @@ for zip in "${ZIPS[@]}"; do
     LC_ALL=C grep -qaF "$SPARKLE_KEY" "$WORK/$exe" \
       || die "$name: $exe does not embed the public key in Config/SparklePublicEDKey.txt"
   done
+  # The UI must read the feed this run publishes, or installed copies would
+  # never see this update (or the next).
+  LC_ALL=C grep -qaF "$FEED_URL" "$WORK/HoldfastUI.exe" \
+    || die "$name: HoldfastUI.exe does not read $FEED_URL; set HOLDFAST_UPDATE_REPO to match, or fix HOLDFAST_UPDATE_FEED_URL and rebuild"
   if [[ -z "$VERSION" ]]; then VERSION="$zip_version" BUILD="$zip_build"; fi
   [[ "$zip_version" == "$VERSION" && "$zip_build" == "$BUILD" ]] || die "all packages must share one version and build"
 done
