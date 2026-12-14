@@ -1,3 +1,4 @@
+import type React from "react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ClockCounterClockwise,
@@ -70,14 +71,27 @@ export function TopBar({
 }) {
   const [open, setOpen] = useState(false);
   const menu = useRef<HTMLDivElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const items = () => [
+    ...(menu.current?.querySelectorAll<HTMLButtonElement>(
+      '[role="menuitem"]:not(:disabled)',
+    ) ?? []),
+  ];
+  /** Closes the menu; from the keyboard, focus goes back to "+". */
+  const close = (refocus: boolean) => {
+    setOpen(false);
+    if (refocus) toggle.current?.focus();
+  };
   // The menu closes on a tap outside it and on Escape.
   useEffect(() => {
     if (!open) return;
+    // Opening moves focus to the first item, so arrows work straight away.
+    items()[0]?.focus();
     const outside = (e: PointerEvent) => {
-      if (!menu.current?.contains(e.target as Node)) setOpen(false);
+      if (!menu.current?.contains(e.target as Node)) close(false);
     };
     const escape = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") close(true);
     };
     document.addEventListener("pointerdown", outside);
     document.addEventListener("keydown", escape);
@@ -86,6 +100,25 @@ export function TopBar({
       document.removeEventListener("keydown", escape);
     };
   }, [open]);
+  /** Up and Down move through the items, wrapping; Home and End jump. */
+  const arrows = (e: React.KeyboardEvent) => {
+    const list = items();
+    if (!list.length) return;
+    const at = list.indexOf(document.activeElement as HTMLButtonElement);
+    const next =
+      e.key === "ArrowDown"
+        ? (at + 1) % list.length
+        : e.key === "ArrowUp"
+          ? (at - 1 + list.length) % list.length
+          : e.key === "Home"
+            ? 0
+            : e.key === "End"
+              ? list.length - 1
+              : -1;
+    if (next < 0) return;
+    e.preventDefault();
+    list[next].focus();
+  };
   const hasItems =
     !!add &&
     !!(
@@ -105,9 +138,17 @@ export function TopBar({
       {add && hasItems && (
         <div className="plus-menu" ref={menu}>
           <button
+            ref={toggle}
             aria-label="Add"
+            aria-haspopup="menu"
             aria-expanded={open}
             onClick={() => setOpen(!open)}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown" && !open) {
+                e.preventDefault();
+                setOpen(true);
+              }
+            }}
           >
             <Plus size={18} weight="bold" aria-hidden="true" />
           </button>
@@ -115,7 +156,9 @@ export function TopBar({
             <div
               className="menu-list"
               role="menu"
+              aria-label="Add"
               onClick={() => setOpen(false)}
+              onKeyDown={arrows}
             >
               {add.onLockdown && (
                 <button
@@ -132,7 +175,7 @@ export function TopBar({
                   disabled={busy}
                   onClick={add.onNewGroup}
                 >
-                  <Plus size={16} aria-hidden="true" /> New Blocking Group
+                  <Plus size={16} aria-hidden="true" /> New blocking group
                 </button>
               )}
               {add.onNewRetreat && (
@@ -141,7 +184,7 @@ export function TopBar({
                   disabled={busy}
                   onClick={add.onNewRetreat}
                 >
-                  <House size={16} aria-hidden="true" /> New Retreat
+                  <House size={16} aria-hidden="true" /> New retreat
                 </button>
               )}
               {add.onPreset &&
@@ -183,7 +226,7 @@ export function Sidebar({
           onPage("Status");
         }}
       >
-        HOLDFAST
+        Holdfast
       </a>
       {navigation}
       <nav aria-label="Preferences">

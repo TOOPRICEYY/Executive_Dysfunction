@@ -9,6 +9,18 @@ final class ClockTamperGuardTests: XCTestCase {
         super.tearDown()
     }
 
+    func testFastWallClockCannotPruneLockdownBeforeTrustedDeadline() {
+        let wall = Date()
+        ClockTamperGuard.shared.setOffsetForTesting(-7_200)
+        let session = DesktopLockdownSessionGate.makeSession(ruleIDs: [UUID()], duration: 3_600,
+            lockdown: DesktopLockdownPolicy(severity: "delayed", unlockDelayDays: 1, passageWordCount: 40,
+                confirmationWindowHours: 24, editWindowHours: 24, allowsTimeExtensions: false,
+                maximumTimeExtensionHours: 1), at: wall.addingTimeInterval(-7_200))
+        XCTAssertFalse(session.isActive(at: wall))
+        XCTAssertEqual(DesktopLockdownSessionGate.unexpired([session]), [session])
+        XCTAssertTrue(DesktopLockdownSessionGate.unexpired([session], at: session.endsAt).isEmpty)
+    }
+
     func testSameBootTracksContinuousClock() {
         let first = TrustedClock.evaluate(wall: start, clock: reading(100), anchor: nil)
         let later = TrustedClock.evaluate(

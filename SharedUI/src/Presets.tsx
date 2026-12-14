@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import { CaretDown } from "@phosphor-icons/react";
 import type { Preset } from "./contract.ts";
 import { presetLock } from "./presentation.ts";
@@ -19,8 +19,9 @@ export function PresetGrid({
     <div className="preset-start">
       <h3>Start with a preset</h3>
       <p>
-        Each adds a Blocking Group with sites, a schedule and a lock. All of it
-        stays editable.
+        Each adds a Blocking Group with sites, a schedule and a lock, switched
+        on. Making it stricter is always allowed; loosening it later follows
+        its lock.
       </p>
       <div className="preset-grid">
         {presets.map((p) => (
@@ -55,11 +56,29 @@ export function PresetMenu({
   onPick(p: Preset): void;
 }) {
   const ref = useRef<HTMLDetailsElement>(null);
+  // Closes on a click outside it and on Escape, like any menu.
+  useEffect(() => {
+    const close = (e: Event) => {
+      const menu = ref.current;
+      if (!menu?.open) return;
+      if (e instanceof KeyboardEvent) {
+        if (e.key !== "Escape") return;
+        menu.open = false;
+        menu.querySelector("summary")?.focus();
+      } else if (!menu.contains(e.target as Node)) menu.open = false;
+    };
+    document.addEventListener("pointerdown", close);
+    document.addEventListener("keydown", close);
+    return () => {
+      document.removeEventListener("pointerdown", close);
+      document.removeEventListener("keydown", close);
+    };
+  }, []);
   return (
     <details className="menu" ref={ref}>
       <summary
         className={`link${disabled ? " is-disabled" : ""}`}
-        title="Adds a ready-made Blocking Group. Everything stays editable."
+        title="Adds a ready-made Blocking Group with its lock."
       >
         Start from preset{" "}
         <CaretDown size={12} weight="bold" aria-hidden="true" />

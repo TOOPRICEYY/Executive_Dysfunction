@@ -712,7 +712,6 @@ test("mac host: filter controls, lockdown locks, exports and group details are s
         "groupDetails",
         "otherTargets",
         "cancelUnlock",
-        "advancedControls",
       ];
       state.enforcementEnabled = true;
       state.enforcement = {
@@ -783,7 +782,7 @@ test("mac host: filter controls, lockdown locks, exports and group details are s
           else if (command.type === "exportDiagnostics")
             result = { message: "Wrote 2 files to Desktop." };
           else if (command.type === "setDebugTrace") {
-            state.debugTrace.recording = command.enabled;
+            state.debugTrace!.recording = command.enabled;
             result = {
               snapshot: structuredClone(state),
               message: "Trace recording.",
@@ -840,7 +839,8 @@ test("mac host: filter controls, lockdown locks, exports and group details are s
     lock: { kind: "delay", words: 120, delayDays: 2 },
   });
 
-  // A new group can be allow-only, with categories and a daily limit.
+  // A new group can be allow-only, with categories. A Mac does not enforce
+  // usage limits, so none is offered.
   if (compact) await page.getByRole("button", { name: "Add" }).click();
   await page
     .getByRole(compact ? "menuitem" : "button", { name: /New Blocking Group/i })
@@ -858,10 +858,9 @@ test("mac host: filter controls, lockdown locks, exports and group details are s
     .getByLabel("Windows executable paths")
     .fill("C:\\Games\\game.exe");
   await openSection(page, "When");
-  await editor
-    .getByRole("checkbox", { name: "Daily limit", exact: true })
-    .check();
-  await editor.getByLabel("Daily limit (minutes)").fill("45");
+  await expect(
+    editor.getByRole("checkbox", { name: "Daily limit", exact: true }),
+  ).toHaveCount(0);
   await noOverflow(page);
   await editor.getByRole("button", { name: "Save group" }).click();
   expect((await sent()).at(-1)).toMatchObject({
@@ -870,7 +869,7 @@ test("mac host: filter controls, lockdown locks, exports and group details are s
       name: "Only work",
       mode: "allowOnly",
       categories: ["shopping"],
-      budget: { dailyMinutes: 45, weeklyMinutes: null },
+      budget: { dailyMinutes: null, weeklyMinutes: null },
       changePolicy: { editWindowHours: 24 },
       applications: ["com.example.game"],
       otherTargets: {
@@ -972,12 +971,12 @@ test("iphone host: settings, protection and block-screen requests are shared", a
           const command = request.command;
           if (command.type !== "snapshot") sent.push(command);
           if (command.type === "saveAppLock")
-            state.protection.appLock = {
+            state.protection!.appLock = {
               ...command.settings,
               unlock: { phase: "idle" },
             };
           if (command.type === "setAntiUninstall")
-            state.protection.antiUninstall.on = command.enabled;
+            state.protection!.antiUninstall!.on = command.enabled;
           if (command.type === "dismissAccessRequest")
             delete state.accessRequest;
           const result: any =
@@ -1045,6 +1044,7 @@ test("iphone host: settings, protection and block-screen requests are shared", a
     .selectOption({ label: "Focus copy (retreat)" });
   await expect(access.getByText("Base passage: 60 words.")).toBeVisible();
   await access.getByRole("textbox").fill("Reply to the one message I need");
+  await access.getByRole("radio", { name: "I planned this" }).check();
   await access.getByRole("button", { name: "Continue to passage" }).click();
   expect((await sent()).at(-1)).toMatchObject({
     type: "answerAccessRequest",

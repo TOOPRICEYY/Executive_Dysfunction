@@ -76,7 +76,7 @@ targets:
         script: |
           set -eu
           UI_SOURCE="${HOLDFAST_SHARED_UI_DIR:-${SRCROOT}/SharedUI/dist}"
-          test -f "$UI_SOURCE/app.js" || { echo 'error: Build SharedUI first: cd SharedUI && npm ci && npm run build'; exit 1; }
+          test -f "$UI_SOURCE/index.html" && test -f "$UI_SOURCE/app.js" || { echo 'error: Build SharedUI first: cd SharedUI && npm ci && npm run build'; exit 1; }
           /usr/bin/ditto "$UI_SOURCE" "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/SharedUI"
         basedOnDependencyAnalysis: false
     settings:
@@ -86,7 +86,7 @@ targets:
         PRODUCT_MODULE_NAME: Holdfast
         CODE_SIGN_ENTITLEMENTS: Config/App.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "HoldfastIconLightThemeDefault HoldfastIconDarkThemeDefault HoldfastIconLightSignalYellow HoldfastIconDarkSignalYellow HoldfastIconLightPhosphorGreen HoldfastIconDarkPhosphorGreen HoldfastIconLightElectricBlue HoldfastIconDarkElectricBlue HoldfastIconLightWarningOrange HoldfastIconDarkWarningOrange HoldfastIconLightHotMagenta HoldfastIconDarkHotMagenta HoldfastIconLightTerminalViolet HoldfastIconDarkTerminalViolet"
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "HoldfastIconDarkThemeDefault HoldfastIconLightSignalYellow HoldfastIconDarkSignalYellow HoldfastIconLightPhosphorGreen HoldfastIconDarkPhosphorGreen HoldfastIconLightElectricBlue HoldfastIconDarkElectricBlue HoldfastIconLightWarningOrange HoldfastIconDarkWarningOrange HoldfastIconLightHotMagenta HoldfastIconDarkHotMagenta HoldfastIconLightTerminalViolet HoldfastIconDarkTerminalViolet"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
         GENERATE_INFOPLIST_FILE: NO
         SUPPORTS_MACCATALYST: NO
@@ -118,6 +118,7 @@ targets:
 
   HoldfastMac:
     type: application
+    productName: Holdfast
     platform: macOS
     sources:
       - path: Sources/MacApp
@@ -136,7 +137,7 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Config/Mac.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: Holdfast Preferences
+        INFOPLIST_KEY_CFBundleDisplayName: Holdfast
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
         TARGETED_DEVICE_FAMILY: ""
         # Sparkle keys only; merged with the generated Info.plist.
@@ -174,7 +175,7 @@ targets:
         script: |
           set -eu
           UI_SOURCE="${HOLDFAST_SHARED_UI_DIR:-${SRCROOT}/SharedUI/dist}"
-          test -f "$UI_SOURCE/app.js" || { echo 'error: Build SharedUI first: cd SharedUI && npm ci && npm run build'; exit 1; }
+          test -f "$UI_SOURCE/index.html" && test -f "$UI_SOURCE/app.js" || { echo 'error: Build SharedUI first: cd SharedUI && npm ci && npm run build'; exit 1; }
           /usr/bin/ditto "$UI_SOURCE" "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/SharedUI"
         basedOnDependencyAnalysis: false
 
@@ -242,6 +243,7 @@ targets:
       - path: Sources/CloudShared/TemporaryAllowanceBackoff.swift
       - path: Sources/CloudShared/HallPass.swift
       - path: Sources/CloudShared/KeyValueLedger.swift
+      - path: Sources/CloudShared/TamperJournal.swift
       - path: Sources/CloudShared/CloudLockdownExitPolicy.swift
     settings:
       base:
@@ -268,6 +270,8 @@ targets:
       - path: Sources/Shared/Rule.swift
       - path: Sources/Shared/Lockdown.swift
       - path: Sources/Shared/ShieldTemporaryAccess.swift
+      - path: Sources/CloudShared/KeyValueLedger.swift
+      - path: Sources/CloudShared/TamperJournal.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.GabrielPrice.ExecutiveDysfunction.ShieldConfiguration
@@ -293,6 +297,8 @@ targets:
       - path: Sources/Shared/Rule.swift
       - path: Sources/Shared/Lockdown.swift
       - path: Sources/Shared/ShieldTemporaryAccess.swift
+      - path: Sources/CloudShared/KeyValueLedger.swift
+      - path: Sources/CloudShared/TamperJournal.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.GabrielPrice.ExecutiveDysfunction.ShieldAction
@@ -333,7 +339,6 @@ targets:
           - MacFilterActivationAuthorizationTests.swift
           - MacFilterSameBootResetSafetyTests.swift
           - MacEnforcementSafetyPersistenceTests.swift
-          - AllowanceSchedulePainterTests.swift
           - DesktopDiagnosticTraceTests.swift
           - MacTemporaryPauseStoreTests.swift
           - DesktopPauseBoundTests.swift
@@ -378,24 +383,12 @@ targets:
     type: bundle.unit-test
     platform: macOS
     sources:
-      - path: Tests/MacConfirmationPassageLayoutTests.swift
       - path: Tests/SharedInterfaceGroupTests.swift
-      - path: Tests/MacWorkspaceLayoutTests.swift
       - path: Tests/BypassHistoryTests.swift
       - path: Tests/CloudLockdownTests.swift
       - path: Tests/TemporaryAllowanceBackoffTests.swift
-      - path: Tests/BlockingSchedulePreviewTests.swift
-      - path: Sources/PresentationShared
-        excludes:
-          - SharedInterfaceSession.swift
-          - SharedInterfaceScreen.swift
-      - path: Sources/MacApp/MacWorkspaceViews.swift
-      - path: Sources/MacApp/MacBlockingTargetsEditor.swift
-      - path: Sources/MacApp/MacConfirmationPassageView.swift
-      - path: Sources/MacApp/MacPassageInput.swift
-      - path: Sources/MacApp/MacLockdownStatusView.swift
+      - path: Sources/PresentationShared/SharedInterfaceGroup.swift
       - path: Sources/MacApp/DesktopRuleEditUnlock.swift
-      - path: Sources/MacApp/MacDesignSystem.swift
       - path: Tests/DesktopEnforcementPolicyTests.swift
       - path: Tests/WebFilterFlowDeciderTests.swift
       - path: Tests/FilterEnforcementStatusTests.swift
@@ -416,7 +409,6 @@ targets:
       - path: Tests/BlockStatusCalendarRuleTests.swift
       - path: Tests/ActivityMonitorCapacityPlanTests.swift
       - path: Sources/Shared/ActivityMonitorCapacityPlan.swift
-      - path: Tests/AllowanceSchedulePainterTests.swift
       - path: Tests/CloudPreferencesTests.swift
       - path: Tests/DesktopDiagnosticTraceTests.swift
       - path: Tests/HoldfastDiagnosticReportTests.swift
@@ -438,7 +430,6 @@ targets:
       - path: Tests/DeviceRuleSelectionTests.swift
       - path: Sources/MacApp/MacTemporaryPauseStore.swift
       - path: Sources/Shared/Lockdown.swift
-      - path: Sources/CloudShared/HoldfastEnforcementIdentities.swift
       - path: Sources/MacWebFilterExtension/FilterStatusPublisher.swift
       - path: Sources/DesktopShared
       - path: Sources/CloudShared

@@ -4,6 +4,91 @@ import XCTest
 #endif
 
 final class SharedInterfaceGroupTests: XCTestCase {
+    func testRetreatCheckpointPassageUsesPlannedEndForBothRequestAndConfirmation() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let deadline = start.addingTimeInterval(1.5 * Lockdown.day)
+        let policy = CloudRetreatChangePolicy(requiresAuthorization: true, unlockDelayDays: 5,
+            repeatConfirmations: true, passageWordCount: 80, confirmationWindowHours: 6, editWindowHours: 1)
+        let configuration = policy.lockdownConfiguration(endingNoLaterThan: deadline)
+        var process = UnlockProcess(startedAt: start)
+        let due = start.addingTimeInterval(Lockdown.day)
+        let waiting = Lockdown.phase(of: process, configuration: configuration, at: start)
+        XCTAssertFalse(waiting.acceptsRetreatPassage)
+        let phase = Lockdown.phase(of: process, configuration: configuration, at: due)
+        XCTAssertEqual(phase, .confirmationDue(unlocksAt: deadline, deadline: due.addingTimeInterval(21_600),
+                                               checkpoint: 1, total: 1))
+        XCTAssertTrue(phase.acceptsRetreatPassage)
+        process.confirmedAt.append(due)
+        XCTAssertEqual(Lockdown.phase(of: process, configuration: configuration, at: due),
+                       .unlocked(editWindowEndsAt: due.addingTimeInterval(3_600)))
+    }
+
+    func testCloudGroupRevisionRejectsEditsDeletionAndConcurrentCreation() {
+        let original = group()
+        let expected = CloudBaseline(blockingGroups: [original])
+        var document = CloudPreferencesDocument(baseline: expected)
+        func matches(_ baseline: CloudBaseline) -> Bool {
+            document.matchesGroupRevision(original.id, baseline: baseline, appDefault: CloudAppDefaultPolicy.unprotected)
+        }
+        XCTAssertTrue(matches(expected))
+        XCTAssertFalse(matches(CloudBaseline()))
+        document.baseline.blockingGroups[0].targets?.windowsPublisherRules.insert("Remote")
+        XCTAssertFalse(matches(expected))
+        document.baseline.blockingGroups = []
+        XCTAssertFalse(matches(expected))
+        XCTAssertTrue(matches(CloudBaseline()))
+        document.baseline.modificationPolicy = .init(severity: "repeatedConfirmations")
+        XCTAssertFalse(matches(CloudBaseline()))
+    }
+
+    func testReclassificationPreservesUncheckedCategoryOnExistingWebsite() throws {
+        var original = group()
+        original.targets?.websiteCategories = ["social", "education"]
+        var draft = SharedInterfaceGroup(original)
+        draft.categories = ["social"]
+        draft.domainCategories = [.init(domain: "example.com", category: "education", source: "heuristic")]
+        let saved = try draft.merging(into: original)
+        XCTAssertEqual(saved.targets?.websiteCategories, ["social"])
+        XCTAssertEqual(saved.targets?.domains.first?.source, "heuristic")
+    }
+
+    @MainActor
+    func testShieldPassageCannotOutliveRequestOrNormalLifetime() async throws {
+        let now = Date()
+        let store = SharedInterfaceChallengeStore()
+        let expiry = now.addingTimeInterval(15)
+        let short = store.issue(passage: "confirm", revision: "r", now: now, expiresBy: expiry) { _ in
+            XCTFail("Expired request was granted")
+        }
+        XCTAssertEqual(short.expiry, expiry)
+        do {
+            try await store.submit(id: short.id, typed: "confirm", revision: "r", now: expiry)
+            XCTFail("Expected an expired passage")
+        } catch let error as SharedInterfaceError { XCTAssertTrue(error.endsChallenge) }
+        XCTAssertFalse(store.isOpen(short.id))
+        let long = store.issue(passage: "confirm", revision: "r", now: now, expiresBy: .distantFuture) { _ in }
+        XCTAssertEqual(long.expiry, now.addingTimeInterval(1_800))
+    }
+
+    func testSnapshotHistoryKeepsNewestWholeEventsAndNonemptyReflections() throws {
+        let events = (0...1_000).map { i in
+            BypassEvent.emergencyDisable(at: Date(timeIntervalSince1970: Double(i)), recoveryWarningLive: false)
+        }
+        var history = events
+        history[999].reflection = "  "
+        history[1_000].reflection = "I am taking a break."
+        let rows = SharedInterfaceHistory.rows(history, iso: { String($0.timeIntervalSince1970) })
+        XCTAssertEqual(rows.count, 1_000)
+        XCTAssertEqual(rows.first?["id"], events[1].id.uuidString)
+        XCTAssertNil(rows[998]["reflection"])
+        let data = try SharedInterfaceHistory.encodeReply(["snapshot": ["bypasses": rows]], budget: 1_000)
+        XCTAssertLessThanOrEqual(data.count, 1_000)
+        let reply = try JSONDecoder().decode([String: [String: [[String: String]]]].self, from: data)
+        let last = try XCTUnwrap(reply["snapshot"]?["bypasses"]?.last)
+        XCTAssertEqual(last["id"], history[1_000].id.uuidString)
+        XCTAssertEqual(last["reflection"], history[1_000].reflection)
+    }
+
     func testPassageComparisonKeepsAlignmentAndSupportsMaximumBackoff() {
         let short = PassageDiff.compare(typed: "river stray flows home", passage: "river quietly flows home")
         XCTAssertEqual(short.map(\.kind), [.matched, .incorrect, .missing, .matched, .matched])
@@ -191,17 +276,16 @@ final class SharedInterfaceGroupTests: XCTestCase {
     @MainActor
     func testMatchedPassageSurvivesAFixableFailureButNotAnEndingOne() async throws {
         let store = SharedInterfaceChallengeStore()
-        var fixed = false, runs = 0
+        var runs = 0
         let issued = store.issue(passage: "keep the promise", revision: "r1") { _ in
             runs += 1
-            if !fixed { throw SharedInterfaceError("The filter is not ready yet.") }
+            if runs == 1 { throw SharedInterfaceError("The filter is not ready yet.") }
         }
         do {
             try await store.submit(id: issued.id, typed: "Keep  the promise", revision: "r1")
             XCTFail("The action failed, so the submission must fail")
         } catch let error as SharedInterfaceError { XCTAssertFalse(error.endsChallenge) }
         XCTAssertTrue(store.isOpen(issued.id), "A fixable failure must not spend the passage")
-        fixed = true
         try await store.submit(id: issued.id, typed: "keep the promise", revision: "r1")
         XCTAssertEqual(runs, 2)
         XCTAssertFalse(store.isOpen(issued.id), "Success spends the passage")

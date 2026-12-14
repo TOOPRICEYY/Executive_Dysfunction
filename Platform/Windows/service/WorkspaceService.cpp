@@ -119,10 +119,26 @@ Json WorkspaceService::Handle(const Json& request) {
         if (!workspace_) throw std::runtime_error(loadProblem_);
         if (request.at("version") != 1 || !named || request.at("id").get<std::string>().size() != 36) throw std::runtime_error("Invalid protocol request");
         if (request.at("command").at("type") == "saveGroup") {
+            const auto& group = request.at("command").at("group");
+            // Existing paths on a saved group may belong to an uninstalled app; do not
+            // let a missing legacy path prevent stricter edits on a locked group.
+            std::set<std::string> existingPaths;
+            if (group.is_object() && group.contains("id") && group.at("id").is_string()) {
+                const auto groupId = group.at("id").get<std::string>();
+                for (const auto& saved : workspace_->document().at("groups")) {
+                    if (saved.at("id") == groupId) {
+                        for (const auto& app : saved.at("applications")) existingPaths.insert(Folded(app.get<std::string>()));
+                        break;
+                    }
+                }
+            }
             std::wstring_convert<std::codecvt_utf8_utf16<char16_t>, char16_t> codec;
-            std::vector<std::u16string> paths;
-            for (const auto& path : request.at("command").at("group").at("applications")) paths.push_back(codec.from_bytes(path.get<std::string>()));
-            if (!validate_(paths)) throw std::runtime_error("One of these application files is missing, protected, or redirected. Choose the installed executable again.");
+            std::vector<std::u16string> newPaths;
+            for (const auto& path : group.at("applications")) {
+                const auto raw = path.get<std::string>();
+                if (!existingPaths.contains(Folded(raw))) newPaths.push_back(codec.from_bytes(raw));
+            }
+            if (!newPaths.empty() && !validate_(newPaths)) throw std::runtime_error("One of these application files is missing, protected, or redirected. Choose the installed executable again.");
         }
         auto result = workspace_->Handle(request.at("command"), time.now, time.day, time.minute);
         if (result.contains("snapshot")) {
@@ -138,6 +154,7 @@ Json WorkspaceService::Handle(const Json& request) {
                 group["status"] = "unsupported";
                 group["detail"] = unconfirmed ? "Waiting for a successful filter acknowledgement; blocking is not confirmed."
                     : "No application filters are active, so this group is not blocking right now.";
+                group.erase("now");
             }
             // An application that no longer resolves is not filtered; only its groups say so.
             if (!unresolved_.empty()) for (auto& group : snapshot["groups"]) if (group["status"] == "blocking") {
@@ -146,11 +163,19 @@ Json WorkspaceService::Handle(const Json& request) {
                 if (missing) {
                     group["status"] = "unsupported";
                     group["detail"] = "An application in this group is no longer at its saved path, so it is not blocked; the group's other applications still are. Choose the installed executable again.";
+                    group.erase("now");
                 }
             }
         }
         reply["ok"] = true; reply["result"] = result;
-    } catch (const std::exception& error) { reply["error"] = error.what(); }
+    } catch (const holdfast::ChallengeEndedError& error) {
+        reply["error"] = error.what();
+        reply["challengeEnded"] = true;
+    } catch (const nlohmann::json::exception&) {
+        reply["error"] = "Invalid protocol request.";
+    } catch (const std::exception& error) {
+        reply["error"] = error.what();
+    }
     return reply;
 }
 void WorkspaceService::Serve() {
@@ -160,25 +185,51 @@ void WorkspaceService::Serve() {
         return;
     }
     SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
+    HANDLE connectEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!connectEvent) {
+        if (log_) log_(L"workspace-pipe-event-failed", GetLastError());
+        LocalFree(descriptor);
+        return;
+    }
+    // Keep a single persistent pipe handle across DisconnectNamedPipe -> ConnectNamedPipe
+    // so there is no destroy/recreate race or pipe-squatting window between requests.
+    HANDLE pipe = INVALID_HANDLE_VALUE;
     DWORD retry = 1000;
     while (WaitForSingleObject(stop_, 0) == WAIT_TIMEOUT) {
-        HANDLE pipe = CreateNamedPipeW(HoldfastWorkspacePipe, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 4 * 1024 * 1024, 512 * 1024, 5000, &security);
         if (pipe == INVALID_HANDLE_VALUE) {
-            // FIRST_PIPE_INSTANCE refuses a name another process already holds. Keep
-            // trying with backoff rather than leaving the interface disconnected for good.
-            const DWORD error = GetLastError();
-            if (log_ && retry == 1000) log_(L"workspace-pipe-create-failed", error);
-            if (WaitForSingleObject(stop_, retry) != WAIT_TIMEOUT) break;
-            retry = std::min<DWORD>(retry * 2, 60000);
-            continue;
+            pipe = CreateNamedPipeW(HoldfastWorkspacePipe, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 4 * 1024 * 1024, 512 * 1024, 5000, &security);
+            if (pipe == INVALID_HANDLE_VALUE) {
+                // FIRST_PIPE_INSTANCE refuses a name another process already holds. Keep
+                // trying with backoff rather than leaving the interface disconnected for good.
+                const DWORD error = GetLastError();
+                if (log_ && retry == 1000) log_(L"workspace-pipe-create-failed", error);
+                if (WaitForSingleObject(stop_, retry) != WAIT_TIMEOUT) break;
+                retry = std::min<DWORD>(retry * 2, 60000);
+                continue;
+            }
+            retry = 1000;
         }
-        retry = 1000;
-        OVERLAPPED connect{}; connect.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        ResetEvent(connectEvent);
+        OVERLAPPED connect{}; connect.hEvent = connectEvent;
         DWORD unused = 0;
         bool connected = ConnectNamedPipe(pipe, &connect) != FALSE;
-        if (!connected) { const auto error = GetLastError(); connected = error == ERROR_PIPE_CONNECTED || (error == ERROR_IO_PENDING && WaitIO(pipe, connect, stop_, INFINITE, unused)); }
-        CloseHandle(connect.hEvent);
+        if (!connected) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_PIPE_CONNECTED) {
+                connected = true;
+            } else if (error == ERROR_IO_PENDING) {
+                connected = WaitIO(pipe, connect, stop_, INFINITE, unused);
+            } else if (error == ERROR_NO_DATA) {
+                DisconnectNamedPipe(pipe);
+                continue;
+            } else {
+                if (log_) log_(L"workspace-pipe-connect-failed", error);
+                CloseHandle(pipe);
+                pipe = INVALID_HANDLE_VALUE;
+                continue;
+            }
+        }
         if (connected) {
             std::string input(512 * 1024, '\0'); DWORD bytes = 0;
             if (Transfer(pipe, input.data(), static_cast<DWORD>(input.size()), false, stop_, bytes)) {
@@ -195,8 +246,17 @@ void WorkspaceService::Serve() {
                     }
                 } catch (...) { /* malformed request: no state changes, disconnect */ }
             }
+            if (!DisconnectNamedPipe(pipe)) {
+                if (log_) log_(L"workspace-pipe-disconnect-failed", GetLastError());
+                CloseHandle(pipe);
+                pipe = INVALID_HANDLE_VALUE;
+            }
         }
-        DisconnectNamedPipe(pipe); CloseHandle(pipe);
     }
+    if (pipe != INVALID_HANDLE_VALUE) {
+        DisconnectNamedPipe(pipe);
+        CloseHandle(pipe);
+    }
+    CloseHandle(connectEvent);
     LocalFree(descriptor);
 }

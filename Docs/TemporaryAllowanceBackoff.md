@@ -1,9 +1,10 @@
 # Temporary allowance passage backoff
 
-Build 88 adds an optional per-Blocking-Group **Passage backoff** setting beneath Allow temporary access on iOS and macOS.
+Build 88 added an optional per-Blocking-Group **passage backoff** setting. In the shared group editor it sits in the **Temporary access** section, under **Allow temporary access**, as **Make the passage longer with each use**, with **Back to the base length after (days)** as its reset interval. The same editor is used on iOS, macOS, and Windows.
 
-Build 90 separates **Temporary access policy** from **Change protection**, with
-independent passage lengths. Existing lengths are preserved when opening the
+Build 90 separated the temporary access policy (the editor's **Temporary access**
+section) from change protection (its **Lock** section), with independent passage
+lengths. Existing lengths are preserved when opening the
 editor. Equivalent and strictly stronger changes, including enabling backoff,
 do not need an unlock; weaker or mixed changes still do. A non-blocking warning
 appears when permanent changes are equally easy or easier than temporary access,
@@ -42,7 +43,7 @@ The updated helper explains this on the block page. Existing helper installation
 
 ## Suspension status
 
-The top of the group editor and its dashboard row show **Temporarily allowed until [time]**. The label disappears at expiry. While a grant is still inside its wait, the dashboard row stays a blocking row with an "Access requested · opens at [time]" line and a **Cancel request** button. The schedule preview remains the saved schedule, not a claim that it is currently enforcing. iOS dashboard counts exclude temporarily allowed rules and also surface retreat-only allowances. Mac status merges local allowances with fresh provider-reported browser allowances; a stale provider heartbeat is not used as current UI evidence.
+While a grant is open, the group's dashboard row reads **Paused · blocks again at [time]** (or **Paused · still blocked now by [group]** when another group covers the same sites). The status returns to the schedule at expiry. While a grant is still inside its wait, the group reads **Access opens [time] · blocking until then** and its dashboard row stays a blocking row with an **Access requested · opens [time]** line and a **Cancel request** button. The schedule preview remains the saved schedule, not a claim that it is currently enforcing. iOS dashboard counts exclude temporarily allowed rules and also surface retreat-only allowances. Mac status merges local allowances with fresh provider-reported browser allowances; a stale provider heartbeat is not used as current UI evidence.
 
 ## Verification and boundaries
 
@@ -50,6 +51,6 @@ Automated coverage includes linear growth, exact reset boundaries, restart persi
 
 No live blocking preferences were changed during testing. Physical iPhone allowance grants, active Mac extension/helper upgrades, and the whole real-browser/native allowance cycle remain manual checks.
 
-UI regression notes: the new toggle was initially at the edge of the visible scroll area, so the test now scrolls it fully into view and waits for its accessibility value. A simulator Busy launch failure was resolved by restarting only the simulator. The final backoff-toggle and dashboard-tab rerun passed, with screenshots inspected. The existing 11 UI tests also passed in the broader run.
+UI regression notes (build 88, from the native SwiftUI editor that the shared interface has since replaced): the new toggle was initially at the edge of the visible scroll area, so the test now scrolls it fully into view and waits for its accessibility value. A simulator Busy launch failure was resolved by restarting only the simulator. The final backoff-toggle and dashboard-tab rerun passed, with screenshots inspected. The existing 11 UI tests also passed in the broader run.
 
-Final verification: **431 macOS tests and 165 iOS unit tests passed**. Build 88 installed at `/Applications/Holdfast.app`; deep/strict code signature and version verified. No app relaunch, live filter toggle, root helper restart, commit, or external deployment was performed. Screenshots are in `Docs/AllowanceBackoff-2026-09-20/`.
+Final verification: **431 macOS tests and 165 iOS unit tests passed**. Build 88 installed at `/Applications/Holdfast.app`; deep/strict code signature and version verified. No app relaunch, live filter toggle, root helper restart, commit, or external deployment was performed. The build 88 screenshots showed the retired native editor and are no longer kept in the repository; they remain in git history (`Docs/AllowanceBackoff-2026-09-20/`, last present at commit `98c5ec6`).

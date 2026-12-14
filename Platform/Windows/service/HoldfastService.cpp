@@ -1,11 +1,15 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winsvc.h>
+#include <objbase.h>
+#include <shlobj.h>
 #include <strsafe.h>
 #include <cstdarg>
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <set>
 #include <string>
 #include <chrono>
 #include <memory>
@@ -29,7 +33,11 @@ ULONGLONG gLastFailureLogTick = 0;
 std::filesystem::path PolicyPath();
 
 void AppendDiagnostic(const wchar_t* format, ...) {
-    const auto directory = PolicyPath().parent_path();
+    static std::mutex logMutex;
+    std::lock_guard lock(logMutex);
+    const auto policyPath = PolicyPath();
+    if (policyPath.empty()) return;
+    const auto directory = policyPath.parent_path();
     const auto current = directory / L"enforcement.log";
     const auto previous = directory / L"enforcement.previous.log";
     HANDLE file = ::CreateFileW(
@@ -38,13 +46,21 @@ void AppendDiagnostic(const wchar_t* format, ...) {
     if (file == INVALID_HANDLE_VALUE) return;
 
     LARGE_INTEGER size{};
-    if (::GetFileSizeEx(file, &size) && size.QuadPart >= 1024 * 1024) {
+    bool needsBom = ::GetFileSizeEx(file, &size) && size.QuadPart == 0;
+    if (size.QuadPart >= 1024 * 1024) {
         ::CloseHandle(file);
         ::MoveFileExW(current.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING);
         file = ::CreateFileW(
             current.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) return;
+        needsBom = true;
+    }
+
+    DWORD written = 0;
+    if (needsBom) {
+        const wchar_t bom = 0xFEFF;
+        ::WriteFile(file, &bom, sizeof(bom), &written, nullptr);
     }
 
     SYSTEMTIME now{};
@@ -59,7 +75,6 @@ void AppendDiagnostic(const wchar_t* format, ...) {
     ::StringCchVPrintfW(message + prefix, ARRAYSIZE(message) - prefix, format, arguments);
     va_end(arguments);
     ::StringCchCatW(message, ARRAYSIZE(message), L"\r\n");
-    DWORD written = 0;
     ::WriteFile(file, message, static_cast<DWORD>(::wcslen(message) * sizeof(wchar_t)), &written, nullptr);
     ::CloseHandle(file);
 }
@@ -81,10 +96,11 @@ void SetState(DWORD state, DWORD error = NO_ERROR) {
 }
 
 std::filesystem::path PolicyPath() {
-    wchar_t data[MAX_PATH]{};
-    DWORD length = ::GetEnvironmentVariableW(L"ProgramData", data, ARRAYSIZE(data));
-    if (!length || length >= ARRAYSIZE(data)) return {};
-    return std::filesystem::path(data) / L"Holdfast" / L"policy.bin";
+    PWSTR folder = nullptr;
+    if (FAILED(::SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DEFAULT, nullptr, &folder)) || !folder) return {};
+    std::filesystem::path result(folder);
+    ::CoTaskMemFree(folder);
+    return result / L"Holdfast" / L"policy.bin";
 }
 
 bool LoadPolicy(ED_GUARD_POLICY& policy) {
@@ -110,16 +126,31 @@ uint64_t Now() {
         std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
-void WriteStatus(const char* phase, const holdfast::PolicyState& state, size_t paths, DWORD error) {
-    const auto target = PolicyPath().parent_path() / L"status.json";
-    const auto temporary = PolicyPath().parent_path() / L"status.tmp";
-    std::ofstream out(temporary, std::ios::trunc);
+void WriteStatus(const char* phase, const holdfast::PolicyState& state, size_t paths, DWORD error, bool force = false) {
+    const auto policyPath = PolicyPath();
+    if (policyPath.empty()) return;
+    static std::string lastSignature;
+    static ULONGLONG lastWriteTick = 0;
+    const std::string signature = std::string(phase) + "|" + std::to_string(state.revision()) + "|"
+        + std::to_string(state.deadline()) + "|" + std::to_string(paths) + "|" + std::to_string(error);
+    const ULONGLONG tick = ::GetTickCount64();
+    // Skip redundant 1-second rewrites when status is unchanged, while still refreshing
+    // the heartbeat well within the UI's 10-second freshness window.
+    if (!force && signature == lastSignature && lastWriteTick != 0 && tick - lastWriteTick < 5000) return;
+
+    const auto directory = policyPath.parent_path();
+    const auto target = directory / L"status.json";
+    const auto temporary = directory / L"status.tmp";
+    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
     out << "{\"schemaVersion\":1,\"capability\":\"application-network-only\",\"phase\":\"" << phase
         << "\",\"updatedAtUnixSeconds\":" << Now() << ",\"revision\":" << state.revision()
         << ",\"validUntilUnixSeconds\":" << state.deadline() << ",\"applications\":" << paths
         << ",\"filters\":" << paths * 2 << ",\"errorCode\":" << error << "}\n";
     out.close();
-    if (out) ::MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (out && ::MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        lastSignature = signature;
+        lastWriteTick = tick;
+    }
 }
 
 bool SafeResolvedPath(const std::u16string& path) {
@@ -184,6 +215,12 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
     if (!gStatusHandle) return;
     gStopEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!gStopEvent) { SetState(SERVICE_STOPPED, ::GetLastError()); return; }
+    const auto policyPath = PolicyPath();
+    if (policyPath.empty()) {
+        ::CloseHandle(gStopEvent);
+        SetState(SERVICE_STOPPED, ERROR_PATH_NOT_FOUND);
+        return;
+    }
     SetState(SERVICE_RUNNING);
     AppendDiagnostic(L"event=service-start");
 
@@ -194,7 +231,7 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
     uint64_t acceptedRevision = 0;
     if (!ReadAcceptedRevision(acceptedRevision)) {
         AppendDiagnostic(L"event=revision-barrier-unreadable");
-        WriteStatus("error", *state, 0, ERROR_INVALID_DATA);
+        WriteStatus("error", *state, 0, ERROR_INVALID_DATA, true);
         ::CloseHandle(gStopEvent);
         SetState(SERVICE_STOPPED, ERROR_INVALID_DATA);
         return;
@@ -207,7 +244,7 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
 #ifdef HOLDFAST_WORKSPACE
     std::unique_ptr<WorkspaceService> workspace;
     try {
-        workspace = std::make_unique<WorkspaceService>(PolicyPath().parent_path(), gStopEvent, SafeResolvedPaths,
+        workspace = std::make_unique<WorkspaceService>(policyPath.parent_path(), gStopEvent, SafeResolvedPaths,
             [](const wchar_t* event, unsigned long code) { AppendDiagnostic(L"event=%ls error=%lu", event, code); });
     }
     catch (...) { AppendDiagnostic(L"event=workspace-load-failed"); }
@@ -249,10 +286,25 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
                 planned = desired; // Nothing to rebuild.
             } else {
                 const auto result = enforcer->Replace(enforceable);
+                if (!result.failedPaths.empty()) {
+                    unresolved.insert(unresolved.end(), result.failedPaths.begin(), result.failedPaths.end());
+                    AppendDiagnostic(L"event=wfp-path-failed count=%lu", static_cast<unsigned long>(result.failedPaths.size()));
+                }
                 lastError = result.errorCode;
                 reconciled = result.success;
-                applied = result.success ? enforceable : std::vector<std::u16string>{};
-                planned = result.success ? desired : std::vector<std::u16string>{};
+                if (result.success) {
+                    if (result.failedPaths.empty()) {
+                        applied = enforceable;
+                    } else {
+                        std::set<std::u16string> failed(result.failedPaths.begin(), result.failedPaths.end());
+                        applied.clear();
+                        for (const auto& path : enforceable) if (!failed.contains(path)) applied.push_back(path);
+                    }
+                    planned = desired;
+                } else {
+                    if (result.filtersAdded == 0) applied.clear();
+                    planned.clear();
+                }
                 if (result.success || ShouldLogFailure()) AppendDiagnostic(
                     L"event=wfp-reconcile revision=%llu ruleCount=%lu wfpFilters=%lu success=%u stage=%ls error=%lu",
                     state->revision(), static_cast<unsigned long>(enforceable.size()), result.filtersAdded,
@@ -268,7 +320,7 @@ void WINAPI ServiceMain(DWORD, wchar_t**) {
 #ifdef HOLDFAST_WORKSPACE
     workspace.reset(); // Stop event cancels pending IPC before the service exits.
 #endif
-    WriteStatus("stopped", *state, 0, ERROR_SUCCESS);
+    WriteStatus("stopped", *state, 0, ERROR_SUCCESS, true);
     AppendDiagnostic(L"event=service-stop");
     ::CloseHandle(gStopEvent);
     SetState(SERVICE_STOPPED);

@@ -8,7 +8,7 @@ final class DeviceActivityMonitorExtension: DeviceActivityMonitor {
         guard let descriptor = MonitorDescriptor.parse(activity) else { return }
         switch descriptor {
         case let .lockdown(sessionID):
-            SharedConfiguration.loadTimedLockdowns().first { $0.id == sessionID }?.reconcile()
+            SharedConfiguration.loadTimedLockdowns().first { $0.id == sessionID }?.reconcile(at: trustedNow())
         case let .window(ruleID, windowID):
             guard let rule = enabledRule(id: ruleID),
                   let window = rule.windows.first(where: { $0.id == windowID }),
@@ -51,9 +51,15 @@ final class DeviceActivityMonitorExtension: DeviceActivityMonitor {
         guard let descriptor = MonitorDescriptor.parse(activity) else { return }
         switch descriptor {
         case let .lockdown(sessionID):
-            // Delayed callbacks from stopMonitoring must not release a still
-            // active commitment. Session IDs are never reused.
-            SharedConfiguration.loadTimedLockdowns().first { $0.id == sessionID }?.reconcile()
+            // Delayed callbacks from stopMonitoring — or an early end caused by
+            // advancing the wall clock — must not release an active commitment.
+            let now = trustedNow()
+            if let session = SharedConfiguration.loadTimedLockdowns().first(where: { $0.id == sessionID }) {
+                session.reconcile(at: now)
+                if session.isActive(at: now) {
+                    rescheduleLockdownMonitor(session, trustedNow: now)
+                }
+            }
         case .window, .usage:
             EnforcementEngine.clear(storeNamed: descriptor.storeName)
         case let .allowance(ruleID):
@@ -91,6 +97,28 @@ final class DeviceActivityMonitorExtension: DeviceActivityMonitor {
         EnforcementEngine.apply(
             rule,
             to: ManagedSettingsStore(named: MonitorDescriptor.usage(ruleID: ruleID).storeName)
+        )
+    }
+
+    private func trustedNow() -> Date {
+        let defaults = UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard
+        ClockTamperGuard.shared.installIfNeeded(defaults: defaults)
+        return ClockTamperGuard.shared.conservativeNow()
+    }
+
+    private func rescheduleLockdownMonitor(_ session: TimedLockdownSession, trustedNow: Date) {
+        let wallNow = Date()
+        let remaining = max(15 * 60, session.endsAt.timeIntervalSince(trustedNow))
+        let calendar = Calendar.current
+        let components: Set<Calendar.Component> = [.year, .month, .day, .hour, .minute, .second]
+        let schedule = DeviceActivitySchedule(
+            intervalStart: calendar.dateComponents(components, from: wallNow),
+            intervalEnd: calendar.dateComponents(components, from: wallNow.addingTimeInterval(remaining)),
+            repeats: false
+        )
+        try? DeviceActivityCenter().startMonitoring(
+            MonitorDescriptor.lockdown(sessionID: session.id).activityName,
+            during: schedule
         )
     }
 

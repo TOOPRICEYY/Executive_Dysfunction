@@ -150,6 +150,17 @@ final class LockdownTests: XCTestCase {
         ).isEmpty)
     }
 
+    func testShieldRequestExcludesRulesHeldByTimedLockdown() {
+        var held = BlockingRule()
+        held.lockdownPolicy.allowsTimeExtensions = true
+        var free = BlockingRule()
+        free.lockdownPolicy.allowsTimeExtensions = true
+        let ids = ShieldTemporaryAccessCoordinator.eligibleRuleIDs(
+            rules: [held, free], at: start, currentlyEnforcedRuleIDs: [held.id, free.id],
+            lockdownRuleIDs: [held.id], targetIsSelected: { _ in true })
+        XCTAssertEqual(ids, [free.id])
+    }
+
     func testShieldEligibilityUsesActuallyEnforcingStoreProvenance() {
         var scheduled = BlockingRule()
         scheduled.lockdownPolicy.allowsTimeExtensions = true

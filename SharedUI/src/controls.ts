@@ -217,3 +217,24 @@ export function unlockView(
       return { title: "Locked", request: "Start unlock…" };
   }
 }
+
+/**
+ * A group's unlock as the host tracks it. Hosts that send no `unlock` say
+ * only whether the group can be loosened now (`canEdit`).
+ */
+export function groupUnlock(
+  group: Pick<Group, "unlock" | "canEdit">,
+): UnlockState {
+  if (group.unlock && (group.unlock.phase !== "idle" || !group.canEdit))
+    return group.unlock;
+  return { phase: group.canEdit ? "unlocked" : "idle" };
+}
+/** The lock in a few words: "Not locked", "Locked", "Unlocked until …". */
+export function lockTitle(
+  group: Pick<Group, "unlock" | "canEdit" | "changePolicy">,
+  format: (iso: string) => string,
+): string {
+  return group.changePolicy.kind === "none"
+    ? "Not locked"
+    : unlockView(groupUnlock(group), format).title;
+}

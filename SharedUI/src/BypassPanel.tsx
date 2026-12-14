@@ -12,7 +12,8 @@ export function BypassPanel({
 }: {
   snapshot: Snapshot;
   initiallyOpen: boolean;
-  onHistory(id: string): void;
+  /** Opens Bypass history on this group (or "all"), for the period shown here. */
+  onHistory(id: string, days: number): void;
 }) {
   const [open, setOpen] = useRemembered(
     "holdfast.ui.bypasses-expanded",
@@ -56,7 +57,7 @@ export function BypassPanel({
             <button
               key={g.id}
               className="bypass-row"
-              onClick={() => onHistory(g.id)}
+              onClick={() => onHistory(g.id, period)}
             >
               <span>{g.name}</span>
               <strong>
@@ -69,7 +70,7 @@ export function BypassPanel({
       {!counts.length && (
         <p className="quiet-note">No temporary access used in this period.</p>
       )}
-      <button className="link" onClick={() => onHistory("all")}>
+      <button className="link" onClick={() => onHistory("all", period)}>
         Bypass history
       </button>
     </Collapsible>

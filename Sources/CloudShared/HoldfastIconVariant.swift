@@ -12,14 +12,7 @@ enum HoldfastIconVariant {
         "terminalViolet"
     ]
 
-    /// The catalog's primary `AppIcon` holds this variant, so it is the one
-    /// iOS shows before the app has ever run.
-    static let primaryTheme = "light"
-    static let primaryHighlight = "themeDefault"
-
-    static var primaryAssetName: String {
-        assetName(theme: primaryTheme, highlight: primaryHighlight)
-    }
+    static let primaryAssetName = "AppIcon"
 
     /// Whether `theme` and `highlight` resolve to the primary icon rather than
     /// to an alternate that has to be installed at runtime.
@@ -30,6 +23,7 @@ enum HoldfastIconVariant {
     static func assetName(theme: String, highlight: String) -> String {
         let normalizedTheme = theme == "dark" ? "Dark" : "Light"
         let normalizedHighlight = highlights.contains(highlight) ? highlight : "themeDefault"
+        if normalizedTheme == "Light", normalizedHighlight == "themeDefault" { return primaryAssetName }
         return "HoldfastIcon\(normalizedTheme)\(normalizedHighlight.uppercasingFirstCharacter)"
     }
 

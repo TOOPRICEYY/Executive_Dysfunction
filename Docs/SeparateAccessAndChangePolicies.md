@@ -15,8 +15,8 @@ it or shortening the reset period still needs authorization.
 
 ## Independent settings
 
-Blocking Group editors on macOS and iOS now have separate **Temporary access
-policy** and **Change protection** sections. An optional persisted
+The shared Blocking Group editor (iOS, macOS, and Windows) has separate
+**Temporary access** and **Lock** (change protection) sections. An optional persisted
 `temporaryAccessPassageWordCount` decouples access from edit passages; old files
 retain their existing length, and the editor freezes that length before changes.
 Temporary access controls passage length, duration cap, and backoff. Change

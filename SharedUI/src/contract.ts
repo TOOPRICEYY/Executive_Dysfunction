@@ -48,6 +48,8 @@ export type Capability =
    * answers `setGroupOnDevice`, `setAddsNewGroups` and `completeDeviceSetup`.
    */
   | "deviceRules"
+  /** The host enforces `budget.dailyMinutes` (a daily usage limit). */
+  | "dailyLimit"
   /**
    * `hallPass` describes this device's hall passes; groups carry
    * `hallPassAllowed` and `hallPassEligible`; the host answers `useHallPass`,
@@ -317,6 +319,10 @@ export interface RetreatGroup {
   temporaryPolicy?: TemporaryPolicy;
   /** As `Group.temporaryPassageWords`, for this copy. */
   temporaryPassageWords?: number;
+  /** As `Group.suspendedUntil`, for this copy. */
+  suspendedUntil?: string;
+  /** As `Group.accessOpensAt`, for this copy. */
+  accessOpensAt?: string;
   /** As `Group.alsoBlockedBy`, for this copy. */
   alsoBlockedBy?: AlsoBlockedBy[];
 }
@@ -501,6 +507,8 @@ export interface Bypass {
     | "hallPass"
     | "peek"
     | "bonusPeek";
+  /** What the person wrote when asking for temporary access, if anything. */
+  reflection?: string;
   /** With "hallPass": the typed explanation. */
   explanation?: string;
   /** With "bonusPeek": the minutes it cost, 1–30. */
@@ -552,6 +560,17 @@ export interface Snapshot {
   accessRequest?: { id: string; groupIDs: string[]; minutes?: number };
   /** With `deviceRules`. */
   deviceRules?: DeviceRules;
+  /**
+   * A problem the host wants shown on the main screen, in its own words
+   * (e.g. it could not read the workspace). Shown, never used to decide.
+   */
+  errorMessage?: string;
+  /**
+   * The host could not reach its workspace (Windows: the service pipe), so
+   * `groups` and `retreats` are not current. The UI must not read this as
+   * "nothing is blocked"; it keeps the last groups it saw, marked stale.
+   */
+  workspaceUnavailable?: boolean;
   /** With `hallPass`. */
   hallPass?: HallPass;
   /** With `peek`. */
@@ -564,6 +583,7 @@ export interface LockdownLock {
 }
 export type Command =
   | { type: "snapshot" }
+  | { type: "dismissError" }
   | { type: "setAppearance"; key: "theme" | "accent"; value: string }
   | { type: "setEnforcement"; revision: string; enabled: boolean }
   | { type: "enforcementAction"; revision: string; id: string }
@@ -581,8 +601,6 @@ export type Command =
     }
   | { type: "requestGroupUnlock"; revision: string; groupID: string }
   | { type: "requestRetreatEnd"; revision: string; retreatID: string }
-  /** Without `retreatForm` the host opens its own retreat editor. */
-  | { type: "createRetreat"; revision: string }
   | { type: "saveRetreat"; revision: string; retreat: RetreatDraft }
   /** Without groups and hours the host opens its own lockdown window. */
   | {
@@ -596,6 +614,7 @@ export type Command =
   | { type: "endLockdown"; revision: string; sessionID: string }
   | { type: "installPreset"; revision: string; presetID: string }
   | { type: "pickApplications"; groupID: string }
+  | { type: "discardGroupSelection"; groupID: string }
   | { type: "diagnostics"; names?: boolean; copy?: boolean }
   | { type: "exportDiagnostics"; names: boolean }
   | { type: "classifyWebsites"; domains: string[] }
@@ -846,9 +865,13 @@ export function isSnapshot(value: unknown): value is Snapshot {
           "peek",
           "bonusPeek",
         ].includes(b.reason) &&
+        (b.reflection === undefined || typeof b.reflection === "string") &&
         (b.explanation === undefined || typeof b.explanation === "string") &&
         (b.bonusCostMinutes === undefined || peekLength(b.bonusCostMinutes)),
     ) &&
+    (s.errorMessage === undefined || typeof s.errorMessage === "string") &&
+    (s.workspaceUnavailable === undefined ||
+      typeof s.workspaceUnavailable === "boolean") &&
     (s.enforcement.headline === undefined ||
       typeof s.enforcement.headline === "string") &&
     (s.enforcement.problem === undefined ||
@@ -913,6 +936,8 @@ export function isSnapshot(value: unknown): value is Snapshot {
               isTemporaryPolicy(r.temporaryPolicy)) &&
             (r.temporaryPassageWords === undefined ||
               integer(r.temporaryPassageWords, 20, 38400)) &&
+            (r.suspendedUntil === undefined || isDate(r.suspendedUntil)) &&
+            (r.accessOpensAt === undefined || isDate(r.accessOpensAt)) &&
             (r.alsoBlockedBy === undefined || isAlsoBlockedBy(r.alsoBlockedBy)),
         ))) &&
     (s.schedule === undefined ||

@@ -116,6 +116,14 @@ enum ScreenTimeResetGate {
         case unlockFirst(String)
     }
 
+    static func hold(for session: TimedLockdownSession) -> Hold {
+        let configuration = session.exitConfiguration
+        return Hold(name: "A lockdown",
+            passageWordCount: max(configuration.passageWordCount, session.earlyExitPassage.split(separator: " ").count),
+            hasWait: configuration.isEnabled && (configuration.unlockDelayDays > 0 || configuration.repeatConfirmations),
+            isUnlocked: false)
+    }
+
     static func requirement(for holds: [Hold]) -> Requirement {
         let holding = holds.filter { !$0.isUnlocked }
         guard !holding.isEmpty else { return .confirmation }
@@ -162,9 +170,8 @@ extension AppModel {
                 hasWait: (policy?.requiresAuthorization ?? false) && ((policy?.unlockDelayDays ?? 0) > 0 || (policy?.repeatConfirmations ?? false)),
                 isUnlocked: (policy?.requiresAuthorization ?? false) && unlocked))
         }
-        for session in activeTimedLockdowns {
-            holds.append(.init(name: "A lockdown", passageWordCount: session.earlyExitPassage.split(separator: " ").count,
-                hasWait: false, isUnlocked: false))
+        for session in timedLockdowns where session.isActive(at: now) {
+            holds.append(ScreenTimeResetGate.hold(for: session))
         }
         return holds
     }

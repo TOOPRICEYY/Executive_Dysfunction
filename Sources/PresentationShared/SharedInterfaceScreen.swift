@@ -4,10 +4,13 @@ import FamilyControls
 import UIKit
 #endif
 
-/// The packaged web bundle is the same build as Windows. Only OS-owned
-/// surfaces are native: pickers, open/save panels, the share sheet and the
-/// Screen Time prompt. The native editors open only if the bundle is missing.
+/// The shared bundle owns the workspace. Keep recovery independent of WebKit.
 struct SharedInterfaceScreen: View {
+    private enum Phase {
+        case checking, loading(URL), connected(URL), failed(String)
+    }
+
+    @State private var phase = Phase.checking
     @StateObject private var session: SharedInterfaceSession
     @AppStorage("executiveDysfunction.interfaceTheme") private var appearanceTheme = "light"
     init(model: SharedInterfaceNativeModel) {
@@ -16,44 +19,42 @@ struct SharedInterfaceScreen: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let assets = Bundle.main.resourceURL?.appendingPathComponent("SharedUI"),
-               FileManager.default.fileExists(atPath: assets.appendingPathComponent("index.html").path) {
-                HoldfastWebView(assets: assets) { data in try await session.handle(data) }
-                    #if os(iOS)
-                    // The bundle pads for the status bar and home indicator itself
-                    // (viewport-fit=cover), so it draws edge to edge. The keyboard
-                    // still resizes the view.
-                    .ignoresSafeArea(.container)
-                    #endif
-            } else {
-                ContentUnavailableView("Shared interface missing", systemImage: "exclamationmark.triangle",
-                    description: Text("Build SharedUI before packaging. Advanced native controls remain available; enforcement has not been changed."))
-                Button("Advanced native controls") { session.showAdvancedControls = true }
-                    .padding()
+            switch phase {
+            case .checking:
+                ProgressView("Checking interface…").task { checkBundle() }
+            case .loading(let assets), .connected(let assets):
+                HoldfastWebView(assets: assets, onReloading: {
+                    phase = .loading(assets)
+                }, onLoadFailure: {
+                    phase = .failed("The interface stopped responding after WebKit tried to reload it.")
+                }) { data in
+                    if case .loading = phase { phase = .connected(assets) }
+                    return try await session.handle(data)
+                }
+                #if os(iOS)
+                // The bundle pads for the status bar and home indicator itself.
+                .ignoresSafeArea(.container)
+                .onDisappear { session.closePickers() }
+                #endif
+                .overlay {
+                    if case .loading = phase {
+                        // A broken script can leave navigation successful but the page blank.
+                        ProgressView("Opening Holdfast…").task {
+                            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                            if case .loading = phase {
+                                phase = .failed("The interface didn’t connect to Holdfast.")
+                            }
+                        }
+                    }
+                }
+            case .failed(let reason):
+                InterfaceRecoveryView(model: session.model, reason: reason) { phase = .checking }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Matches the bundle's --bg, so nothing flashes before the page paints.
         .background(canvas.ignoresSafeArea())
         .preferredColorScheme(appearanceTheme == "dark" ? .dark : .light)
-        .sheet(isPresented: $session.showAdvancedControls) {
-            #if os(macOS)
-            // The Mac view brings its own header with Close and the actions a
-            // window toolbar would hold. It may be narrower than the main window.
-            MacContentView(embedded: true, onClose: { session.showAdvancedControls = false })
-                .environmentObject(session.model)
-                .frame(minWidth: 1040, idealWidth: 1240, minHeight: 620, idealHeight: 760)
-            #else
-            VStack(spacing: 0) {
-                HStack {
-                    Text("Advanced native controls").font(.headline)
-                    Spacer()
-                    Button("Close") { session.showAdvancedControls = false }
-                }
-                .padding()
-                ContentView().environmentObject(session.model)
-            }
-            #endif
-        }
         #if os(iOS)
         .sheet(isPresented: $session.pickingApplications, onDismiss: { session.finishPicker(accept: false) }) {
             NavigationStack {
@@ -64,12 +65,22 @@ struct SharedInterfaceScreen: View {
                     }
             }
         }
-        .onDisappear { session.finishPicker(accept: false) }
         // The system share sheet decides where an exported report goes.
         .sheet(isPresented: Binding(get: { session.sharing != nil }, set: { if !$0 { session.sharing = nil; session.model.discardExportedDiagnostics() } })) {
             IOSShareSheet(items: session.sharing ?? [])
         }
         #endif
+    }
+
+    private func checkBundle() {
+        guard let assets = Bundle.main.resourceURL?.appendingPathComponent("SharedUI"),
+              ["index.html", "app.js"].allSatisfy({
+                  FileManager.default.isReadableFile(atPath: assets.appendingPathComponent($0).path)
+              }) else {
+            phase = .failed("The app’s interface files are missing or unreadable. Check for an app update.")
+            return
+        }
+        phase = .loading(assets)
     }
 
     private var canvas: Color {
@@ -78,6 +89,51 @@ struct SharedInterfaceScreen: View {
             : Color(red: 244 / 255, green: 241 / 255, blue: 233 / 255)
     }
 }
+
+private struct InterfaceRecoveryView: View {
+    @ObservedObject var model: SharedInterfaceNativeModel
+    let reason: String
+    let retry: () -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("Holdfast couldn’t load", systemImage: "exclamationmark.triangle")
+        } description: {
+            Text(reason)
+            Text("Reloading leaves your rules and lockdowns unchanged.")
+            #if os(macOS)
+            Text(model.enforcement.isBlockingDisabled ? "Web blocking is off." :
+                FilterEnforcementSummary.description(for: model.enforcementHealth))
+            #else
+            Text("Screen Time access: \(model.authorizationDescription)")
+            #endif
+        } actions: {
+            Button("Reload interface", action: retry).buttonStyle(.borderedProminent)
+            #if os(macOS)
+            FilterRecoveryView(controller: model.enforcement, reset: model.resetDesktopEnforcementWithoutRestart)
+            #endif
+        }
+    }
+}
+
+#if os(macOS)
+private struct FilterRecoveryView: View {
+    @ObservedObject var controller: MacEnforcementController
+    let reset: () -> Void
+
+    var body: some View {
+        if let status = controller.enforcementResetStatus { Text(status) }
+        if DesktopEnforcementActionGate.offers(.resetEnforcement, in: controller.actionGateState) {
+            Text("The web filter is safety locked. Resetting checks connectivity and leaves blocking off.")
+            Button("Reset enforcement without restart") {
+                guard DesktopEnforcementActionGate.offers(.resetEnforcement, in: controller.actionGateState) else { return }
+                reset()
+            }
+            .disabled(controller.isResettingEnforcement || controller.isRemoving)
+        }
+    }
+}
+#endif
 
 #if os(iOS)
 private struct IOSShareSheet: UIViewControllerRepresentable {

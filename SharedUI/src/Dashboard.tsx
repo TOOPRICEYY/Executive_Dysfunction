@@ -6,7 +6,13 @@ import {
   Plus,
   ShieldCheck,
 } from "@phosphor-icons/react";
-import type { Group, Peek, Preset, Snapshot } from "./contract.ts";
+import type {
+  Group,
+  Peek,
+  Preset,
+  RetreatGroup,
+  Snapshot,
+} from "./contract.ts";
 import {
   byNow,
   changePolicyText,
@@ -19,6 +25,7 @@ import {
   relativeMoment,
   retreatGroupEnforced,
   unenforcedNote,
+  websiteSupport,
 } from "./presentation.ts";
 import { useCompact, useNow } from "./hooks.ts";
 import { GroupRow, RetreatGroupRow } from "./GroupRows.tsx";
@@ -104,6 +111,7 @@ export function Dashboard({
   onAction,
   onDiagnostics,
   onAccess,
+  onRetreatAccess,
   onCancelAccess,
   hallPass,
   peek,
@@ -116,18 +124,21 @@ export function Dashboard({
   /** Absent: the host has no retreats, so nothing about them is shown. */
   onRetreats?: () => void;
   onLockdown?: () => void;
-  onHistory(id: string): void;
+  onHistory(id: string, days?: number): void;
   onEnforcement?: () => void;
   onAction?: (id: string) => void;
   onDiagnostics?: () => void;
   /** Absent: the host has no temporary access. */
   onAccess?: (group: Group) => void;
+  /** Temporary access on a running Retreat's copy of a group. */
+  onRetreatAccess?: (group: RetreatGroup) => void;
   onCancelAccess?: (groupID: string) => void;
   /** Absent: the host has no hall passes. Needs `snapshot.hallPass`. */
   hallPass?: HallPassActions;
   /** Absent: the host has no peeks. Needs `snapshot.peek`. */
   peek?: PeekActions;
 }) {
+  const websites = websiteSupport(snapshot);
   const compact = useCompact();
   const confirmed = enforcementConfirmed(snapshot);
   useNow(30_000);
@@ -165,9 +176,9 @@ export function Dashboard({
   const passBack = pass ? nextBackText(pass) : null;
   const passActive = pass ? activeHallPassText(pass, snapshot.groups) : null;
   const hallPassAction = pass && passState && hallPass && (
-    <div className="hall-pass-action" data-hall-pass-action>
+    <div className="action-group" data-hall-pass-action>
       <button
-        className="hall-pass-button"
+        className="quick-action"
         disabled={busy || !passState.usable}
         onClick={hallPass.onOpen}
       >
@@ -175,7 +186,7 @@ export function Dashboard({
         {hallPassButtonText(pass)}
       </button>
       {(passState.reason || passBack) && (
-        <p className="hall-pass-note">
+        <p className="action-note">
           {passState.reason && (
             <span data-hall-pass-unavailable>{passState.reason}</span>
           )}
@@ -191,9 +202,9 @@ export function Dashboard({
   const peekListed = peeks ? peekChooserGroups(snapshot.groups) : [];
   const peekPenalties = peeks ? peekPenaltiesText(peeks) : null;
   const peekAction = peeks && peek && (
-    <div className="hall-pass-action" data-peek-action>
+    <div className="action-group" data-peek-action>
       <button
-        className="hall-pass-button"
+        className="quick-action"
         disabled={busy || !peekListed.length}
         onClick={peek.onOpen}
         aria-label={`Peeks: ${peekHeaderText(peeks)}`}
@@ -201,7 +212,7 @@ export function Dashboard({
         <Eye size={15} aria-hidden="true" />
         <span data-peek-summary>{peekHeaderText(peeks)}</span>
       </button>
-      <p className="hall-pass-note">
+      <p className="action-note">
         <span data-peek-terms>
           {peekLengthText(peeks)} each · one per group every{" "}
           {peeks.intervalHours} h
@@ -241,10 +252,34 @@ export function Dashboard({
   const groupsPanel = (
     <section className="object-panel" aria-label="Blocking Groups">
       <header className="panel-heading">
-        <h2>Blocking Groups</h2>
+        <h2>Blocking groups</h2>
         <span className="count-badge">{total}</span>
+        {!compact && (onNew || (presets.length > 0 && total > 0)) && (
+          <div className="group-actions">
+            {presets.length > 0 && total > 0 && (
+              <PresetMenu
+                presets={presets}
+                disabled={busy}
+                onPick={(p) => onPreset?.(p)}
+              />
+            )}
+            {onNew && (
+              <button className="primary" disabled={busy} onClick={onNew}>
+                <Plus size={15} weight="bold" aria-hidden="true" />
+                New blocking group
+              </button>
+            )}
+          </div>
+        )}
       </header>
-      {total === 0 ? (
+      {total === 0 && snapshot.workspaceUnavailable ? (
+        // No groups arrived because the workspace could not be read, not
+        // because there are none: never invite starting from scratch.
+        <p className="panel-empty" data-workspace-empty>
+          Your groups cannot be shown until this device reconnects to its
+          blocking service.
+        </p>
+      ) : total === 0 ? (
         presets.length ? (
           <PresetGrid
             presets={presets}
@@ -254,8 +289,9 @@ export function Dashboard({
           />
         ) : (
           <p className="panel-empty">
-            Create a Blocking Group to choose apps, websites and when they are
-            blocked.
+            {websites
+              ? "Create a Blocking Group to choose apps, websites and when they are blocked."
+              : "Create a Blocking Group to choose apps and when they are blocked."}
           </p>
         )
       ) : (
@@ -279,6 +315,7 @@ export function Dashboard({
                 group={g}
                 note={note}
                 busy={busy}
+                websites={websites}
                 onEdit={() => edit(g)}
                 access={
                   onAccess && onCancelAccess
@@ -299,7 +336,9 @@ export function Dashboard({
                 group={g}
                 enforced={retreatGroupEnforced(g, snapshot)}
                 note={note}
+                busy={busy}
                 onOpen={() => onRetreats?.()}
+                onAccess={onRetreatAccess && (() => onRetreatAccess(g))}
               />
             ))}
           {!!search &&
@@ -339,8 +378,10 @@ export function Dashboard({
             </span>
             <small>{r.groupNames.join(" · ")}</small>
             {r.detail && <small data-retreat-detail>{r.detail}</small>}
+            <span className="chip">
+              {changePolicyText(r.changePolicyLabel)}
+            </span>
           </span>
-          <span className="chip">{changePolicyText(r.changePolicyLabel)}</span>
           <ArrowUpRight size={14} weight="bold" aria-hidden="true" />
         </button>
       ))}
@@ -373,56 +414,47 @@ export function Dashboard({
       {peeks && runningPeeks(peeks).length > 0 && (
         <PeekBanner peek={peeks} groups={snapshot.groups} />
       )}
-      <header
-        className={`now-header${compact ? " hero" : ""}${compact && blocking ? " is-blocking" : ""}`}
-      >
-        <h1>{nowHeadline(snapshot)}</h1>
-        <p className="heading-detail" data-testid="dashboard-next-change">
-          {nextLine(snapshot)}
-        </p>
-        {snapshot.lockdown && (
-          <p className="row-badge" data-lockdown>
-            <ShieldCheck size={13} aria-hidden="true" /> Lockdown:{" "}
-            {snapshot.lockdown.groupNames.join(", ")} · ends{" "}
-            {relativeMoment(snapshot.lockdown.endsAt)}
-          </p>
+      <header className="now-header">
+        <div className="now-status">
+          {blocking && (
+            <ShieldCheck size={28} weight="duotone" aria-hidden="true" />
+          )}
+          <div>
+            <h1>{nowHeadline(snapshot)}</h1>
+            <p className="heading-detail" data-testid="dashboard-next-change">
+              {nextLine(snapshot)}
+            </p>
+            {snapshot.lockdown && (
+              <p className="row-badge" data-lockdown>
+                <ShieldCheck size={13} aria-hidden="true" /> Lockdown:{" "}
+                {snapshot.lockdown.groupNames.join(", ")} · ends{" "}
+                {relativeMoment(snapshot.lockdown.endsAt)}
+              </p>
+            )}
+          </div>
+        </div>
+        {(onLockdown || hallPassAction || peekAction) && (
+          <div className="quick-actions">
+            {onLockdown && (
+              <button
+                className="quick-action"
+                disabled={busy}
+                onClick={onLockdown}
+              >
+                <ShieldCheck size={16} aria-hidden="true" />
+                {lockdownLabel}
+              </button>
+            )}
+            {hallPassAction}
+            {peekAction}
+          </div>
         )}
-        {compact && onLockdown && (
-          <button className="hero-button" disabled={busy} onClick={onLockdown}>
-            <ShieldCheck size={15} aria-hidden="true" />
-            {lockdownLabel}
-          </button>
-        )}
-        {hallPassAction}
-        {peekAction}
       </header>
       {prominent && device}
       <div className={`dashboard-columns${retreatsPanel ? "" : " single"}`}>
         {groupsPanel}
         {retreatsPanel}
       </div>
-      {!compact && (onNew || presets.length > 0 || onLockdown) && (
-        <div className="dashboard-actions">
-          {onNew && (
-            <button className="primary" disabled={busy} onClick={onNew}>
-              New blocking group
-            </button>
-          )}
-          {presets.length > 0 && total > 0 && (
-            <PresetMenu
-              presets={presets}
-              disabled={busy}
-              onPick={(p) => onPreset?.(p)}
-            />
-          )}
-          <span className="spacer" />
-          {onLockdown && (
-            <button disabled={busy} onClick={onLockdown}>
-              {lockdownLabel}
-            </button>
-          )}
-        </div>
-      )}
       {total > 0 && (
         <ScheduleLanes
           snapshot={snapshot}

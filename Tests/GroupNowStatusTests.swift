@@ -18,6 +18,19 @@ final class GroupNowStatusTests: XCTestCase {
     private let weekdays = CloudTimeWindow(weekdays: [2, 3, 4, 5, 6], startMinutes: 9 * 60, endMinutes: 17 * 60)
     private let overnight = CloudTimeWindow(weekdays: [1, 2, 3, 4, 5, 6, 7], startMinutes: 21 * 60, endMinutes: 7 * 60)
 
+    func testDailyUsageShieldOverridesIdleAndMergesWithOvernightBlock() {
+        let now = date(28, 10)
+        func evaluate(_ windows: [CloudTimeWindow], pause: Date? = nil, opens: Date? = nil) -> GroupNowState {
+            GroupNowStatus.evaluate(isEnabled: true, windows: windows, now: now, allowanceUntil: pause,
+                                    accessOpensAt: opens, usageShieldActive: true, calendar: calendar)
+        }
+        XCTAssertEqual(GroupNowStatus.evaluate(isEnabled: true, windows: [], now: now), .idle)
+        XCTAssertEqual(evaluate([]), .blocking(until: date(28, 23, 59)))
+        XCTAssertEqual(evaluate([overnight]), .blocking(until: date(29, 7)))
+        XCTAssertEqual(evaluate([], pause: date(28, 11)), .paused(until: date(28, 11)))
+        XCTAssertEqual(evaluate([], opens: date(28, 11)), .waiting(opensAt: date(28, 11)))
+    }
+
     func testBlockingNowUntilWindowEnd() {
         let state = GroupNowStatus.evaluate(isEnabled: true, windows: [weekdays], now: date(29, 10), calendar: calendar)
         XCTAssertEqual(state, .blocking(until: date(29, 17)))

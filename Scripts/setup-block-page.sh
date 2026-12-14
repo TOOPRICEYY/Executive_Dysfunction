@@ -10,12 +10,14 @@
 #
 # WHAT THIS TRUSTS
 #
-# It creates a root CA and marks it trusted for SSL on this machine, so the
-# block page can answer as x.com and be believed. That CA can impersonate ANY
-# site to this Mac. Its private key stays at
-# /Library/Application Support/ExecutiveDysfunction/blockpage/ca.key, root-owned
-# and 0600. Anyone who reads that key can intercept your TLS. Uninstall removes
-# both the key and the trust setting.
+# Each run generates a fresh ECDSA root CA constrained by X.509 nameConstraints
+# to ONLY the currently blocked domains (and their subdomains), with pathlen:0
+# and IP ranges excluded, valid for 825 days, and marks it trusted in the System
+# keychain so the local block page can answer for blocked sites. Immediately
+# after signing the leaf certificate, the CA private key (ca.key) is deleted so
+# nothing can sign further certificates. Only the leaf key/identity remains in
+# /Library/Application Support/ExecutiveDysfunction/blockpage (root-owned,
+# 0700/0600). Uninstall removes both the trust setting and all generated files.
 
 set -euo pipefail
 
@@ -190,7 +192,7 @@ PASS=$(openssl rand -hex 16)
 printf '%s' "$PASS" > "$DIR/identity.pass"
 chmod 600 "$DIR/identity.pass"
 openssl pkcs12 -export -inkey "$DIR/leaf.key" -in "$DIR/leaf.pem" -certfile "$DIR/ca.pem" \
-  -passout "pass:$PASS" -out "$DIR/identity.p12" 2>/dev/null
+  -passout "file:$DIR/identity.pass" -out "$DIR/identity.p12" 2>/dev/null
 chmod 600 "$DIR/identity.p12" "$DIR/leaf.key"
 
 # Retire the previous CA only now that its replacement is trusted and in use.

@@ -4,7 +4,7 @@ param([Parameter(Mandatory=$true)][string]$PackageDirectory)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'Get-NativeArchitecture.ps1')
-function New-HoldfastProtectedDirectory([string]$Path) {
+function New-HoldfastProtectedDirectory([string]$Path, [bool]$AllowUsersRead = $false) {
     # Created with its protected ACL in one step, so no other user can plant files
     # in it between creation and the ownership/ACL calls below.
     $security = New-Object Security.AccessControl.DirectorySecurity
@@ -12,7 +12,9 @@ function New-HoldfastProtectedDirectory([string]$Path) {
     $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
     $propagation = [Security.AccessControl.PropagationFlags]::None
     $allow = [Security.AccessControl.AccessControlType]::Allow
-    foreach ($entry in @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'), @('S-1-5-32-545', 'ReadAndExecute'))) {
+    $entries = @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'))
+    if ($AllowUsersRead) { $entries += ,@('S-1-5-32-545', 'ReadAndExecute') }
+    foreach ($entry in $entries) {
         $sid = New-Object Security.Principal.SecurityIdentifier($entry[0])
         $rights = [Security.AccessControl.FileSystemRights]$entry[1]
         $security.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, $rights, $inherit, $propagation, $allow)))
@@ -49,7 +51,11 @@ foreach ($binary in $binaries) {
 if (Get-Service HoldfastGuard -ErrorAction SilentlyContinue) {
     throw 'Legacy kernel guard is installed. Remove it through its administrator recovery path before this user-mode test deployment.'
 }
-foreach ($directory in @($destination, $data)) {
+# Program Files needs Users ReadAndExecute so interactive users can launch HoldfastUI.
+# ProgramData holds workspace.json (including private reflections) and is restricted to SYSTEM and Administrators.
+foreach ($dirSpec in @(@{ Path = $destination; AllowUsersRead = $true }, @{ Path = $data; AllowUsersRead = $false })) {
+    $directory = $dirSpec.Path
+    $allowUsersRead = $dirSpec.AllowUsersRead
     if ((Test-Path $directory) -and ((Get-Item $directory).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Refusing reparse-point installation directory: $directory"
     }
@@ -59,14 +65,28 @@ foreach ($directory in @($destination, $data)) {
             throw "Refusing an existing directory not owned by SYSTEM or Administrators: $directory"
         }
     }
-    if (!(Test-Path -LiteralPath $directory)) { New-HoldfastProtectedDirectory $directory }
+    if (!(Test-Path -LiteralPath $directory)) { New-HoldfastProtectedDirectory $directory $allowUsersRead }
     & icacls.exe $directory /setowner '*S-1-5-18' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Cannot set trusted directory ownership' }
-    & icacls.exe $directory /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    if ($allowUsersRead) {
+        & icacls.exe $directory /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    } else {
+        & icacls.exe $directory /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+    }
     if ($LASTEXITCODE -ne 0) { throw 'Cannot protect installation directory' }
 }
 $service = Get-Service HoldfastEnforcement -ErrorAction SilentlyContinue
 if ($service -and $service.Status -ne 'Stopped') { $service.Stop(); $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20)) }
+# Stop any running HoldfastUI instance from the install directory so upgrades can replace HoldfastUI.exe cleanly.
+$installedUI = Join-Path $destination 'HoldfastUI.exe'
+Get-Process -Name 'HoldfastUI' -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -ieq $installedUI } catch { $true }
+} | ForEach-Object {
+    try {
+        [void]$_.CloseMainWindow()
+        if (!$_.WaitForExit(5000)) { $_.Kill(); [void]$_.WaitForExit(5000) }
+    } catch { }
+}
 foreach ($binary in $binaries) {
     $target = Join-Path $destination $binary
     if ((Test-Path $target) -and ((Get-Item $target).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Refusing reparse-point binary' }
@@ -82,6 +102,7 @@ if ($hasUI) {
         if (Test-Path $to) {
             $items = @((Get-Item $to)) + @(Get-ChildItem $to -Recurse -Force)
             if ($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) { throw "Refusing redirected asset directory: $to" }
+            Remove-Item $to -Recurse -Force
         }
         Copy-Item $from $destination -Recurse -Force
     }

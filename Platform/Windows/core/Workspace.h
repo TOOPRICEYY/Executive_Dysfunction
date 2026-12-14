@@ -1,11 +1,18 @@
 #pragma once
 #include <nlohmann/json.hpp>
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace holdfast {
 using Json = nlohmann::json;
+// Thrown by submitChallenge when the passage can no longer be used (expired,
+// consumed, invalidated by a saved change, or no longer satisfies current policy).
+class ChallengeEndedError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 // All times supplied by the trusted host. Renderer values never authorize a grant.
 class Workspace {
 public:

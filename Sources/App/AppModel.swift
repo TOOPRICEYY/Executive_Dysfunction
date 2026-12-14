@@ -42,8 +42,11 @@ final class AppModel: ObservableObject {
         ledger: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard
     )
 
-    var activeTimedLockdowns: [TimedLockdownSession] { timedLockdowns.filter { $0.isActive(at: Date()) } }
-    var lockdownExpirations: [UUID: Date] { TimedLockdownSession.expirations(timedLockdowns, at: Date()) }
+    var activeTimedLockdowns: [TimedLockdownSession] {
+        let now = CloudTrustedTime.now()
+        return timedLockdowns.filter { $0.isActive(at: now) }
+    }
+    var lockdownExpirations: [UUID: Date] { TimedLockdownSession.expirations(timedLockdowns, at: CloudTrustedTime.now()) }
 
     @discardableResult
     func startTimedLockdown(ruleIDs: Set<UUID>, hours: Int) -> Bool {
@@ -60,7 +63,7 @@ final class AppModel: ObservableObject {
             errorMessage = "One of the selected groups has no apps or websites that this iOS device can block. Add its targets first."
             return false
         }
-        let now = Date()
+        let now = CloudTrustedTime.now()
         let session = TimedLockdownSession(rules: selected, startedAt: now,
             endsAt: now.addingTimeInterval(Double(hours) * 3_600),
             earlyExitPassage: CommitmentPassage.generate(wordCount: 80))
@@ -76,17 +79,16 @@ final class AppModel: ObservableObject {
         }
     }
 
-    @discardableResult
-    func endTimedLockdown(_ session: TimedLockdownSession, passage: String) -> Bool {
+    func submitTimedLockdownExit(_ session: TimedLockdownSession, passage: String) -> LockdownExitResult {
         guard let saved = SharedConfiguration.loadTimedLockdowns().first(where: { $0.id == session.id }),
-              CommitmentPassage.matches(passage, passage: saved.earlyExitPassage) else { return false }
+              CommitmentPassage.matches(passage, passage: saved.earlyExitPassage) else { return .failed }
         // A lockdown created on a Mac can require days/checkpoints. Receiving
         // it on iOS must not downgrade that policy to a single passage.
         let exitKey = "lockdown.ios-session-exits.v1"
         var exits = UserDefaults.standard.data(forKey: exitKey).flatMap {
             try? JSONDecoder().decode([UUID: UnlockProcess].self, from: $0)
         } ?? [:]
-        let now = Date()
+        let now = CloudTrustedTime.now()
         let configuration = saved.exitConfiguration
         switch Lockdown.phase(of: exits[saved.id], configuration: configuration, at: now) {
         case .idle, .cancelled: exits[saved.id] = UnlockProcess(startedAt: now)
@@ -96,8 +98,7 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(try? JSONEncoder().encode(exits), forKey: exitKey)
         if configuration.isEnabled {
             guard case .unlocked = Lockdown.phase(of: exits[saved.id], configuration: configuration, at: now) else {
-                errorMessage = "Exit request recorded. The lockdown remains active until its saved delay and confirmation requirements are complete."
-                return false
+                return .recorded
             }
         }
         do {
@@ -107,10 +108,10 @@ final class AppModel: ObservableObject {
             exits.removeValue(forKey: saved.id)
             UserDefaults.standard.set(try? JSONEncoder().encode(exits), forKey: exitKey)
             reconcileSharedLockdowns()
-            return true
+            return .ended
         } catch {
             errorMessage = "Lockdown could not be ended: \(error.localizedDescription)"
-            return false
+            return .failed
         }
     }
 
@@ -243,7 +244,7 @@ final class AppModel: ObservableObject {
     }
 
     var activeRetreats: [CloudRetreat] {
-        retreats.filter { $0.isActive(at: Date()) }
+        retreats.filter { $0.isActive(at: CloudTrustedTime.now()) }
     }
 
     var completedRetreats: [CloudRetreat] {
@@ -264,6 +265,10 @@ final class AppModel: ObservableObject {
     func setAntiUninstall(_ enabled: Bool) {
         guard isAuthorized || !enabled else {
             errorMessage = "Grant Screen Time access before enabling anti-uninstall protection."
+            return
+        }
+        guard enabled || activeTimedLockdowns.isEmpty else {
+            errorMessage = "End all active lockdowns before turning off anti-uninstall protection."
             return
         }
         let protectedRuleIsLocked = rules.contains { isRuleEditingLocked($0.id) }
@@ -471,14 +476,9 @@ final class AppModel: ObservableObject {
 
     func retreatUnlockPhase(for id: UUID, now: Date = CloudTrustedTime.now()) -> UnlockPhase {
         guard let policy = retreatChangePolicy(for: id) else { return .idle }
-        return Lockdown.phase(
-            of: retreatUnlockProcesses[id],
-            configuration: lockdownConfiguration(
-                for: policy,
-                endingNoLaterThan: retreats.first(where: { $0.id == id })?.plannedEnd
-            ),
-            at: now
-        )
+        let ceiling = retreats.first(where: { $0.id == id })?.plannedEnd
+        return Lockdown.phase(of: retreatUnlockProcesses[id],
+            configuration: policy.lockdownConfiguration(endingNoLaterThan: ceiling), at: now)
     }
 
     func refreshRetreatLockdowns(now: Date = CloudTrustedTime.now()) {
@@ -518,14 +518,8 @@ final class AppModel: ObservableObject {
     }
 
     func confirmRetreatUnlock(_ id: UUID, now: Date = CloudTrustedTime.now()) {
-        guard let policy = retreatChangePolicy(for: id),
-              var process = retreatUnlockProcesses[id]
-        else { return }
-        guard case .confirmationDue = Lockdown.phase(
-            of: process,
-            configuration: lockdownConfiguration(for: policy),
-            at: now
-        ) else {
+        guard var process = retreatUnlockProcesses[id],
+              case .confirmationDue = retreatUnlockPhase(for: id, now: now) else {
             errorMessage = "This Retreat confirmation is not due yet, or its deadline has passed."
             refreshRetreatLockdowns(now: now)
             return
@@ -566,24 +560,6 @@ final class AppModel: ObservableObject {
             appDefault: retreatAppDefaultPolicy
         )
         return TemporaryAccessPolicyComparison.warning(changePolicy: effective, temporaryPolicy: effective)
-    }
-
-    private func lockdownConfiguration(
-        for policy: CloudRetreatChangePolicy,
-        endingNoLaterThan ceiling: Date? = nil
-    ) -> LockdownConfiguration {
-        var configuration = LockdownConfiguration()
-        configuration.isEnabled = policy.requiresAuthorization
-        configuration.unlockDelayDays = policy.unlockDelayDays
-        configuration.repeatConfirmations = policy.repeatConfirmations
-        configuration.passageWordCount = policy.passageWordCount
-        configuration.confirmationWindowHours = policy.confirmationWindowHours
-        configuration.editWindowHours = policy.editWindowHours
-        // The wait is capped at the Retreat's own remaining time, so an early
-        // end is always reachable rather than coming due after the Retreat has
-        // already finished by itself.
-        configuration.unlockCeiling = ceiling
-        return configuration
     }
 
     private func updateSystemHardening() {
@@ -746,7 +722,7 @@ final class AppModel: ObservableObject {
         reflection: String? = nil,
         now: Date = Date()
     ) -> Bool {
-        guard TimedLockdownSession.expirations(SharedConfiguration.loadTimedLockdowns(), at: now)[ruleID] == nil else {
+        guard TimedLockdownSession.expirations(SharedConfiguration.loadTimedLockdowns(), at: CloudTrustedTime.now())[ruleID] == nil else {
             errorMessage = "This group is held by a lockdown. End the lockdown before requesting temporary access."
             return false
         }
@@ -954,12 +930,13 @@ final class AppModel: ObservableObject {
 
     func synchronize() {
         guard isAuthorized else { return }
-        let report = scheduler.rebuildMonitoringReport(for: deviceEnforcedRules, appDefault: lockdownConfiguration)
+        let now = CloudTrustedTime.now()
+        let report = scheduler.rebuildMonitoringReport(for: deviceEnforcedRules, appDefault: lockdownConfiguration, lockdownNow: now)
         let failures = report.errors
         monitorBudgetUnmonitored = report.unmonitoredRuleIDs
         clearShieldsOfGroupsOffThisDevice()
         timedLockdowns = SharedConfiguration.loadTimedLockdowns()
-        lockdownMonitoringFailures = scheduler.unmonitoredLockdowns(at: Date())
+        lockdownMonitoringFailures = scheduler.unmonitoredLockdowns(at: now)
         // Groups that were switched off, and every group belonging to a Retreat
         // that has ended, keep shield stores the compiled rules no longer name.
         // Nothing else will ever lift those.
@@ -1110,8 +1087,8 @@ final class AppModel: ObservableObject {
         var document = cloudDocument
         let before = Set(document.baseline.blockingGroups.map(\.id))
         HoldfastPresets.install(preset, into: &document)
-        markLocallyCreated(Set(document.baseline.blockingGroups.map(\.id)).subtracting(before))
-        return commitArchitectureDocument(document, status: "\(preset.name) added")
+        let created = Set(document.baseline.blockingGroups.map(\.id)).subtracting(before)
+        return commitArchitectureDocument(document, status: "\(preset.name) added", locallyCreated: created)
     }
 
     @discardableResult
@@ -1126,7 +1103,6 @@ final class AppModel: ObservableObject {
             return false
         }
         let isNew = !document.baseline.blockingGroups.contains { $0.id == group.id }
-        if isNew { markLocallyCreated([group.id]) }
         if let index = document.baseline.blockingGroups.firstIndex(where: { $0.id == group.id }) {
             document.baseline.blockingGroups[index] = group
         } else {
@@ -1136,6 +1112,7 @@ final class AppModel: ObservableObject {
         return commitArchitectureDocument(
             document,
             status: "Blocking Group saved",
+            locallyCreated: isNew ? [group.id] : [],
             allowingDisabledAdditionID: isNew && !group.isEnabled ? group.id : nil
         )
     }
@@ -1191,7 +1168,7 @@ final class AppModel: ObservableObject {
             errorMessage = "A Retreat must contain at least one Blocking Group."
             return false
         }
-        let now = Date()
+        let now = CloudTrustedTime.now()
         var retreat: CloudRetreat
         var authorizedEditID: UUID?
         if let id, let index = document.retreats.firstIndex(where: { $0.id == id }) {
@@ -1273,7 +1250,7 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    func finishRetreat(_ id: UUID, early: Bool = true, now: Date = Date()) -> Bool {
+    func finishRetreat(_ id: UUID, early: Bool = true, now: Date = CloudTrustedTime.now()) -> Bool {
         var document = cloudDocument
         guard let index = document.retreats.firstIndex(where: { $0.id == id }) else { return false }
         let retreat = document.retreats[index]
@@ -1332,6 +1309,7 @@ final class AppModel: ObservableObject {
     private func commitArchitectureDocument(
         _ source: CloudPreferencesDocument,
         status: String,
+        locallyCreated: Set<UUID> = [],
         allowingDisabledAdditionID: UUID? = nil,
         authorizedEarlyEndRetreatID: UUID? = nil,
         authorizedRetreatEditID: UUID? = nil
@@ -1389,8 +1367,9 @@ final class AppModel: ObservableObject {
         }
         do {
             try cloudStore.save(document)
+            try SharedConfiguration.saveRules(acceptedRules)
+            markLocallyCreated(locallyCreated)
             applyArchitectureDocument(document, projectedRules: acceptedRules)
-            try SharedConfiguration.saveRules(rules)
             refreshRuleLockdowns()
             updateSystemHardening()
             synchronize()
@@ -1489,7 +1468,7 @@ final class AppModel: ObservableObject {
 
     private func localRuleProjection(
         from document: CloudPreferencesDocument,
-        at date: Date = Date()
+        at date: Date = CloudTrustedTime.now()
     ) -> [BlockingRule] {
         let existingByID = Dictionary(
             rules.map { ($0.id, $0) },
@@ -1738,13 +1717,14 @@ final class AppModel: ObservableObject {
                    exitPolicy: session.sharedExitPolicy ?? CloudLockdownExitPolicy(),
                    earlyExitPassage: session.earlyExitPassage)
             }
-            let replica = try lockdownCloudStore.reconcile(localSessions: portable)
+            let now = CloudTrustedTime.now()
+            let replica = try lockdownCloudStore.reconcile(localSessions: portable, at: now)
             for session in local where replica.cancellations[session.id] != nil {
                 try scheduler.endLockdown(session)
             }
             local.removeAll { replica.cancellations[$0.id] != nil }
             let known = Set(local.map(\.id))
-            for shared in replica.active(at: Date()) where !known.contains(shared.id) {
+            for shared in replica.active(at: now) where !known.contains(shared.id) {
                 let snapshots = shared.rules.map { portable in
                     var localRule = CloudRuleBridge.applying(portable, to: rules.first { $0.id == portable.id })
                     if !rules.contains(where: { $0.id == portable.id }) {

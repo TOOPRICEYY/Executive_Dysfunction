@@ -174,6 +174,12 @@ enum DesktopLockdownSessionGate {
         ("30 days", 30 * 86_400)
     ]
 
+    /// A fast wall clock cannot prune a live or future session from the next policy.
+    static func unexpired(_ sessions: [DesktopLockdownSession],
+                          at now: Date = ClockTamperGuard.shared.conservativeNow()) -> [DesktopLockdownSession] {
+        sessions.filter { $0.endsAt > now }
+    }
+
     static func makeSession(
         ruleIDs: Set<UUID>,
         duration: TimeInterval,

@@ -32,9 +32,17 @@ int wmain(int argc, wchar_t** argv) {
     try {
         const auto root = Directory();
         if (argc == 2 && std::wstring(argv[1]) == L"--status") {
-            std::ifstream status(root / L"status.json");
-            if (!status) { std::cerr << "No service status. Install/start HoldfastEnforcement first.\n"; return 2; }
-            std::cout << status.rdbuf();
+            const auto statusPath = root / L"status.json";
+            HANDLE file = CreateFileW(statusPath.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) { std::cerr << "No service status. Install/start HoldfastEnforcement first.\n"; return 2; }
+            char buffer[4096];
+            DWORD read = 0;
+            while (ReadFile(file, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
+                std::cout.write(buffer, static_cast<std::streamsize>(read));
+            }
+            CloseHandle(file);
             return 0;
         }
         if (argc < 2 || (std::wstring(argv[1]) != L"--apply" && std::wstring(argv[1]) != L"--clear")) {
@@ -57,7 +65,9 @@ int wmain(int argc, wchar_t** argv) {
                 std::wstring value(argv[++i]);
                 size_t consumed = 0; seconds = std::stoull(value, &consumed);
                 if (consumed != value.size()) throw std::runtime_error("Invalid duration");
-            } else if (arg == L"--app" && !clear && i + 1 < argc && policy->ruleCount < ED_GUARD_MAX_RULES) {
+            } else if (arg == L"--app" && !clear && i + 1 < argc) {
+                if (policy->ruleCount >= ED_GUARD_MAX_RULES)
+                    throw std::runtime_error("At most 256 --app arguments are supported.");
                 const std::wstring path(argv[++i]);
                 if (path.size() >= ED_GUARD_MAX_PATH_CHARS || !std::filesystem::is_regular_file(path))
                     throw std::runtime_error("Executable must exist and fit the protocol path bound");

@@ -7,13 +7,23 @@ import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const source = join(root, "Brand/Exports/Holdfast-AppIcon-1024.png");
-const exportDirectory = join(root, "Brand/Exports/Variants");
 const iosCatalog = join(root, "Sources/App/Assets.xcassets");
-const macCatalog = join(root, "Sources/MacApp/Assets.xcassets");
-const magick = process.env.MAGICK ?? "/opt/homebrew/bin/magick";
+
+function resolveMagick() {
+  if (process.env.MAGICK) return process.env.MAGICK;
+  try {
+    const found = execFileSync("which", ["magick"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    if (found) return found;
+  } catch {
+    // Fall back to the standard Homebrew location on Apple Silicon.
+  }
+  return "/opt/homebrew/bin/magick";
+}
+
+const magick = resolveMagick();
 
 if (!existsSync(source)) throw new Error(`Missing source icon: ${source}`);
-if (!existsSync(magick)) throw new Error(`ImageMagick was not found at ${magick}`);
+if (!existsSync(magick)) throw new Error(`ImageMagick was not found in PATH or at ${magick}. Set MAGICK to override.`);
 
 const accents = {
   ThemeDefault: { light: "#FFD600", dark: "#47F229" },
@@ -25,7 +35,6 @@ const accents = {
   TerminalViolet: { light: "#A87DFF", dark: "#A87DFF" }
 };
 
-mkdirSync(exportDirectory, { recursive: true });
 const scratch = mkdtempSync(join(tmpdir(), "holdfast-icon-variants-"));
 
 function run(...arguments_) {
@@ -58,17 +67,9 @@ function writePrimaryIOSIconSet(imagePath) {
   }
 }
 
-function writeMacImageSet(assetName, imagePath) {
-  const directory = join(macCatalog, `${assetName}.imageset`);
-  rmSync(directory, { recursive: true, force: true });
-  mkdirSync(directory, { recursive: true });
-  copyFileSync(imagePath, join(directory, "Holdfast-1024.png"));
-  writeFileSync(join(directory, "Contents.json"), `${JSON.stringify({
-    images: [{ filename: "Holdfast-1024.png", idiom: "universal", scale: "1x" }],
-    info: { author: "xcode", version: 1 }
-  }, null, 2)}\n`);
-}
-
+// Alternate icon variants are written to Sources/App/Assets.xcassets for iOS
+// (plus the default variant into iOS AppIcon.appiconset). HoldfastMac uses its
+// primary AppIcon.appiconset rather than per-variant .imageset copies.
 try {
   const accentMask = join(scratch, "accent-mask.png");
   const lightBase = join(scratch, "light-base.png");
@@ -84,17 +85,16 @@ try {
   for (const [accentName, colors] of Object.entries(accents)) {
     for (const theme of ["Light", "Dark"]) {
       const assetName = `HoldfastIcon${theme}${accentName}`;
-      const output = join(exportDirectory, `${assetName}.png`);
+      const output = join(scratch, `${assetName}.png`);
       const color = theme === "Dark" ? colors.dark : colors.light;
       const base = theme === "Dark" ? darkBase : lightBase;
       run(base, "-size", "1024x1024", `xc:${color}`, accentMask, "-composite", output);
-      writeIOSIconSet(assetName, output);
-      writeMacImageSet(assetName, output);
-      // The primary AppIcon has to hold the default variant. When it does not,
-      // a fresh install shows one icon and the app immediately replaces it with
-      // another, which iOS reports to the user as an icon change.
+      // The primary AppIcon holds the light theme-default variant (so a fresh
+      // install never reports an icon change); the other 13 are alternate icons.
       if (assetName === "HoldfastIconLightThemeDefault") {
         writePrimaryIOSIconSet(output);
+      } else {
+        writeIOSIconSet(assetName, output);
       }
     }
   }

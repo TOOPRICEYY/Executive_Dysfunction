@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { DiagnosticsReport } from "./contract.ts";
 import { Modal } from "./components.tsx";
 import { when } from "./view-format.ts";
@@ -20,11 +20,36 @@ export function DiagnosticsDialog({
   const [names, setNames] = useState(false);
   const [report, setReport] = useState<DiagnosticsReport | null>(null);
   const [status, setStatus] = useState("Collecting state…");
+  /** A read, copy or export is in flight; its buttons wait for it. */
+  const [working, setWorking] = useState(false);
+  // Only the latest read may show: switching names on and off quickly must
+  // never leave the other setting's report on screen. Nothing shows after close.
+  const sequence = useRef(0);
+  const mounted = useRef(true);
+  useEffect(
+    () => () => {
+      mounted.current = false;
+    },
+    [],
+  );
   const refresh = async (withNames: boolean) => {
+    const mine = ++sequence.current;
+    setWorking(true);
     setStatus("Collecting state…");
     const next = await load(withNames);
+    if (!mounted.current || mine !== sequence.current) return;
     setReport(next);
+    setWorking(false);
     setStatus(next ? "" : "The report could not be read from this device.");
+  };
+  /** Copy and export act on the report shown; a newer read supersedes them. */
+  const act = async (run: () => Promise<string | null>, failed: string) => {
+    const mine = ++sequence.current;
+    setWorking(true);
+    const message = await run();
+    if (!mounted.current || mine !== sequence.current) return;
+    setWorking(false);
+    setStatus(message ?? failed);
   };
   useEffect(() => {
     void refresh(names);
@@ -98,14 +123,18 @@ export function DiagnosticsDialog({
         )}
       </div>
       <div className="dialog-actions">
-        <button type="button" onClick={() => void refresh(names)}>
+        <button
+          type="button"
+          disabled={working}
+          onClick={() => void refresh(names)}
+        >
           Refresh
         </button>
         <button
           type="button"
-          disabled={!report}
-          onClick={async () =>
-            setStatus((await copy(names)) ?? "The report could not be copied.")
+          disabled={!report || working}
+          onClick={() =>
+            void act(() => copy(names), "The report could not be copied.")
           }
         >
           Copy report
@@ -113,11 +142,11 @@ export function DiagnosticsDialog({
         {exportReport && (
           <button
             type="button"
-            disabled={!report}
-            onClick={async () =>
-              setStatus(
-                (await exportReport(names)) ??
-                  "The report could not be exported.",
+            disabled={!report || working}
+            onClick={() =>
+              void act(
+                () => exportReport(names),
+                "The report could not be exported.",
               )
             }
           >

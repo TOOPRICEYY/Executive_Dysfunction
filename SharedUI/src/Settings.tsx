@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { Moon, Sun } from "@phosphor-icons/react";
 import type {
   AppLockSettings,
   Capability,
@@ -316,6 +317,8 @@ export function Settings({
   );
 }
 
+const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+
 /**
  * How many hall passes each device gets a week. The setting syncs; each device
  * counts its own use. Lowering applies at once; the host holds a raise for 7
@@ -569,6 +572,7 @@ function AppLockForm({
           Turn on change protection
         </label>
         <NumberField
+          free
           label="Unlock wait (days)"
           value={draft.unlockDelayDays}
           min={0}
@@ -584,6 +588,7 @@ function AppLockForm({
           Require daily typed confirmations
         </label>
         <NumberField
+          free
           label="Passage length (words)"
           value={draft.passageWordCount}
           min={20}
@@ -592,6 +597,7 @@ function AppLockForm({
         />
         {draft.repeatConfirmations && (
           <NumberField
+            free
             label="Checkpoint window (hours)"
             value={draft.confirmationWindowHours}
             min={1}
@@ -602,6 +608,7 @@ function AppLockForm({
           />
         )}
         <NumberField
+          free
           label="Editing window (hours)"
           value={draft.editWindowHours}
           min={1}
@@ -621,7 +628,7 @@ function AppLockForm({
       {saved.enabled && (
         <UnlockCard
           unlock={unlock}
-          detail={`Unlocking needs a ${saved.passageWordCount}-word passage, then ${saved.unlockDelayDays} full day(s)${saved.repeatConfirmations ? " with a passage at each daily checkpoint" : ""}. Editing then stays open for ${saved.editWindowHours} hour(s).`}
+          detail={`Unlocking needs a ${saved.passageWordCount}-word passage${saved.unlockDelayDays ? `, then ${count(saved.unlockDelayDays, "full day")}${saved.repeatConfirmations ? " with a passage at each daily checkpoint" : ""}` : ""}. Editing then stays open for ${count(saved.editWindowHours, "hour")}.`}
           busy={busy}
           onRequest={
             send
@@ -683,7 +690,12 @@ export function ThemeSwitch() {
             aria-pressed={theme === value}
             onClick={() => choose("theme", value)}
           >
-            {value}
+            {value === "light" ? (
+              <Sun size={16} aria-hidden="true" />
+            ) : (
+              <Moon size={16} aria-hidden="true" />
+            )}
+            {value === "light" ? "Light" : "Dark"}
           </button>
         ))}
       </div>

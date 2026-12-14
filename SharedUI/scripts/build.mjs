@@ -8,18 +8,29 @@ await copyFile("index.html", "dist/index.html");
 await copyFile("node_modules/react/LICENSE", "dist/React-LICENSE.txt");
 await copyFile("node_modules/react-dom/LICENSE", "dist/ReactDOM-LICENSE.txt");
 await copyFile("node_modules/@phosphor-icons/react/LICENSE", "dist/Phosphor-LICENSE.txt");
-const ctx = await context({
-  entryPoints: ["src/main.tsx"],
+const shared = {
   bundle: true,
-  outfile: "dist/app.js",
   format: "iife",
   target: ["safari16", "chrome109"],
   minify: !process.argv.includes("--serve"),
   sourcemap: false,
   define: { "process.env.NODE_ENV": '"production"' },
+};
+const ctx = await context({
+  ...shared,
+  entryPoints: ["src/main.tsx"],
+  outfile: "dist/app.js",
 });
-await ctx.rebuild();
+// The UI preview fixture is its own script, loaded only with ?preview=1, so
+// the app bundle never carries it.
+const previewCtx = await context({
+  ...shared,
+  entryPoints: ["src/preview-entry.ts"],
+  outfile: "dist/preview.js",
+});
+await Promise.all([ctx.rebuild(), previewCtx.rebuild()]);
 if (process.argv.includes("--serve")) {
+  await previewCtx.watch();
   await ctx.watch();
   const { port } = await ctx.serve({
     servedir: "dist",
@@ -30,5 +41,5 @@ if (process.argv.includes("--serve")) {
     `Shared Holdfast UI: http://127.0.0.1:${port}/?preview=1 (no enforcement)`,
   );
 } else {
-  await ctx.dispose();
+  await Promise.all([ctx.dispose(), previewCtx.dispose()]);
 }

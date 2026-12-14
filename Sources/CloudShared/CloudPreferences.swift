@@ -1584,6 +1584,11 @@ enum CloudAppDefaultRetention {
         defaults.data(forKey: lastKnownKey).flatMap { try? JSONDecoder().decode(CloudAppDefaultPolicy.self, from: $0) }
     }
 
+    static func retreatPolicy(in defaults: any KeyValueLedger,
+                              fallback: CloudRuleLockdownPreference) -> CloudRuleLockdownPreference {
+        lastKnown(in: defaults)?.effectivePolicy ?? fallback
+    }
+
     /// A stable ID for this installation, created on first use.
     static func installationID(in defaults: any KeyValueLedger) -> UUID {
         if let plain = defaults as? UserDefaults,
