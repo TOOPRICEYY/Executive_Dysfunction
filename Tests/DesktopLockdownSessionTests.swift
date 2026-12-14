@@ -326,6 +326,65 @@ final class DesktopLockdownSessionTests: XCTestCase {
         XCTAssertEqual(policy.revision, 7)
         XCTAssertNil(policy.lockdownSessions)
     }
+
+    /// A session the Mac saved in its signed policy before the shared rule
+    /// set: no snapshots, a delayed exit. It decodes with every requirement.
+    func testSessionsSavedByOlderBuildsStillDecodeWithTheirExitLock() throws {
+        let id = UUID()
+        let legacy = """
+        {"schemaVersion":1,"revision":7,"issuedAt":0,"rules":[],"lockdownSessions":[{"id":"\(id.uuidString)",
+         "ruleIDs":["\(ruleID.uuidString)"],"startedAt":1700000000000,"endsAt":1702592000000,
+         "lockdown":{"severity":"repeatedConfirmations","unlockDelayDays":4,"passageWordCount":150,
+          "confirmationWindowHours":24,"editWindowHours":1,"allowsTimeExtensions":false,"maximumTimeExtensionHours":0},
+         "earlyExitPassage":"kept words"}]}
+        """.data(using: .utf8)!
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        let held = try XCTUnwrap(try decoder.decode(DesktopEnforcementPolicy.self, from: legacy).lockdownSessions?.first)
+        XCTAssertEqual(held.id, id)
+        XCTAssertEqual(held.ruleIDs, [ruleID])
+        XCTAssertEqual(held.endsAt.timeIntervalSince(held.startedAt), 30 * 86_400)
+        XCTAssertEqual(held.lockdown.severity, "repeatedConfirmations")
+        XCTAssertEqual(held.lockdown.unlockDelayDays, 4)
+        XCTAssertEqual(held.lockdown.passageWordCount, 150)
+        XCTAssertEqual(held.earlyExitPassage, "kept words")
+        XCTAssertNil(held.ruleSnapshots)
+    }
+
+    // MARK: - One rule set with the iPhone
+
+    func testMacOffersTheSharedDurations() {
+        XCTAssertEqual(DesktopLockdownSessionGate.offeredDurations.map(\.label),
+                       ["1 hour", "4 hours", "12 hours", "24 hours", "3 days", "7 days", "30 days"])
+        XCTAssertEqual(DesktopLockdownSessionGate.offeredDurations.map { Int($0.seconds / 3_600) },
+                       LockdownSessionRules.durationHours(for: .macOS))
+    }
+
+    /// A wait chosen on the iPhone reaches the Mac intact, and the Mac's
+    /// existing exit path enforces it.
+    func testIPhoneChosenWaitIsEnforcedOnTheMac() throws {
+        let choice = try LockdownSessionRules.validate(hours: 168,
+            lock: ["kind": "delay", "words": 40, "delayDays": 2], platform: .iOS).get()
+        let portable = CloudLockdownSession(id: UUID(), rules: [CloudRulePreference(id: ruleID, name: "Socials")],
+            startedAt: now, endsAt: now.addingTimeInterval(choice.duration), exitPolicy: choice.exitPolicy,
+            earlyExitPassage: "saved iphone passage")
+        let decoded = try JSONDecoder().decode(CloudLockdownSession.self, from: JSONEncoder().encode(portable))
+        let imported = DesktopLockdownSession.fromCloud(decoded)
+        XCTAssertEqual(imported.lockdown.severity, "delayed")
+        XCTAssertEqual(imported.lockdown.unlockDelayDays, 2)
+        XCTAssertEqual(imported.lockdown.passageWordCount, 40)
+        XCTAssertFalse(DesktopLockdownSessionGate.passageMatches("wrong", session: imported))
+        XCTAssertTrue(DesktopLockdownSessionGate.passageMatches("saved iphone passage", session: imported))
+        let exit = DesktopRuleEditUnlock(policy: imported.lockdown, process: UnlockProcess(startedAt: now))
+        guard case .waiting = exit.phase(for: imported.lockdown, at: now.addingTimeInterval(2 * 86_400 - 60)) else {
+            return XCTFail("The iPhone's two-day wait must hold on the Mac")
+        }
+        guard case .unlocked = exit.phase(for: imported.lockdown, at: now.addingTimeInterval(2 * 86_400)) else {
+            return XCTFail("The wait ends when it says")
+        }
+        // Round-tripped back, it is the same policy the iPhone saved.
+        XCTAssertEqual(imported.cloudSession(currentRules: []).exitPolicy, choice.exitPolicy)
+    }
 }
 
 /// Republishing unchanged policy saves the filter configuration and restarts

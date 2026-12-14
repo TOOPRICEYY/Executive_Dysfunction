@@ -85,4 +85,80 @@ final class TimedLockdownSessionTests: XCTestCase {
         XCTAssertEqual(RuleScheduler.estimatedStoreCount(rules: rules, sessions: [session], at: now), 31)
         XCTAssertEqual(RuleScheduler.estimatedStoreCount(rules: rules, sessions: [session], at: session.endsAt), 11)
     }
+
+    // MARK: - Exit locks chosen on the iPhone
+
+    func testPassageLockReleasesOnTheFirstCorrectPassage() {
+        let session = TimedLockdownSession(rules: [], startedAt: now, endsAt: now.addingTimeInterval(3_600),
+            earlyExitPassage: "a", sharedExitPolicy: CloudLockdownExitPolicy(passageWordCount: 20))
+        XCTAssertTrue(session.advancingExit(nil, at: now).releases)
+    }
+
+    func testLegacySessionWithoutPolicyStillReleasesOnItsPassage() {
+        let session = TimedLockdownSession(rules: [], startedAt: now, endsAt: now.addingTimeInterval(3_600), earlyExitPassage: "a")
+        XCTAssertTrue(session.advancingExit(nil, at: now).releases)
+    }
+
+    func testDelayLockRecordsTheRequestAndReleasesOnlyAfterTheWait() {
+        let session = TimedLockdownSession(rules: [], startedAt: now, endsAt: now.addingTimeInterval(7 * 86_400),
+            earlyExitPassage: "a", sharedExitPolicy: CloudLockdownExitPolicy(severity: "delayed", unlockDelayDays: 2))
+        let first = session.advancingExit(nil, at: now)
+        XCTAssertFalse(first.releases)
+        XCTAssertEqual(first.process?.startedAt, now)
+        // Typing again early neither releases nor restarts the wait.
+        let again = session.advancingExit(first.process, at: now.addingTimeInterval(86_400))
+        XCTAssertFalse(again.releases)
+        XCTAssertEqual(again.process, first.process)
+        XCTAssertTrue(session.advancingExit(again.process, at: now.addingTimeInterval(2 * 86_400)).releases)
+    }
+
+    func testCheckpointLockNeedsEveryCheckpointAndCancelsWhenOneIsMissed() {
+        let session = TimedLockdownSession(rules: [], startedAt: now, endsAt: now.addingTimeInterval(7 * 86_400),
+            earlyExitPassage: "a", sharedExitPolicy: CloudLockdownExitPolicy(severity: "repeatedConfirmations", unlockDelayDays: 2))
+        var step = session.advancingExit(nil, at: now)
+        XCTAssertFalse(step.releases)
+        step = session.advancingExit(step.process, at: now.addingTimeInterval(86_400 + 60))
+        XCTAssertFalse(step.releases, "One of two checkpoints is not enough")
+        step = session.advancingExit(step.process, at: now.addingTimeInterval(2 * 86_400 + 60))
+        XCTAssertTrue(step.releases)
+
+        // Missing the second checkpoint's window starts over from the beginning.
+        var missed = session.advancingExit(nil, at: now)
+        missed = session.advancingExit(missed.process, at: now.addingTimeInterval(86_400 + 60))
+        let late = now.addingTimeInterval(3 * 86_400 + 60)
+        let restarted = session.advancingExit(missed.process, at: late)
+        XCTAssertFalse(restarted.releases)
+        XCTAssertEqual(restarted.process?.startedAt, late)
+    }
+
+    /// A session saved on the phone by an older build: no `sharedExitPolicy`
+    /// key at all. It decodes and keeps the 80-word passage exit.
+    func testLocalSessionSavedByOlderBuildStillDecodes() throws {
+        let id = UUID()
+        let json = """
+        {"id":"\(id.uuidString)","rules":[],"startedAt":\(now.timeIntervalSinceReferenceDate),
+         "endsAt":\(now.timeIntervalSinceReferenceDate + 168 * 3_600),"earlyExitPassage":"old eighty words"}
+        """
+        let session = try JSONDecoder().decode(TimedLockdownSession.self, from: Data(json.utf8))
+        XCTAssertEqual(session.id, id)
+        XCTAssertNil(session.sharedExitPolicy)
+        XCTAssertEqual(session.exitConfiguration.passageWordCount, 80)
+        XCTAssertFalse(session.exitConfiguration.repeatConfirmations)
+        XCTAssertEqual(session.exitConfiguration.unlockDelayDays, 0)
+        XCTAssertEqual(session.endsAt, now.addingTimeInterval(168 * 3_600))
+    }
+
+    func testNewIPhoneSessionKeepsItsChosenLockThroughSaveAndScreenTimeReset() throws {
+        let choice = try LockdownSessionRules.validate(hours: 72,
+            lock: ["kind": "delay", "words": 150, "delayDays": 1], platform: .iOS).get()
+        let session = TimedLockdownSession(rules: [], startedAt: now, endsAt: now.addingTimeInterval(choice.duration),
+            earlyExitPassage: CommitmentPassage.generate(wordCount: choice.exitPolicy.passageWordCount),
+            sharedExitPolicy: choice.exitPolicy)
+        let decoded = try JSONDecoder().decode(TimedLockdownSession.self, from: JSONEncoder().encode(session))
+        XCTAssertEqual(decoded.sharedExitPolicy, choice.exitPolicy)
+        XCTAssertGreaterThanOrEqual(decoded.earlyExitPassage.split(separator: " ").count, 150)
+        guard case .unlockFirst = ScreenTimeResetGate.requirement(for: [ScreenTimeResetGate.hold(for: decoded)]) else {
+            return XCTFail("Clearing Screen Time must not skip the chosen wait")
+        }
+    }
 }

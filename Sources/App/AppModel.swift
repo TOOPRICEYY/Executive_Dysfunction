@@ -49,9 +49,15 @@ final class AppModel: ObservableObject {
     var lockdownExpirations: [UUID: Date] { TimedLockdownSession.expirations(timedLockdowns, at: CloudTrustedTime.now()) }
 
     @discardableResult
-    func startTimedLockdown(ruleIDs: Set<UUID>, hours: Int) -> Bool {
-        guard isAuthorized, !ruleIDs.isEmpty, (1...168).contains(hours) else {
-            errorMessage = "Connect Screen Time, select groups, and choose a duration between one hour and seven days."
+    func startTimedLockdown(ruleIDs: Set<UUID>, hours: Int,
+                            exitPolicy: CloudLockdownExitPolicy = LockdownSessionRules.defaultExitPolicy) -> Bool {
+        guard isAuthorized, !ruleIDs.isEmpty, LockdownSessionRules.durationHours(for: .iOS).contains(hours) else {
+            errorMessage = "Connect Screen Time, select groups, and choose one of the offered durations."
+            return false
+        }
+        // The same exit locks the Mac offers, and nothing outside them.
+        guard LockdownSessionRules.isOffered(exitPolicy) else {
+            errorMessage = LockdownSessionRules.Problem.lock.message
             return false
         }
         let selected = rules.filter { ruleIDs.contains($0.id) }
@@ -66,7 +72,8 @@ final class AppModel: ObservableObject {
         let now = CloudTrustedTime.now()
         let session = TimedLockdownSession(rules: selected, startedAt: now,
             endsAt: now.addingTimeInterval(Double(hours) * 3_600),
-            earlyExitPassage: CommitmentPassage.generate(wordCount: 80))
+            earlyExitPassage: CommitmentPassage.generate(wordCount: exitPolicy.passageWordCount),
+            sharedExitPolicy: exitPolicy)
         do {
             try scheduler.startLockdown(session)
             timedLockdowns = SharedConfiguration.loadTimedLockdowns()
@@ -89,18 +96,10 @@ final class AppModel: ObservableObject {
             try? JSONDecoder().decode([UUID: UnlockProcess].self, from: $0)
         } ?? [:]
         let now = CloudTrustedTime.now()
-        let configuration = saved.exitConfiguration
-        switch Lockdown.phase(of: exits[saved.id], configuration: configuration, at: now) {
-        case .idle, .cancelled: exits[saved.id] = UnlockProcess(startedAt: now)
-        case .confirmationDue: exits[saved.id]?.confirmedAt.append(now)
-        case .waiting, .unlocked: break
-        }
+        let step = saved.advancingExit(exits[saved.id], at: now)
+        exits[saved.id] = step.process
         UserDefaults.standard.set(try? JSONEncoder().encode(exits), forKey: exitKey)
-        if configuration.isEnabled {
-            guard case .unlocked = Lockdown.phase(of: exits[saved.id], configuration: configuration, at: now) else {
-                return .recorded
-            }
-        }
+        guard step.releases else { return .recorded }
         do {
             try scheduler.endLockdown(saved)
             try lockdownCloudStore.recordAuthorizedCancellation(id: saved.id, endsAt: saved.endsAt)

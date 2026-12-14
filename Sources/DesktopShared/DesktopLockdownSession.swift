@@ -163,16 +163,14 @@ extension DesktopEnforcementPolicy {
 /// Starting and ending sessions. Pure, so the rules about what a session may do
 /// are testable without a filter or a UI.
 enum DesktopLockdownSessionGate {
-    /// Durations offered in the UI. Multi-day is the intended use.
-    static let offeredDurations: [(label: String, seconds: TimeInterval)] = [
-        ("1 hour", 3_600),
-        ("4 hours", 4 * 3_600),
-        ("12 hours", 12 * 3_600),
-        ("24 hours", 86_400),
-        ("3 days", 3 * 86_400),
-        ("7 days", 7 * 86_400),
-        ("30 days", 30 * 86_400)
-    ]
+    /// Durations offered in the UI, from the rule set the iPhone shares.
+    /// Multi-day is the intended use.
+    static let offeredDurations: [(label: String, seconds: TimeInterval)] =
+        LockdownSessionRules.durationHours(for: .macOS).map { hours in
+            let label = hours < 24 ? "\(hours) \(hours == 1 ? "hour" : "hours")"
+                : "\(hours / 24) \(hours == 24 ? "day" : "days")"
+            return (hours == 24 ? "24 hours" : label, TimeInterval(hours) * 3_600)
+        }
 
     /// A fast wall clock cannot prune a live or future session from the next policy.
     static func unexpired(_ sessions: [DesktopLockdownSession],

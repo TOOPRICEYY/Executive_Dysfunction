@@ -195,4 +195,122 @@ final class CloudLockdownTests: XCTestCase {
         let store = ICloudLockdownStore(ledger: InMemoryKeyValueLedger(), legacyDefaults: plist, cloud: cloud)
         XCTAssertEqual(try store.reconcile(localSessions: [], at: now).active(at: now), [held])
     }
+
+    // MARK: - One rule set for iPhone and Mac
+
+    func testBothHostsOfferExactlyTheSameDurationsIncludingThirtyDays() {
+        XCTAssertEqual(LockdownSessionRules.durationHours(for: .macOS), [1, 4, 12, 24, 72, 168, 720])
+        XCTAssertEqual(LockdownSessionRules.durationHours(for: .iOS), [1, 4, 12, 24, 72, 168, 720])
+        for platform in [LockdownSessionRules.Platform.iOS, .macOS] {
+            let options = LockdownSessionRules.snapshotOptions(for: platform)
+            XCTAssertEqual(options["locks"] as? [String], ["passage", "delay", "checkpoints"])
+            XCTAssertEqual(options["hours"] as? [Int], LockdownSessionRules.durationHours(for: platform))
+        }
+    }
+
+    func testEveryExitLockIsAcceptedOnBothHostsAndSavedExactly() throws {
+        for platform in [LockdownSessionRules.Platform.iOS, .macOS] {
+            let passage = try LockdownSessionRules.validate(hours: 24,
+                lock: ["kind": "passage", "words": 120, "delayDays": 9], platform: platform).get()
+            XCTAssertEqual(passage.exitPolicy, CloudLockdownExitPolicy(severity: "passageOnly", unlockDelayDays: 0, passageWordCount: 120))
+            let delay = try LockdownSessionRules.validate(hours: 168,
+                lock: ["kind": "delay", "words": 20, "delayDays": 30], platform: platform).get()
+            XCTAssertEqual(delay.exitPolicy, CloudLockdownExitPolicy(severity: "delayed", unlockDelayDays: 30, passageWordCount: 20))
+            XCTAssertEqual(delay.duration, 7 * 86_400)
+            let checkpoints = try LockdownSessionRules.validate(hours: 72,
+                lock: ["kind": "checkpoints", "words": 300, "delayDays": 2], platform: platform).get()
+            XCTAssertEqual(checkpoints.exitPolicy.severity, "repeatedConfirmations")
+            XCTAssertEqual(checkpoints.exitPolicy.unlockDelayDays, 2)
+            // No lock: the 80-word passage both hosts used before.
+            let none = try LockdownSessionRules.validate(hours: 1, lock: nil, platform: platform).get()
+            XCTAssertEqual(none.exitPolicy, CloudLockdownExitPolicy())
+            XCTAssertEqual(try LockdownSessionRules.validate(hours: 1, lock: NSNull(), platform: platform).get().exitPolicy,
+                           CloudLockdownExitPolicy())
+            for policy in [passage, delay, checkpoints, none].map(\.exitPolicy) {
+                XCTAssertTrue(LockdownSessionRules.isOffered(policy))
+            }
+        }
+    }
+
+    func testHostRefusesAnythingOutsideTheRuleSet() {
+        func problem(_ hours: Int, _ lock: Any?, _ platform: LockdownSessionRules.Platform) -> LockdownSessionRules.Problem? {
+            if case let .failure(problem) = LockdownSessionRules.validate(hours: hours, lock: lock, platform: platform) { return problem }
+            return nil
+        }
+        XCTAssertNil(problem(720, nil, .iOS), "The iPhone chains a 30-day lockdown's monitor")
+        XCTAssertNil(problem(720, nil, .macOS))
+        for hours in [0, 2, 169, 721, -1] {
+            XCTAssertEqual(problem(hours, nil, .macOS), .duration)
+            XCTAssertEqual(problem(hours, nil, .iOS), .duration)
+        }
+        let bad: [Any] = [
+            ["kind": "none", "words": 80, "delayDays": 0],
+            ["kind": "inherited", "words": 80, "delayDays": 0],
+            ["kind": "delay", "words": 19, "delayDays": 1],
+            ["kind": "delay", "words": 301, "delayDays": 1],
+            ["kind": "delay", "words": 80, "delayDays": 31],
+            ["kind": "delay", "words": 80, "delayDays": -1],
+            ["kind": "delay", "words": 80],
+            ["kind": "passage", "words": 80.5, "delayDays": 0],
+            ["kind": "passage", "words": true, "delayDays": 0],
+            ["kind": "passage", "words": "80", "delayDays": 0],
+            "passage", 3
+        ]
+        for lock in bad {
+            XCTAssertEqual(problem(24, lock, .iOS), .lock, "\(lock)")
+            XCTAssertEqual(problem(24, lock, .macOS), .lock, "\(lock)")
+        }
+        XCTAssertFalse(LockdownSessionRules.isOffered(CloudLockdownExitPolicy(severity: "none")))
+        XCTAssertFalse(LockdownSessionRules.isOffered(CloudLockdownExitPolicy(passageWordCount: 10)))
+        XCTAssertFalse(LockdownSessionRules.isOffered(CloudLockdownExitPolicy(confirmationWindowHours: 48)))
+        XCTAssertFalse(LockdownSessionRules.isOffered(CloudLockdownExitPolicy(editWindowHours: 72)))
+        XCTAssertFalse(LockdownSessionRules.isOffered(CloudLockdownExitPolicy(severity: "passageOnly", unlockDelayDays: 3)))
+    }
+
+    // MARK: - Payloads written by older builds
+
+    /// Exactly what builds before the shared rule set wrote to iCloud for an
+    /// iPhone-started lockdown: the fixed 80-word passage policy.
+    func testOldIPhoneSessionPayloadStillDecodesAtFullStrength() throws {
+        let id = UUID()
+        let json = """
+        {"id":"\(id.uuidString)","rules":[],"startedAt":\(now.timeIntervalSinceReferenceDate),
+         "endsAt":\(now.timeIntervalSinceReferenceDate + 604_800),
+         "exitPolicy":{"severity":"passageOnly","unlockDelayDays":0,"passageWordCount":80,"confirmationWindowHours":24,"editWindowHours":1},
+         "earlyExitPassage":"one two three"}
+        """
+        let session = try JSONDecoder().decode(CloudLockdownSession.self, from: Data(json.utf8))
+        XCTAssertEqual(session.id, id)
+        XCTAssertEqual(session.exitPolicy, CloudLockdownExitPolicy())
+        XCTAssertEqual(session.endsAt, now.addingTimeInterval(604_800))
+        XCTAssertEqual(session.earlyExitPassage, "one two three")
+    }
+
+    /// A Mac-started 30-day lockdown with a wait, as older Macs wrote it.
+    func testOldMacSessionPayloadKeepsItsWaitAndLength() throws {
+        let json = """
+        {"id":"\(UUID().uuidString)","rules":[],"startedAt":\(now.timeIntervalSinceReferenceDate),
+         "endsAt":\(now.timeIntervalSinceReferenceDate + 30 * 86_400),
+         "exitPolicy":{"severity":"delayed","unlockDelayDays":5,"passageWordCount":200,"confirmationWindowHours":24,"editWindowHours":1},
+         "earlyExitPassage":"a b"}
+        """
+        let session = try JSONDecoder().decode(CloudLockdownSession.self, from: Data(json.utf8))
+        XCTAssertEqual(session.exitPolicy.severity, "delayed")
+        XCTAssertEqual(session.exitPolicy.unlockDelayDays, 5)
+        XCTAssertEqual(session.exitPolicy.passageWordCount, 200)
+        XCTAssertEqual(session.endsAt.timeIntervalSince(session.startedAt), 30 * 86_400)
+    }
+
+    /// A lockdown started under the new rules travels to an older build as
+    /// the same keys it already reads: no new field it could drop.
+    func testNewSessionEncodesOnlyTheKeysOlderBuildsRead() throws {
+        let choice = try LockdownSessionRules.validate(hours: 72,
+            lock: ["kind": "checkpoints", "words": 60, "delayDays": 3], platform: .iOS).get()
+        let session = CloudLockdownSession(id: UUID(), rules: [], startedAt: now, endsAt: now.addingTimeInterval(choice.duration),
+            exitPolicy: choice.exitPolicy, earlyExitPassage: "x")
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(session)) as? [String: Any])
+        XCTAssertEqual(Set(object.keys), ["id", "rules", "startedAt", "endsAt", "exitPolicy", "earlyExitPassage"])
+        XCTAssertEqual(Set((object["exitPolicy"] as? [String: Any] ?? [:]).keys),
+                       ["severity", "unlockDelayDays", "passageWordCount", "confirmationWindowHours", "editWindowHours"])
+    }
 }

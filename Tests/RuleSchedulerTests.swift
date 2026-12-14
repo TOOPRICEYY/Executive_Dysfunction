@@ -169,4 +169,36 @@ extension RuleSchedulerTests {
         XCTAssertEqual(components.date, end)
         XCTAssertEqual(components.timeZone?.identifier, "America/New_York")
     }
+
+    func testRetainedUnmonitoredLockdownStillReservesItsStores() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func lockdown(groups: Int) -> TimedLockdownSession {
+            TimedLockdownSession(rules: (0..<groups).map { _ in BlockingRule() }, startedAt: now,
+                                 endsAt: now.addingTimeInterval(3_600), earlyExitPassage: "p")
+        }
+        let retained = lockdown(groups: 20)   // monitor lost, shields kept
+        let incoming = lockdown(groups: 10)   // arrived by sync, not applied
+        let ended = TimedLockdownSession(rules: [BlockingRule()], startedAt: now.addingTimeInterval(-7_200),
+                                         endsAt: now.addingTimeInterval(-3_600), earlyExitPassage: "p")
+        // Incoming listed first: the reservation must not depend on order.
+        let holding = RuleScheduler.lockdownsHoldingStores(
+            [incoming, ended, retained], at: now,
+            isRegistered: { _ in false },
+            holdsShields: { $0.id == retained.id || $0.id == ended.id }
+        )
+        XCTAssertEqual(holding.map(\.id), [retained.id])
+        XCTAssertGreaterThan(RuleScheduler.estimatedStoreCount(rules: [], sessions: holding + [incoming], at: now), 50)
+        XCTAssertLessThanOrEqual(RuleScheduler.estimatedStoreCount(rules: [], sessions: [incoming], at: now), 50)
+    }
+
+    func testRegisteredLockdownHoldsStoresWithoutShields() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let session = TimedLockdownSession(rules: [BlockingRule()], startedAt: now,
+                                           endsAt: now.addingTimeInterval(3_600), earlyExitPassage: "p")
+        let holding = RuleScheduler.lockdownsHoldingStores([session], at: now,
+            isRegistered: { _ in true }, holdsShields: { _ in false })
+        XCTAssertEqual(holding.map(\.id), [session.id])
+        XCTAssertTrue(RuleScheduler.lockdownsHoldingStores([session], at: now,
+            isRegistered: { _ in false }, holdsShields: { _ in false }).isEmpty)
+    }
 }

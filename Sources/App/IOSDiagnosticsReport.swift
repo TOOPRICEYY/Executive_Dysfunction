@@ -75,10 +75,11 @@ enum IOSDiagnosticsReport {
         sections.append(HoldfastDiagnosticSection(
             title: "Timed enforcement lockdowns",
             rows: [HoldfastDiagnosticRow("active sessions", timedLockdowns.filter { $0.isActive(at: now) }.count)],
-            tables: [HoldfastDiagnosticTable(title: "Session snapshots", columns: ["session", "groups", "exact end", "monitor end", "registered", "snapshot shields"],
+            tables: [HoldfastDiagnosticTable(title: "Session snapshots", columns: ["session", "groups", "exact end", "monitor end", "monitor chain", "registered", "snapshot shields"],
                 rows: timedLockdowns.map { session in
                     [redactor.identifier(session.id), String(session.rules.count), session.endsAt.ISO8601Format(),
                      session.monitoringInterval.end.ISO8601Format(),
+                     session.monitorChain.isChained ? "\(session.monitorChain.plannedSegments.count) segments of up to 6 days, one monitor" : "single schedule",
                      registered.contains(MonitorDescriptor.lockdown(sessionID: session.id).activityName.rawValue) ? "yes" : "NO",
                      String(session.rules.filter { EnforcementEngine.shieldIsConfigured(storeNamed: session.storeName(for: $0.id)) }.count)]
                 })]

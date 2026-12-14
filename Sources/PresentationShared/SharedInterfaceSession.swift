@@ -31,6 +31,11 @@ final class SharedInterfaceSession: ObservableObject {
     #endif
 
     init(model: SharedInterfaceNativeModel) { self.model = model }
+    #if os(macOS)
+    private static let lockdownPlatform = LockdownSessionRules.Platform.macOS
+    #else
+    private static let lockdownPlatform = LockdownSessionRules.Platform.iOS
+    #endif
     private static let accentNames = ["themeDefault": "themeDefault", "yellow": "signalYellow", "green": "phosphorGreen", "blue": "electricBlue", "orange": "warningOrange", "magenta": "hotMagenta", "violet": "terminalViolet"]
     private var appearance: [String: String] {
         let defaults = UserDefaults.standard
@@ -692,9 +697,9 @@ final class SharedInterfaceSession: ObservableObject {
         let events = SharedInterfaceHistory.snapshotRows(BypassHistoryStore.read(defaults: historyDefaults).document.events, iso: iso)
         var capabilities = ["editGroups", "temporaryAccess", "pickApplications", "retreats", "lockdown", "diagnostics", "enforcementControl",
             "appearance", "presets", "lockdownForm", "diagnosticsReport", "retreatForm", "groupDetails", "cancelUnlock", "retreatChanges",
-            "recreateRetreat", "diagnosticsExport", "syncNow", "deviceRules", "hallPass", "peek", "bonusPeek"]
+            "recreateRetreat", "diagnosticsExport", "syncNow", "deviceRules", "hallPass", "peek", "bonusPeek", "lockdownPolicy"]
         #if os(macOS)
-        capabilities += ["lockdownPolicy", "debugTrace", "otherTargets"]
+        capabilities += ["debugTrace", "otherTargets"]
         #else
         capabilities += ["protection", "accessRequests", "classifyWebsites", "dailyLimit"]
         #endif
@@ -720,9 +725,8 @@ final class SharedInterfaceSession: ObservableObject {
                  "canRemove": model.canRemoveGroupFromDevice(group.id)]
             }
         ] as [String: Any]
+        result["lockdownOptions"] = LockdownSessionRules.snapshotOptions(for: Self.lockdownPlatform)
         #if os(macOS)
-        result["lockdownOptions"] = ["hours": DesktopLockdownSessionGate.offeredDurations.map { Int($0.seconds / 3_600) },
-                                     "locks": ["passage", "delay", "checkpoints"]]
         result["debugTrace"] = ["recording": DesktopDiagnosticTrace.isEnabled]
         #else
         let lock = model.lockdownConfiguration
@@ -1061,37 +1065,29 @@ final class SharedInterfaceSession: ObservableObject {
         if type == "startLockdown" {
             let texts = c["groupIDs"] as? [String] ?? [], hours = c["hours"] as? Int ?? 0
             let ids = Set(texts.compactMap(UUID.init(uuidString:)))
-            guard !ids.isEmpty, ids.count == texts.count, (1...720).contains(hours) else {
+            guard !ids.isEmpty, ids.count == texts.count else {
                 throw SharedInterfaceError("Choose at least one group and one of the offered durations.")
             }
-            #if os(iOS)
-            guard hours <= 168, c["lock"] == nil else { throw SharedInterfaceError("Choose a duration between one hour and seven days.") }
-            #endif
+            // The same durations and exit locks on both hosts; nothing the
+            // renderer sends is trusted until this accepts it.
+            let choice: LockdownSessionRules.Choice
+            switch LockdownSessionRules.validate(hours: hours, lock: c["lock"], platform: Self.lockdownPlatform) {
+            case let .success(value): choice = value
+            case let .failure(problem): throw SharedInterfaceError(problem.message)
+            }
             #if os(macOS)
-            // Without a lock, the defaults the Mac lockdown window starts with:
-            // one typed passage to leave early. With one, the window's options.
-            var severity = "passageOnly", words = 80, delay = 0
-            if let lock = c["lock"] as? [String: Any] {
-                let severities = ["passage": "passageOnly", "delay": "delayed", "checkpoints": "repeatedConfirmations"]
-                guard let kind = lock["kind"] as? String, let chosen = severities[kind], let w = lock["words"] as? Int, (20...300).contains(w),
-                      let d = lock["delayDays"] as? Int, (0...30).contains(d) else {
-                    throw SharedInterfaceError("Choose a lock mode, a passage of 20 to 300 words and a delay of up to 30 days.")
-                }
-                severity = chosen; words = w; delay = kind == "passage" ? 0 : d
-            }
-            guard DesktopLockdownSessionGate.offeredDurations.contains(where: { Int($0.seconds) == hours * 3_600 }) else {
-                throw SharedInterfaceError("Choose one of the offered durations.")
-            }
+            let policy = choice.exitPolicy
             let before = Set(model.activeLockdownSessions.map(\.id))
-            model.startLockdownSession(ruleIDs: ids, duration: Double(hours) * 3_600,
-                lockdown: DesktopLockdownPolicy(severity: severity, unlockDelayDays: delay, passageWordCount: words,
-                    confirmationWindowHours: 24, editWindowHours: 1, allowsTimeExtensions: false, maximumTimeExtensionHours: 0))
+            model.startLockdownSession(ruleIDs: ids, duration: choice.duration,
+                lockdown: DesktopLockdownPolicy(severity: policy.severity, unlockDelayDays: policy.unlockDelayDays,
+                    passageWordCount: policy.passageWordCount, confirmationWindowHours: policy.confirmationWindowHours,
+                    editWindowHours: policy.editWindowHours, allowsTimeExtensions: false, maximumTimeExtensionHours: 0))
             try ensure(model.errorMessage == nil)
             guard Set(model.activeLockdownSessions.map(\.id)) != before else {
                 throw SharedInterfaceError("The lockdown did not start. Check that the selected groups still exist and have websites or apps this Mac can filter.")
             }
             #else
-            try ensure(model.startTimedLockdown(ruleIDs: ids, hours: hours))
+            try ensure(model.startTimedLockdown(ruleIDs: ids, hours: choice.hours, exitPolicy: choice.exitPolicy))
             #endif
             generation += 1; challenges.removeAll()
             return ["snapshot": try snapshot(), "message": "Lockdown started."]
