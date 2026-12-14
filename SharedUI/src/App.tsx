@@ -143,6 +143,8 @@ export function App({ connection }: { connection: Adapter | null }) {
   const editorRevision = useRef("");
   /** The saved definition the open editor started from (see `definition`). */
   const editorBase = useRef("");
+  /** Whether the iOS native app picker staged a selection in this editor session. */
+  const editorPicked = useRef(false);
   /** The group (or Retreat copy) the access dialog is open for. */
   const [access, setAccess] = useState<string | null>(null);
   const [history, setHistory] = useState<{
@@ -167,6 +169,7 @@ export function App({ connection }: { connection: Adapter | null }) {
     };
   const edit = (group: Group) => {
     setError("");
+    editorPicked.current = false;
     editorRevision.current = snapshot?.revision ?? "";
     editorBase.current = definition(
       snapshot?.groups.find((g) => g.id === group.id),
@@ -614,10 +617,25 @@ export function App({ connection }: { connection: Adapter | null }) {
           }
           busy={busy}
           error={error}
-          onClose={() => setEditor(null)}
-          onPick={() =>
-            request({ type: "pickApplications", groupID: editor.id })
-          }
+          onClose={() => {
+            if (editorPicked.current && snapshot.platform === "ios") {
+              void connection
+                ?.send({ type: "discardGroupSelection", groupID: editor.id })
+                .catch(() => {});
+            }
+            editorPicked.current = false;
+            setEditor(null);
+          }}
+          onPick={async () => {
+            const reply = await request({
+              type: "pickApplications",
+              groupID: editor.id,
+            });
+            if (reply && snapshot.platform === "ios") {
+              editorPicked.current = true;
+            }
+            return reply;
+          }}
           onUnlock={() =>
             void request({
               type: "requestGroupUnlock",

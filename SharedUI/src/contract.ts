@@ -437,6 +437,7 @@ export type Command =
   | { type: "endLockdown"; revision: string; sessionID: string }
   | { type: "installPreset"; revision: string; presetID: string }
   | { type: "pickApplications"; groupID: string }
+  | { type: "discardGroupSelection"; groupID: string }
   | { type: "diagnostics"; names?: boolean; copy?: boolean }
   | { type: "exportDiagnostics"; names: boolean }
   | { type: "classifyWebsites"; domains: string[] }
