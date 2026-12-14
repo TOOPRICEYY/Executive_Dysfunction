@@ -4,7 +4,12 @@ import ManagedSettings
 
 enum EnforcementEngine {
     static func apply(_ rule: BlockingRule, to store: ManagedSettingsStore, ignoringTemporaryAllowance: Bool = false) {
-        guard ignoringTemporaryAllowance || SharedConfiguration.activeTimeAllowance(for: rule.id) == nil else {
+        // Temporary access, a hall pass and a peek all keep schedule and usage
+        // shields off; a lockdown passes `ignoringTemporaryAllowance` and
+        // is never lifted by any of them.
+        guard ignoringTemporaryAllowance
+            || (SharedConfiguration.activeTimeAllowance(for: rule.id) == nil
+                && !SharedConfiguration.isLocallyPaused(rule)) else {
             store.clearAllSettings()
             return
         }

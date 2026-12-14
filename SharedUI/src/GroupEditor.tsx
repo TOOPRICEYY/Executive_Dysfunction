@@ -87,6 +87,8 @@ export function GroupEditor({
   details = false,
   otherTargets = false,
   dailyLimit = false,
+  hallPass = false,
+  peek = false,
   websiteSupport,
   notice,
 }: {
@@ -118,6 +120,10 @@ export function GroupEditor({
   otherTargets?: boolean;
   /** The host enforces a daily usage limit (`dailyLimit`). */
   dailyLimit?: boolean;
+  /** The host has hall passes: show this group's "Hall passes can pause" setting. */
+  hallPass?: boolean;
+  /** The host has peeks: the same setting also lets peeks pause this group. */
+  peek?: boolean;
   websiteSupport: boolean;
   /** The host's latest message, which the page behind this dialog cannot show. */
   notice?: string;
@@ -199,15 +205,26 @@ export function GroupEditor({
     lock: isNew
       ? policyName(draft.changePolicy.kind)
       : `${lockTitle(current, moment)} · ${policyName(draft.changePolicy.kind)}`,
-    access: t.allowed
-      ? [
-          `Up to ${minutesText(t.maximumMinutes)}`,
-          waitMinutes(t) ? `${minutesText(waitMinutes(t))} wait` : "",
-          `${t.words}-word passage`,
-        ]
-          .filter(Boolean)
-          .join(" · ")
-      : "Off",
+    access: [
+      t.allowed
+        ? [
+            `Up to ${minutesText(t.maximumMinutes)}`,
+            waitMinutes(t) ? `${minutesText(waitMinutes(t))} wait` : "",
+            `${t.words}-word passage`,
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : "Off",
+      (hallPass || peek) && draft.hallPassAllowed === false
+        ? hallPass && peek
+          ? "No hall passes or peeks"
+          : hallPass
+            ? "No hall passes"
+            : "No peeks"
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" · "),
   };
   const section = (id: EditorSection, children: React.ReactNode) => (
     <Section
@@ -652,6 +669,7 @@ export function GroupEditor({
     !!onAccess &&
     current.enabled &&
     current.temporaryPolicy.allowed &&
+    !current.hallPassUntil &&
     (!offer || extend);
   const access = (
     <>
@@ -756,6 +774,42 @@ export function GroupEditor({
         )}
         {warning && <div className="banner warning">{warning}</div>}
       </fieldset>
+      {(hallPass || peek) && (
+        <fieldset disabled={readOnly} data-hall-pass-setting>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={draft.hallPassAllowed !== false}
+              onChange={(e) => {
+                const on = e.target.checked;
+                setDraft((d) => {
+                  // Absent means on: back to what was sent, not a new field.
+                  if (on && group.hallPassAllowed === undefined) {
+                    const { hallPassAllowed: _, ...rest } = d;
+                    return rest;
+                  }
+                  return { ...d, hallPassAllowed: on };
+                });
+              }}
+            />
+            <span>
+              {hallPass && peek
+                ? "Hall passes and peeks can pause this group"
+                : hallPass
+                  ? "Hall passes can pause this group"
+                  : "Peeks can pause this group"}
+              <small>
+                {hallPass &&
+                  "A hall pass pauses chosen groups on one device for up to 8 hours, without a passage. "}
+                {peek &&
+                  "A peek pauses a blocking group on one device for a few minutes. "}
+                Turning this on for a locked group needs the group&apos;s
+                unlock.
+              </small>
+            </span>
+          </label>
+        </fieldset>
+      )}
     </>
   );
 

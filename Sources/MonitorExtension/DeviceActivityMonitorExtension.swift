@@ -29,6 +29,18 @@ final class DeviceActivityMonitorExtension: DeviceActivityMonitor {
                 SharedConfiguration.markUsageShieldForRestore(ruleID: ruleID)
             }
             EnforcementEngine.suspend(rule)
+        case let .localPass(kind, id):
+            // The interval may reach back before the pass started (Screen
+            // Time's 15-minute minimum); only a running pass lifts anything.
+            guard let pass = SharedConfiguration.localPassLedger(kind).active(), pass.id == id,
+                  pass.isActive(at: Date()) else { return }
+            for rule in RuleScheduler.localPassSuspensions(passes: [pass], rules: SharedConfiguration.loadRules()
+                .filter { !SharedConfiguration.groupsOffThisDevice.contains($0.id) }, now: Date()) {
+                if rule.usageLimitEnabled, EnforcementEngine.usageShieldIsConfigured(ruleID: rule.id) {
+                    SharedConfiguration.markLocalPassUsageRestore(ruleID: rule.id)
+                }
+                EnforcementEngine.suspend(rule)
+            }
         case .usage, .usageBatch:
             break
         }
@@ -52,6 +64,8 @@ final class DeviceActivityMonitorExtension: DeviceActivityMonitor {
             EnforcementEngine.clear(storeNamed: descriptor.storeName)
         case let .allowance(ruleID):
             endAllowance(ruleID: ruleID)
+        case let .localPass(kind, id):
+            endLocalPass(kind: kind, id: id)
         case .usageBatch:
             for rule in SharedConfiguration.loadRules() {
                 EnforcementEngine.clear(storeNamed: MonitorDescriptor.usage(ruleID: rule.id).storeName)
@@ -70,6 +84,11 @@ final class DeviceActivityMonitorExtension: DeviceActivityMonitor {
               let rule = enabledRule(id: ruleID),
               rule.usageLimitEnabled
         else { return }
+        if SharedConfiguration.isLocallyPaused(rule) {
+            SharedConfiguration.markLocalPassUsageRestore(ruleID: ruleID)
+            EnforcementEngine.clear(storeNamed: MonitorDescriptor.usage(ruleID: ruleID).storeName)
+            return
+        }
         if SharedConfiguration.activeTimeAllowance(for: ruleID) != nil {
             SharedConfiguration.markUsageShieldForRestore(ruleID: ruleID)
             EnforcementEngine.clear(storeNamed: MonitorDescriptor.usage(ruleID: ruleID).storeName)
@@ -108,6 +127,30 @@ final class DeviceActivityMonitorExtension: DeviceActivityMonitor {
     private func enabledRule(id: UUID) -> BlockingRule? {
         guard !SharedConfiguration.groupsOffThisDevice.contains(id) else { return nil }
         return SharedConfiguration.loadRules().first { $0.id == id && $0.isEnabled }
+    }
+
+    /// A hall pass's or peek's end, with the app closed. A late or early
+    /// callback (stopMonitoring during a rebuild) changes nothing unless this
+    /// very pass is due: ending early would only block sooner, but a newer
+    /// pass must never be cut short by an older pass's callback.
+    private func endLocalPass(kind: LocalPassKind, id: UUID) {
+        let ledger = SharedConfiguration.localPassLedger(kind)
+        let now = Date()
+        guard let pass = ledger.active(), pass.id == id,
+              now.timeIntervalSince1970 >= pass.boundedEnd.timeIntervalSince1970.rounded(.down) else { return }
+        ledger.end()
+        for rule in SharedConfiguration.loadRules() where pass.ruleIDs.contains(rule.id) {
+            guard let enabled = enabledRule(id: rule.id) else { continue }
+            let restore = RuleScheduler.localPassRestoration(pass: pass, rule: enabled, now: now)
+            for windowID in restore.windowIDs {
+                let descriptor = MonitorDescriptor.window(ruleID: enabled.id, windowID: windowID)
+                EnforcementEngine.apply(enabled, to: ManagedSettingsStore(named: descriptor.storeName))
+                SharedConfiguration.recordShieldedWindowStore(descriptor)
+            }
+            if restore.usage {
+                EnforcementEngine.apply(enabled, to: ManagedSettingsStore(named: MonitorDescriptor.usage(ruleID: enabled.id).storeName))
+            }
+        }
     }
 
     private func endAllowance(ruleID: UUID) {

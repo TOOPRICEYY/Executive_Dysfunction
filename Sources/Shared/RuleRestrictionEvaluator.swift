@@ -44,6 +44,9 @@ enum RuleRestrictionEvaluator {
             new: proposed.lockdownPolicy.configuration(appDefault: appDefaultLockdown)
         ))
         relations.append(timeExtensionRelation(old: existing.lockdownPolicy, new: proposed.lockdownPolicy))
+        // Hall passes are a separate escape path: allowing them again on a
+        // group that had them off needs the group's unlock.
+        relations.append(hallPassRelation(old: existing.lockdownPolicy, new: proposed.lockdownPolicy))
 
         if relations.contains(.weakerOrIncomparable) { return .requiresUnlock }
         return relations.contains(.stricter) ? .strictlyMoreRestrictive : .equivalent
@@ -110,6 +113,9 @@ enum RuleRestrictionEvaluator {
             reasons.append("Maximum temporary access would increase from \(existing.lockdownPolicy.maximumTimeExtensionHours) to \(proposed.lockdownPolicy.maximumTimeExtensionHours) hours.")
         }
 
+        if !existing.lockdownPolicy.effectiveAllowsHallPasses, proposed.lockdownPolicy.effectiveAllowsHallPasses {
+            reasons.append("Hall passes would be able to pause this group again.")
+        }
         if existing.lockdownPolicy.temporaryAllowanceResetDays != proposed.lockdownPolicy.temporaryAllowanceResetDays {
             let oldDays = existing.lockdownPolicy.temporaryAllowanceResetDays ?? 0
             let newDays = proposed.lockdownPolicy.temporaryAllowanceResetDays ?? 0
@@ -448,6 +454,12 @@ enum RuleRestrictionEvaluator {
             // A longer cooling-off period is stricter; shortening it weakens.
             higherIsStricter(old: old.effectiveTemporaryAccessWaitMinutes, new: new.effectiveTemporaryAccessWaitMinutes)
         ])
+    }
+
+    private static func hallPassRelation(old: RuleLockdownPolicy, new: RuleLockdownPolicy) -> ComponentRelation {
+        if old.effectiveAllowsHallPasses == new.effectiveAllowsHallPasses { return .same }
+        // Turning them off removes an escape path; turning them on adds one.
+        return new.effectiveAllowsHallPasses ? .weakerOrIncomparable : .stricter
     }
 
     private static func higherIsStricter(old: Int, new: Int) -> ComponentRelation {

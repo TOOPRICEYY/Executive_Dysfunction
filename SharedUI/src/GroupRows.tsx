@@ -55,6 +55,15 @@ export interface AccessActions {
   onCancel(): void;
 }
 
+/** A one-tap peek offered on a blocking group's row. */
+export interface PeekAction {
+  /** The button's accessible name: "Peek at Social for 8 minutes". */
+  label: string;
+  /** Said beside it when the row has no access line: "8-minute peek · ends on its own". */
+  hint: string;
+  onPeek(): void;
+}
+
 /**
  * One Blocking Group: its state (the host's words, once), what it blocks and
  * its lock; tapping it opens the editor. While it blocks, a second line beside
@@ -69,6 +78,7 @@ export function GroupRow({
   websites = true,
   onEdit,
   access,
+  peek,
 }: {
   group: Group;
   note?: UnenforcedNote;
@@ -78,29 +88,41 @@ export function GroupRow({
   onEdit(): void;
   /** Absent: this host has no temporary access. */
   access?: AccessActions;
+  /** A peek this group can take now (the host said yes and one is available). */
+  peek?: PeekAction;
 }) {
-  const offer = access ? accessOffer(g) : null;
+  const accessLine = access ? accessOffer(g) : null;
   const row = (
     <GroupRowButton
       group={g}
       note={note}
       websites={websites}
       onEdit={onEdit}
-      pending={!!offer}
+      pending={!!accessLine}
     />
   );
-  if (!offer || !access) return row;
+  if (!accessLine && !peek) return row;
+  const offer: AccessOffer = accessLine ?? {
+    kind: "request",
+    text: peek?.hint ?? "",
+  };
   return (
     <AccessLine
       id={g.id}
       name={g.name}
       offer={offer}
+      hasAccess={!!accessLine && !!access}
       busy={busy}
       row={row}
-      onRequest={access.onRequest}
-      onCancel={access.onCancel}
+      onRequest={access?.onRequest}
+      onCancel={access?.onCancel}
+      peek={peek}
       // More time while access is open, when the host still offers some.
-      extend={offer.kind === "open" && canExtendAccess(g.temporaryPolicy)}
+      extend={
+        !!accessLine &&
+        offer.kind === "open" &&
+        canExtendAccess(g.temporaryPolicy)
+      }
     />
   );
 }
@@ -112,22 +134,85 @@ function AccessLine({
   id,
   name,
   offer,
+  hasAccess = true,
   busy,
   row,
   onRequest,
   onCancel,
+  peek,
   extend = false,
 }: {
   id: string;
   name: string;
   offer: AccessOffer;
+  hasAccess?: boolean;
   busy?: boolean;
   row: React.ReactNode;
-  onRequest(): void;
+  onRequest?: () => void;
   onCancel?: () => void;
+  peek?: PeekAction;
   extend?: boolean;
 }) {
   const text = useId();
+  const peekButton = peek && (
+    <button
+      type="button"
+      className="peek-button"
+      disabled={busy}
+      aria-label={peek.label}
+      aria-describedby={text}
+      onClick={peek.onPeek}
+    >
+      Peek
+    </button>
+  );
+  const accessButtons = (
+    <>
+      {hasAccess && offer.kind === "request" && onRequest && (
+        <button
+          type="button"
+          disabled={busy}
+          aria-label={`Temporary access for ${name}`}
+          aria-describedby={text}
+          onClick={onRequest}
+        >
+          Temporary access…
+        </button>
+      )}
+      {hasAccess && offer.kind === "pending" && onCancel && (
+        <button
+          type="button"
+          disabled={busy}
+          aria-describedby={text}
+          onClick={onCancel}
+        >
+          Cancel request
+        </button>
+      )}
+      {hasAccess && offer.kind === "open" && extend && onRequest && (
+        <button
+          type="button"
+          disabled={busy}
+          aria-label={`More temporary access for ${name}`}
+          aria-describedby={text}
+          onClick={onRequest}
+        >
+          Extend…
+        </button>
+      )}
+      {hasAccess && offer.kind === "open" && onCancel && (
+        <button
+          type="button"
+          className="primary"
+          disabled={busy}
+          aria-describedby={text}
+          onClick={onCancel}
+        >
+          Resume blocking
+        </button>
+      )}
+    </>
+  );
   return (
     <div className="row-with-access" data-group-access={id}>
       {row}
@@ -137,48 +222,14 @@ function AccessLine({
         {...(offer.kind === "pending" ? { "data-group-pending": id } : {})}
       >
         <span id={text}>{offer.text}</span>
-        {offer.kind === "request" && (
-          <button
-            type="button"
-            disabled={busy}
-            aria-label={`Temporary access for ${name}`}
-            aria-describedby={text}
-            onClick={onRequest}
-          >
-            Temporary access…
-          </button>
-        )}
-        {offer.kind === "pending" && onCancel && (
-          <button
-            type="button"
-            disabled={busy}
-            aria-describedby={text}
-            onClick={onCancel}
-          >
-            Cancel request
-          </button>
-        )}
-        {offer.kind === "open" && extend && (
-          <button
-            type="button"
-            disabled={busy}
-            aria-label={`More temporary access for ${name}`}
-            aria-describedby={text}
-            onClick={onRequest}
-          >
-            Extend…
-          </button>
-        )}
-        {offer.kind === "open" && onCancel && (
-          <button
-            type="button"
-            className="primary"
-            disabled={busy}
-            aria-describedby={text}
-            onClick={onCancel}
-          >
-            Resume blocking
-          </button>
+        {peekButton ? (
+          // Kept together so the pair wraps as one on a narrow row.
+          <div className="row-buttons">
+            {peekButton}
+            {accessButtons}
+          </div>
+        ) : (
+          accessButtons
         )}
       </div>
     </div>

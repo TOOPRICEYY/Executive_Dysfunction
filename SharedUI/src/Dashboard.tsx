@@ -1,6 +1,12 @@
 import { useState } from "react";
-import { ArrowUpRight, Plus, ShieldCheck } from "@phosphor-icons/react";
-import type { Group, Preset, RetreatGroup, Snapshot } from "./contract.ts";
+import {
+  ArrowUpRight,
+  DoorOpen,
+  Eye,
+  Plus,
+  ShieldCheck,
+} from "@phosphor-icons/react";
+import type { Group, Peek, Preset, RetreatGroup, Snapshot } from "./contract.ts";
 import {
   byNow,
   changePolicyText,
@@ -8,6 +14,7 @@ import {
   groupEnforced,
   groupNow,
   isBlockingState,
+  moment,
   nextLine,
   nowHeadline,
   relativeMoment,
@@ -21,6 +28,59 @@ import { ScheduleLanes } from "./ScheduleLanes.tsx";
 import { BypassPanel } from "./BypassPanel.tsx";
 import { DeviceStatus, needsAttention } from "./DeviceStatus.tsx";
 import { PresetGrid, PresetMenu } from "./Presets.tsx";
+import {
+  activeHallPassText,
+  hallPassAvailability,
+  hallPassButtonText,
+  nextBackText,
+} from "./hall-pass.ts";
+import {
+  activePeekText,
+  nextPeekText,
+  peekAvailability,
+  peekButtonText,
+  peekChoices,
+  peekRowLabel,
+} from "./peek.ts";
+
+/** What the dashboard can do about peeks, when the host offers them. */
+export interface PeekActions {
+  /** Opens the peek chooser. */
+  onOpen(): void;
+  /** `usePeek` for these groups, at once. */
+  onPeek(groupIDs: string[]): void;
+}
+
+/**
+ * The running peek, counting down every second. It has no End or extend
+ * button: a peek ends on its own.
+ */
+function PeekBanner({ peek, groups }: { peek: Peek; groups: Group[] }) {
+  const now = useNow(1000);
+  const text = activePeekText(peek, groups, now);
+  if (!text || !peek.active) return null;
+  return (
+    <div className="banner hall-pass-banner peek-banner" data-peek-active>
+      <div className="hall-pass-banner-copy">
+        <strong role="timer" aria-live="off" data-peek-countdown>
+          {text}
+        </strong>
+        <small>
+          Ends on its own {moment(peek.active.endsAt, now, true)}. Other devices
+          keep blocking.
+        </small>
+      </div>
+    </div>
+  );
+}
+
+/** What the dashboard can do about hall passes, when the host offers them. */
+export interface HallPassActions {
+  /** Opens the hall-pass dialog. */
+  onOpen(): void;
+  /** `endHallPass`: ends the running pass now (not given back). */
+  onEnd(): void;
+}
 
 /**
  * Top to bottom: what is happening now and until when; device enforcement,
@@ -43,6 +103,8 @@ export function Dashboard({
   onAccess,
   onRetreatAccess,
   onCancelAccess,
+  hallPass,
+  peek,
 }: {
   snapshot: Snapshot;
   busy: boolean;
@@ -61,6 +123,10 @@ export function Dashboard({
   /** Temporary access on a running Retreat's copy of a group. */
   onRetreatAccess?: (group: RetreatGroup) => void;
   onCancelAccess?: (groupID: string) => void;
+  /** Absent: the host has no hall passes. Needs `snapshot.hallPass`. */
+  hallPass?: HallPassActions;
+  /** Absent: the host has no peeks. Needs `snapshot.peek`. */
+  peek?: PeekActions;
 }) {
   const websites = websiteSupport(snapshot);
   const compact = useCompact();
@@ -95,6 +161,72 @@ export function Dashboard({
     />
   );
   const lockdownLabel = snapshot.lockdown ? "Manage lockdowns" : "Lockdown";
+  const pass = hallPass && snapshot.hallPass;
+  const passState = pass ? hallPassAvailability(pass) : null;
+  const passBack = pass ? nextBackText(pass) : null;
+  const passActive = pass ? activeHallPassText(pass, snapshot.groups) : null;
+  const hallPassAction = pass && passState && hallPass && (
+    <div className="hall-pass-action" data-hall-pass-action>
+      <button
+        className="hall-pass-button"
+        disabled={busy || !passState.usable}
+        onClick={hallPass.onOpen}
+      >
+        <DoorOpen size={15} aria-hidden="true" />
+        {hallPassButtonText(pass)}
+      </button>
+      {(passState.reason || passBack) && (
+        <p className="hall-pass-note">
+          {passState.reason && (
+            <span data-hall-pass-unavailable>{passState.reason}</span>
+          )}
+          {passBack && <span data-hall-pass-next>{passBack}</span>}
+        </p>
+      )}
+    </div>
+  );
+
+  const peeks = peek && snapshot.peek;
+  const peekState = peeks ? peekAvailability(peeks) : null;
+  const peekNext = peeks ? nextPeekText(peeks) : null;
+  const peekable = peeks ? peekChoices(snapshot.groups) : [];
+  const peekAction = peeks && peekState && peek && (
+    <div className="hall-pass-action" data-peek-action>
+      <button
+        className="hall-pass-button"
+        disabled={busy || !peekState.usable || !peekable.length}
+        onClick={peek.onOpen}
+      >
+        <Eye size={15} aria-hidden="true" />
+        {peekButtonText(peeks)}
+      </button>
+      <p className="hall-pass-note">
+        {peekState.usable ? (
+          <span data-peek-available>
+            {peekable.length
+              ? "Peek available"
+              : "Peek available · nothing blocking it can pause"}
+          </span>
+        ) : (
+          <>
+            {peekState.reason && (
+              <span data-peek-unavailable>{peekState.reason}</span>
+            )}
+            {peekNext && <span data-peek-next>{peekNext}</span>}
+          </>
+        )}
+      </p>
+    </div>
+  );
+  // A row offers a one-tap peek only while the host says yes to both.
+  const rowPeek = (g: Group) =>
+    peeks && peek && peekState?.usable && g.peekEligible?.ok === true
+      ? {
+          label: peekRowLabel(g.name, peeks.minutes),
+          hint: `${peeks.minutes}-minute peek · ends on its own`,
+          onPeek: () => peek.onPeek([g.id]),
+        }
+      : undefined;
 
   const groupsPanel = (
     <section className="object-panel" aria-label="Blocking Groups">
@@ -155,6 +287,7 @@ export function Dashboard({
                       }
                     : undefined
                 }
+                peek={rowPeek(g)}
               />
             ))}
           {retreatGroups
@@ -217,6 +350,28 @@ export function Dashboard({
 
   return (
     <>
+      {pass?.active && passActive && hallPass && (
+        <div
+          className="banner hall-pass-banner"
+          role="status"
+          data-hall-pass-active
+        >
+          <div className="hall-pass-banner-copy">
+            <strong>{passActive}</strong>
+            {pass.active.reason && (
+              <small data-hall-pass-explanation>“{pass.active.reason}”</small>
+            )}
+            <small>
+              Ending it now does not give the pass back. Other devices keep
+              blocking.
+            </small>
+          </div>
+          <button className="primary" disabled={busy} onClick={hallPass.onEnd}>
+            End now
+          </button>
+        </div>
+      )}
+      {peeks?.active && <PeekBanner peek={peeks} groups={snapshot.groups} />}
       <header
         className={`now-header${compact ? " hero" : ""}${compact && blocking ? " is-blocking" : ""}`}
       >
@@ -237,6 +392,8 @@ export function Dashboard({
             {lockdownLabel}
           </button>
         )}
+        {hallPassAction}
+        {peekAction}
       </header>
       {prominent && device}
       <div className={`dashboard-columns${retreatsPanel ? "" : " single"}`}>

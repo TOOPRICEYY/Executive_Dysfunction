@@ -14,6 +14,14 @@ struct CloudPreferencesDocument: Codable, Equatable {
     /// inherits. Optional and omitted when absent, so a document without it
     /// encodes exactly as before and means "no app-wide protection".
     var appDefaultPolicy: CloudAppDefaultPolicy? = nil
+    /// "Hall passes per week" and a raise waiting to apply. Optional and
+    /// omitted when absent (absent means two), so a document without it
+    /// encodes exactly as before. Each device's use of hall passes is never
+    /// here: it stays in that device's protected storage.
+    var hallPasses: CloudHallPassSettings? = nil
+    /// Peek length and the time between peeks, with a loosening waiting to
+    /// apply. Optional like `hallPasses`; absent means 8 minutes every 8 hours.
+    var peeks: CloudPeekSettings? = nil
 
     init(
         schemaVersion: Int = 2,
@@ -24,7 +32,9 @@ struct CloudPreferencesDocument: Codable, Equatable {
         baseline: CloudBaseline = CloudBaseline(),
         retreats: [CloudRetreat] = [],
         timeWindowTemplates: [CloudTimeWindowTemplate] = [],
-        appDefaultPolicy: CloudAppDefaultPolicy? = nil
+        appDefaultPolicy: CloudAppDefaultPolicy? = nil,
+        hallPasses: CloudHallPassSettings? = nil,
+        peeks: CloudPeekSettings? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.rules = rules
@@ -35,11 +45,13 @@ struct CloudPreferencesDocument: Codable, Equatable {
         self.retreats = retreats
         self.timeWindowTemplates = timeWindowTemplates
         self.appDefaultPolicy = appDefaultPolicy
+        self.hallPasses = hallPasses
+        self.peeks = peeks
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, rules, tombstones, activityGroups, activityGroupTombstones
-        case baseline, retreats, timeWindowTemplates, appDefaultPolicy
+        case baseline, retreats, timeWindowTemplates, appDefaultPolicy, hallPasses, peeks
     }
 
     init(from decoder: Decoder) throws {
@@ -61,7 +73,13 @@ struct CloudPreferencesDocument: Codable, Equatable {
         // An unreadable value must not fail the whole document; it reads as
         // absent, and each device then keeps its last known value.
         appDefaultPolicy = try? values.decodeIfPresent(CloudAppDefaultPolicy.self, forKey: .appDefaultPolicy)
+        hallPasses = try? values.decodeIfPresent(CloudHallPassSettings.self, forKey: .hallPasses)
+        peeks = try? values.decodeIfPresent(CloudPeekSettings.self, forKey: .peeks)
     }
+
+    /// The hall-pass setting every caller uses.
+    var effectiveHallPasses: CloudHallPassSettings { hallPasses ?? .standard }
+    var effectivePeeks: CloudPeekSettings { peeks ?? .standard }
 
     /// What an "App default" group inherits when it compiles here.
     var effectiveAppDefault: CloudRuleLockdownPreference {
@@ -1195,6 +1213,18 @@ struct CloudRuleLockdownPreference: Codable, Equatable {
     /// never had a wait stays byte-identical. A device on an older build does
     /// not read this field (see the report on old-build compatibility).
     var temporaryAccessWaitMinutes: Int? = nil
+    /// "Hall passes can pause this group". Nil means on (every group written
+    /// before hall passes existed); only "off" is stored, so an unchanged
+    /// policy stays byte-identical. Part of the lock: turning it back on is a
+    /// loosening (see `restrictiveMaximum`). A build without hall passes
+    /// ignores it, and has no hall passes to allow.
+    var allowsHallPasses: Bool? = nil
+
+    var effectiveAllowsHallPasses: Bool { allowsHallPasses != false }
+
+    mutating func setAllowsHallPasses(_ allowed: Bool) {
+        allowsHallPasses = allowed ? nil : false
+    }
 
     var effectiveTemporaryAccessPassageWordCount: Int {
         min(300, max(20, temporaryAccessPassageWordCount ?? passageWordCount))
@@ -1247,6 +1277,7 @@ extension CloudRuleLockdownPreference {
         value.temporaryAccessPassageWordCount = temporaryAccessPassageWordCount
         value.maximumTemporaryAccessMinutes = maximumTemporaryAccessMinutes
         value.temporaryAccessWaitMinutes = temporaryAccessWaitMinutes
+        value.allowsHallPasses = allowsHallPasses
         return value
     }
 
@@ -1258,6 +1289,7 @@ extension CloudRuleLockdownPreference {
         case temporaryAccessPassageWordCount
         case maximumTemporaryAccessMinutes
         case temporaryAccessWaitMinutes
+        case allowsHallPasses
     }
 
     init(from decoder: Decoder) throws {
@@ -1275,6 +1307,8 @@ extension CloudRuleLockdownPreference {
             .map { min(480, max(1, $0)) }
         temporaryAccessWaitMinutes = TemporaryAccessWait.stored(
             try values.decodeIfPresent(Int.self, forKey: .temporaryAccessWaitMinutes) ?? 0)
+        // Only "off" is kept; anything else (absent, true, unreadable) is on.
+        allowsHallPasses = (try? values.decodeIfPresent(Bool.self, forKey: .allowsHallPasses)) == false ? false : nil
     }
 
     static func restrictiveMaximum(
@@ -1287,6 +1321,9 @@ extension CloudRuleLockdownPreference {
         // independent. An unlocked group may still require escalating passages
         // for allowances; do not discard that explicit opt-in during compilation.
         let accessPolicies = resolved.filter(\.allowsTimeExtensions)
+        // Hall passes are independent of the edit lock and of temporary
+        // access: any policy that turns them off keeps them off.
+        let hallPasses: Bool? = resolved.allSatisfy(\.effectiveAllowsHallPasses) ? nil : false
         guard !enabled.isEmpty else {
             return CloudRuleLockdownPreference(
                 severity: "none",
@@ -1299,7 +1336,8 @@ extension CloudRuleLockdownPreference {
                 maximumTemporaryAccessMinutes: accessPolicies.map(\.effectiveMaximumTemporaryAccessMinutes).min(),
                 // The stricter policy waits longer.
                 temporaryAccessWaitMinutes: TemporaryAccessWait.stored(
-                    accessPolicies.map(\.effectiveTemporaryAccessWaitMinutes).max() ?? 0)
+                    accessPolicies.map(\.effectiveTemporaryAccessWaitMinutes).max() ?? 0),
+                allowsHallPasses: hallPasses
             )
         }
 
@@ -1321,7 +1359,8 @@ extension CloudRuleLockdownPreference {
                 ? accessPolicies.map(\.effectiveTemporaryAccessPassageWordCount).max() : nil,
             maximumTemporaryAccessMinutes: (enabled + accessPolicies).map(\.effectiveMaximumTemporaryAccessMinutes).min(),
             temporaryAccessWaitMinutes: TemporaryAccessWait.stored(
-                (enabled + accessPolicies).map(\.effectiveTemporaryAccessWaitMinutes).max() ?? 0)
+                (enabled + accessPolicies).map(\.effectiveTemporaryAccessWaitMinutes).max() ?? 0),
+            allowsHallPasses: hallPasses
         )
     }
 }
@@ -1403,6 +1442,10 @@ final class ICloudPreferencesStore {
     /// installs one that publishes its own setting; the Mac one that keeps
     /// the last value it saw. See `CloudAppDefaultPolicy.resolve`.
     var appDefaultResolver: ((CloudAppDefaultPolicy?) -> CloudAppDefaultPolicy?)?
+    /// Applied like `appDefaultResolver`, so an older build that drops the
+    /// hall-pass setting cannot reset it. See `CloudHallPassSettings.resolve`.
+    var hallPassResolver: ((CloudHallPassSettings?) -> CloudHallPassSettings?)?
+    var peekResolver: ((CloudPeekSettings?) -> CloudPeekSettings?)?
 
     init(store: NSUbiquitousKeyValueStore = .default) {
         self.store = store
@@ -1421,6 +1464,8 @@ final class ICloudPreferencesStore {
             throw ICloudPreferencesError.corruptDocument
         }
         if let appDefaultResolver { document.appDefaultPolicy = appDefaultResolver(document.appDefaultPolicy) }
+        if let hallPassResolver { document.hallPasses = hallPassResolver(document.hallPasses) }
+        if let peekResolver { document.peeks = peekResolver(document.peeks) }
         document.migrateLegacyRulesIfNeeded()
         document.reconcileRetreatLifecycles()
         document.migrateBlockingGroupOwnership()
@@ -1430,6 +1475,8 @@ final class ICloudPreferencesStore {
     func save(_ document: CloudPreferencesDocument) throws {
         var document = document
         if let appDefaultResolver { document.appDefaultPolicy = appDefaultResolver(document.appDefaultPolicy) }
+        if let hallPassResolver { document.hallPasses = hallPassResolver(document.hallPasses) }
+        if let peekResolver { document.peeks = peekResolver(document.peeks) }
         document.migrateLegacyRulesIfNeeded()
         document.migrateBlockingGroupOwnership()
         document.rebuildLegacyRuleProjection()
@@ -1572,6 +1619,30 @@ enum CloudAppDefaultRetention {
                 defaults.set(data, forKey: lastKnownKey)
             }
             return resolved
+        }
+    }
+}
+
+// Here rather than in BypassHistory.swift: the block-page helper compiles
+// that file on its own, without hall passes.
+extension BypassEvent {
+    /// One event per group a hall pass or peek pauses; a hall pass's share its explanation.
+    static func hallPass(_ pass: LocalPass, names: [UUID: String]) -> [BypassEvent] {
+        let minutes = max(1, min(HallPass.maximumMinutes,
+                                 Int((pass.boundedEnd.timeIntervalSince(pass.startedAt) / 60).rounded())))
+        return pass.ruleIDs.map { id in
+            // Stable per pass and group, so recording twice adds nothing.
+            let seed = Array((pass.id.uuidString + id.uuidString).utf8)
+            var bytes = [UInt8](repeating: 0, count: 16)
+            for (index, byte) in seed.enumerated() { bytes[index % 16] = bytes[index % 16] &* 31 &+ byte }
+            bytes[6] = (bytes[6] & 0x0F) | 0x40
+            bytes[8] = (bytes[8] & 0x3F) | 0x80
+            let eventID = UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                                      bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+            return BypassEvent(id: eventID, groupID: id, groupName: names[id] ?? "Blocking Group",
+                               grantedAt: pass.startedAt, expiresAt: pass.boundedEnd, grantedMinutes: minutes,
+                               source: pass.kind == .peek ? .peek : .hallPass,
+                               reflection: pass.kind == .peek ? nil : pass.reason)
         }
     }
 }

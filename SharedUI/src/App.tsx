@@ -11,6 +11,8 @@ import { isDiagnosticsReport, isDomainCategories } from "./contract.ts";
 import { ConfirmDialog } from "./components.tsx";
 import { GroupEditor, newGroup } from "./GroupEditor.tsx";
 import { AccessDialog } from "./AccessDialog.tsx";
+import { HallPassDialog } from "./HallPassDialog.tsx";
+import { PeekDialog } from "./PeekDialog.tsx";
 import { ChallengeDialog } from "./ChallengeDialog.tsx";
 import { LockdownDialog } from "./LockdownDialog.tsx";
 import { DiagnosticsDialog } from "./DiagnosticsDialog.tsx";
@@ -95,6 +97,10 @@ function definition(g: Group | undefined): string {
     temporaryPassageWords: _words,
     // Another group's schedule ticking over changes this; it is not an edit.
     alsoBlockedBy: _overlap,
+    hallPassEligible: _eligible,
+    hallPassUntil: _hallPass,
+    peekEligible: _peekEligible,
+    peekUntil: _peek,
     ...saved
   } = g;
   const {
@@ -156,6 +162,8 @@ export function App({ connection }: { connection: Adapter | null }) {
   /** A locked preset waiting for "Add it" (one tap must not lock a group). */
   const [presetAsk, setPresetAsk] = useState<Preset | null>(null);
   const [lockdownOpen, setLockdownOpen] = useState(false);
+  const [hallPassOpen, setHallPassOpen] = useState(false);
+  const [peekOpen, setPeekOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [retreatForm, setRetreatForm] = useState<{
     form: RetreatForm;
@@ -259,6 +267,21 @@ export function App({ connection }: { connection: Adapter | null }) {
       : undefined;
   const openHistory = (group: string, days?: number) =>
     open(setHistory)({ group, days });
+  const hallPass =
+    supports("hallPass") && snapshot?.hallPass
+      ? {
+          onOpen: () => open(setHallPassOpen)(true),
+          onEnd: () => void request({ type: "endHallPass", revision }),
+        }
+      : undefined;
+  const peek =
+    supports("peek") && snapshot?.peek
+      ? {
+          onOpen: () => open(setPeekOpen)(true),
+          onPeek: (groupIDs: string[]) =>
+            void request({ type: "usePeek", revision, groupIDs }),
+        }
+      : undefined;
   const diagnostics = supports("diagnostics")
     ? supports("diagnosticsReport")
       ? () => open(setDiagnosticsOpen)(true)
@@ -302,6 +325,8 @@ export function App({ connection }: { connection: Adapter | null }) {
     !!history ||
     lockdownOpen ||
     diagnosticsOpen ||
+    hallPassOpen ||
+    peekOpen ||
     !!retreatForm ||
     !!presetAsk ||
     !!accessRequestOpen;
@@ -521,6 +546,8 @@ export function App({ connection }: { connection: Adapter | null }) {
                 onAction={(id) =>
                   void request({ type: "enforcementAction", revision, id })
                 }
+                hallPass={hallPass}
+                peek={peek}
                 onEnforcement={
                   supports("enforcementControl")
                     ? () =>
@@ -578,6 +605,8 @@ export function App({ connection }: { connection: Adapter | null }) {
           details={supports("groupDetails")}
           otherTargets={supports("otherTargets")}
           dailyLimit={supports("dailyLimit")}
+          hallPass={supports("hallPass")}
+          peek={supports("peek")}
           notice={notice}
           onClassify={
             supports("classifyWebsites")
@@ -687,6 +716,38 @@ export function App({ connection }: { connection: Adapter | null }) {
               })
             )
               setAccess(null);
+          }}
+        />
+      )}
+      {hallPassOpen && snapshot?.hallPass && supports("hallPass") && (
+        <HallPassDialog
+          snapshot={snapshot}
+          busy={busy}
+          error={error}
+          onClose={() => setHallPassOpen(false)}
+          onSubmit={async (groupIDs, minutes, reason) => {
+            if (
+              await request({
+                type: "useHallPass",
+                revision,
+                groupIDs,
+                minutes,
+                reason,
+              })
+            )
+              setHallPassOpen(false);
+          }}
+        />
+      )}
+      {peekOpen && snapshot?.peek && supports("peek") && (
+        <PeekDialog
+          snapshot={snapshot}
+          busy={busy}
+          error={error}
+          onClose={() => setPeekOpen(false)}
+          onSubmit={async (groupIDs) => {
+            if (await request({ type: "usePeek", revision, groupIDs }))
+              setPeekOpen(false);
           }}
         />
       )}

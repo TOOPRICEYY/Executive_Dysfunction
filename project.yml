@@ -13,8 +13,15 @@ settings:
     DEVELOPMENT_TEAM: 7GXNZJMGPD
     CODE_SIGN_STYLE: Automatic
     TARGETED_DEVICE_FAMILY: "1,2"
-    CURRENT_PROJECT_VERSION: 121
+    CURRENT_PROJECT_VERSION: 123
     MARKETING_VERSION: 0.1.0
+
+# Sparkle 2 for the Mac app's auto-updates (Docs/AutoUpdates.md). Pinned to an
+# exact version; bump deliberately and re-read Sparkle's changelog.
+packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.10.1
 
 schemes:
   Holdfast:
@@ -133,6 +140,14 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: Holdfast
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
         TARGETED_DEVICE_FAMILY: ""
+        # Sparkle keys only; merged with the generated Info.plist.
+        INFOPLIST_FILE: Config/Mac-Info.plist
+        # The one Mac appcast URL (HTTPS only). Docs/AutoUpdates.md.
+        HOLDFAST_SPARKLE_FEED_URL: https://github.com/TOOPRICEYY/Executive_Dysfunction/releases/download/update-feed/appcast-mac.xml
+        # Placeholder on purpose: the release script substitutes the key from
+        # Config/SparklePublicEDKey.txt and refuses to build while it is unset.
+        # With the placeholder the app runs with the updater switched off.
+        HOLDFAST_SPARKLE_PUBLIC_ED_KEY: HOLDFAST_SPARKLE_PUBLIC_KEY_NOT_SET
       configs:
         Debug:
           CODE_SIGN_ENTITLEMENTS: Config/MacDevelopment.entitlements
@@ -143,6 +158,7 @@ targets:
         embed: true
       - target: BlockPageServer
         embed: false
+      - package: Sparkle
       - sdk: NetworkExtension.framework
       - sdk: SystemExtensions.framework
     postBuildScripts:
@@ -225,6 +241,7 @@ targets:
         excludes:
           - SharedTemporaryPauses.swift
       - path: Sources/CloudShared/TemporaryAllowanceBackoff.swift
+      - path: Sources/CloudShared/HallPass.swift
       - path: Sources/CloudShared/KeyValueLedger.swift
       - path: Sources/CloudShared/TamperJournal.swift
       - path: Sources/CloudShared/CloudLockdownExitPolicy.swift
@@ -330,6 +347,7 @@ targets:
           - RemoteWeakeningHoldTests.swift
           - HoldfastPresetsTests.swift
           - GenerationalMutationQueueTests.swift
+          - DesktopHallPassTests.swift
     dependencies:
       - target: Holdfast
     settings:
@@ -400,6 +418,8 @@ targets:
       - path: Sources/Shared/SharedTemporaryPauses.swift
       - path: Tests/MacTemporaryPauseStoreTests.swift
       - path: Tests/DesktopPauseBoundTests.swift
+      - path: Tests/DesktopHallPassTests.swift
+      - path: Tests/HallPassTests.swift
       - path: Tests/ClockTamperGuardTests.swift
       - path: Tests/ExternalFilterToggleGateTests.swift
       - path: Tests/TamperJournalTests.swift

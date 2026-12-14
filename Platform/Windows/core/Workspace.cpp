@@ -81,6 +81,8 @@ void ValidateChange(const Json& p) {
 void ValidateGroup(const Json& g) {
     Require(!Text(g.at("id"), 80).empty() && !Text(g.at("name"), 120).empty(), "A group needs an ID and name.");
     Require(g.at("enabled").is_boolean(), "Invalid enabled value.");
+    // Absent in saved data means hall passes may pause this group.
+    Require(!g.contains("hallPassAllowed") || g.at("hallPassAllowed").is_boolean(), "Invalid hall pass setting.");
     ValidateChange(g.at("changePolicy"));
     const auto& t = g.at("temporaryPolicy");
     Require(t.at("allowed").is_boolean() && Integer(t.at("words"), 20, 300)
@@ -162,6 +164,7 @@ Json CleanGroup(const Json& g) {
         {"schedule", {{"mode", Scalar(schedule.at("mode"))}, {"slots", slots}}},
         {"changePolicy", {{"kind", Scalar(change.at("kind"))}, {"words", Scalar(change.at("words"))}, {"delayDays", Scalar(change.at("delayDays"))}}},
         {"temporaryPolicy", temporaryPolicy}};
+    if (g.contains("hallPassAllowed")) result["hallPassAllowed"] = Scalar(g.at("hallPassAllowed"));
     DefaultWait(result);
     return result;
 }
@@ -244,6 +247,270 @@ Json UnlockState(const Json& doc, const Json& group, int64_t now) {
     if (now < end) return Phase("waiting", end);
     return now >= end && now < end + 86400 ? Phase("unlocked", end + 86400) : Phase("idle");
 }
+// Hall passes: a set number per rolling week on this device, each pausing chosen groups here only,
+// with no passage and no wait, for at most eight hours. Stored only in this device's document:
+// `hallPassesPerWeek` (absent: 2), `hallPassesPerWeekPending` ({value, effectiveAt}), `hallPassUses`
+// (unix seconds of each use) and `hallPassActive` ({groupIDs, startedAt, endsAt, reason}).
+constexpr int kHallPassDurations[]{30, 60, 120, 240, 480};
+constexpr int kHallPassMaximumMinutes = 480;
+constexpr int kHallPassDefaultPerWeek = 2;
+constexpr int kHallPassMinimumReason = 20;
+constexpr int kHallPassMaximumReason = 1000;
+// A use counts for exactly 7 days; a raise of the per-week setting waits the same.
+constexpr int64_t kHallPassWindow = 7 * 86400;
+constexpr size_t kHallPassUsesLimit = 64;
+constexpr size_t kHallPassGroupsLimit = 256;
+void ValidateHallPassState(const Json& doc) {
+    Require(!doc.contains("hallPassesPerWeek") || Integer(doc.at("hallPassesPerWeek"), 0, 7), "Invalid saved hall pass setting.");
+    if (doc.contains("hallPassesPerWeekPending")) {
+        const auto& pending = doc.at("hallPassesPerWeekPending");
+        Require(pending.is_object() && pending.contains("value") && Integer(pending.at("value"), 0, 7)
+            && pending.contains("effectiveAt") && pending.at("effectiveAt").is_number_integer(), "Invalid saved hall pass setting.");
+    }
+    if (doc.contains("hallPassUses")) {
+        const auto& uses = doc.at("hallPassUses");
+        Require(uses.is_array() && uses.size() <= kHallPassUsesLimit, "Invalid saved hall passes.");
+        for (const auto& used : uses) Require(used.is_number_integer(), "Invalid saved hall passes.");
+    }
+    if (doc.contains("hallPassActive")) {
+        const auto& active = doc.at("hallPassActive");
+        Require(active.is_object() && active.contains("groupIDs") && active.at("groupIDs").is_array() && !active.at("groupIDs").empty()
+            && active.at("groupIDs").size() <= kHallPassGroupsLimit && active.contains("startedAt") && active.at("startedAt").is_number_integer()
+            && active.contains("endsAt") && active.at("endsAt").is_number_integer() && active.contains("reason") && active.at("reason").is_string(), "Invalid saved hall pass.");
+        for (const auto& id : active.at("groupIDs")) Require(id.is_string(), "Invalid saved hall pass.");
+    }
+}
+// The per-week setting in force at `now`: a raise applies once its 7 days have passed.
+int HallPassesPerWeek(const Json& doc, int64_t now) {
+    if (doc.contains("hallPassesPerWeekPending")) {
+        const auto& pending = doc.at("hallPassesPerWeekPending");
+        if (now >= pending.at("effectiveAt").get<int64_t>()) return pending.at("value").get<int>();
+    }
+    return doc.contains("hallPassesPerWeek") ? doc.at("hallPassesPerWeek").get<int>() : kHallPassDefaultPerWeek;
+}
+// This device's uses still counting at `now` (each counts while now < usedAt + 7 days), oldest first.
+std::vector<int64_t> HallPassUses(const Json& doc, int64_t now) {
+    std::vector<int64_t> uses;
+    if (doc.contains("hallPassUses")) for (const auto& used : doc.at("hallPassUses")) {
+        const auto at = used.get<int64_t>();
+        if (now < at + kHallPassWindow) uses.push_back(at);
+    }
+    std::sort(uses.begin(), uses.end());
+    return uses;
+}
+// When the next used pass comes back: the use whose lapse first leaves fewer than perWeek counting.
+int64_t HallPassNextBack(const std::vector<int64_t>& uses, int perWeek) {
+    const size_t k = uses.size() > static_cast<size_t>(perWeek) ? uses.size() - static_cast<size_t>(perWeek) : 0;
+    return uses.at(k) + kHallPassWindow;
+}
+// A pass never lasts more than eight hours after it started, whatever its stored end says.
+int64_t HallPassStoredEnd(const Json& active) {
+    const int64_t started = active.at("startedAt").get<int64_t>();
+    return std::min(active.at("endsAt").get<int64_t>(), started + static_cast<int64_t>(kHallPassMaximumMinutes) * 60);
+}
+// The running pass's end, or 0 when no pass is running at `now`.
+int64_t HallPassEnd(const Json& doc, int64_t now) {
+    if (!doc.contains("hallPassActive")) return 0;
+    const auto& active = doc.at("hallPassActive");
+    const int64_t end = HallPassStoredEnd(active);
+    return active.at("startedAt").get<int64_t>() <= now && now < end ? end : 0;
+}
+Json Eligibility(const char* reason) {
+    Json result = Json::object(); result["ok"] = reason == nullptr;
+    if (reason != nullptr) result["reason"] = reason;
+    return result;
+}
+// Whether a hall pass may pause this group, and if not why. Windows has no lockdowns or Retreats
+// (the snapshot reports none); if they arrive, "Held by a lockdown." and "Held by a Retreat."
+// belong here after "off", and then also keep the group blocking through a running pass.
+Json HallPassEligible(const Json& group) {
+    if (!group.at("enabled").get<bool>()) return Eligibility("This group is off.");
+    if (!group.value("hallPassAllowed", true)) return Eligibility("Hall passes are turned off for this group.");
+    return Eligibility(nullptr);
+}
+// A running pass stops this group blocking only while the group is still eligible: turning the
+// group's setting off (always allowed, being stricter) brings blocking back at once.
+bool HallPassCovers(const Json& doc, const Json& group, int64_t now) {
+    if (HallPassEnd(doc, now) == 0 || !HallPassEligible(group).at("ok").get<bool>()) return false;
+    for (const auto& id : doc.at("hallPassActive").at("groupIDs")) if (id == group.at("id")) return true;
+    return false;
+}
+// Why no pass can be used now, in the host's words; empty when one can.
+std::string HallPassUnavailable(const Json& doc, int64_t now) {
+    const int perWeek = HallPassesPerWeek(doc, now);
+    if (perWeek == 0) return "Hall passes are set to 0 per week.";
+    if (HallPassEnd(doc, now) != 0) return "A hall pass is running. End it to use another.";
+    const auto uses = HallPassUses(doc, now);
+    if (static_cast<int>(uses.size()) >= perWeek) return "No hall passes left. The next one comes back " + ISOTime(HallPassNextBack(uses, perWeek)) + ".";
+    return {};
+}
+// Tidied before every commit: a raise now in force applies, lapsed uses and an ended pass are dropped.
+void NormalizeHallPass(Json& doc, int64_t now) {
+    if (doc.contains("hallPassesPerWeekPending") && now >= doc.at("hallPassesPerWeekPending").at("effectiveAt").get<int64_t>()) {
+        const int value = doc.at("hallPassesPerWeekPending").at("value").get<int>();
+        doc["hallPassesPerWeek"] = value; doc.erase("hallPassesPerWeekPending");
+    }
+    if (doc.contains("hallPassUses")) {
+        Json kept = Json::array();
+        for (const auto at : HallPassUses(doc, now)) kept.push_back(at);
+        while (kept.size() > kHallPassUsesLimit) kept.erase(kept.begin());
+        doc["hallPassUses"] = kept;
+    }
+    if (doc.contains("hallPassActive") && now >= HallPassStoredEnd(doc.at("hallPassActive"))) doc.erase("hallPassActive");
+}
+// The explanation, trimmed as JavaScript's trim() does and counted in Unicode code points, not bytes.
+std::string HallPassReason(const Json& value) {
+    const auto text = Text(value, 16384);
+    std::wstring_convert<std::codecvt_utf8_utf16<char16_t>, char16_t> codec;
+    std::u16string units;
+    try { units = codec.from_bytes(text); } catch (const std::range_error&) { throw std::runtime_error("The explanation is not valid text."); }
+    const auto space = [](char16_t c) {
+        return c == 0x09 || c == 0x0A || c == 0x0B || c == 0x0C || c == 0x0D || c == 0x20 || c == 0xA0 || c == 0x1680
+            || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF;
+    };
+    size_t begin = 0, end = units.size();
+    while (begin < end && space(units[begin])) ++begin;
+    while (end > begin && space(units[end - 1])) --end;
+    const std::u16string trimmed = units.substr(begin, end - begin);
+    // A surrogate pair is one code point: count every unit except the trailing (low) surrogate.
+    const auto count = std::count_if(trimmed.begin(), trimmed.end(), [](char16_t c) { return c < 0xDC00 || c > 0xDFFF; });
+    Require(count >= kHallPassMinimumReason, "Explain what you are doing and why in at least 20 characters.");
+    Require(count <= kHallPassMaximumReason, "Keep the explanation to 1000 characters or fewer.");
+    try { return codec.to_bytes(trimmed); } catch (const std::range_error&) { throw std::runtime_error("The explanation is not valid text."); }
+}
+Json HallPassSnapshot(const Json& doc, int64_t now) {
+    const int perWeek = HallPassesPerWeek(doc, now);
+    const auto uses = HallPassUses(doc, now);
+    const int left = std::max(0, perWeek - static_cast<int>(uses.size()));
+    Json durations = Json::array();
+    for (const int minutes : kHallPassDurations) durations.push_back(minutes);
+    Json result = Json::object();
+    result["perWeek"] = perWeek; result["left"] = left; result["durations"] = durations; result["minimumReason"] = kHallPassMinimumReason;
+    if (perWeek > 0 && left < perWeek) result["nextBackAt"] = ISOTime(HallPassNextBack(uses, perWeek));
+    if (doc.contains("hallPassesPerWeekPending")) {
+        const auto& pending = doc.at("hallPassesPerWeekPending");
+        const int64_t effectiveAt = pending.at("effectiveAt").get<int64_t>();
+        if (now < effectiveAt) result["pendingPerWeek"] = {{"value", pending.at("value")}, {"effectiveAt", ISOTime(effectiveAt)}};
+    }
+    const auto unavailable = HallPassUnavailable(doc, now);
+    if (!unavailable.empty()) result["unavailableReason"] = unavailable;
+    const int64_t end = HallPassEnd(doc, now);
+    if (end != 0) {
+        const auto& active = doc.at("hallPassActive");
+        result["active"] = {{"groupIDs", active.at("groupIDs")}, {"startedAt", ISOTime(active.at("startedAt").get<int64_t>())},
+            {"endsAt", ISOTime(end)}, {"reason", active.at("reason")}};
+    }
+    return result;
+}
+// Peeks: one short pause of groups that are blocking right now, on this device only, at most once
+// per interval. Stored only in this device's document: `peekMinutes` (absent: 8), `peekIntervalHours`
+// (absent: 8), `peekPending` ({minutes, intervalHours, effectiveAt}), `peekLastStartedAt` (unix
+// seconds) and `peekActive` ({groupIDs, startedAt, endsAt, minutes}).
+constexpr int kPeekDefaultMinutes = 8;
+constexpr int kPeekDefaultIntervalHours = 8;
+constexpr int kPeekMaximumMinutes = 30;
+constexpr int kPeekMaximumIntervalHours = 24;
+struct PeekSettings { int minutes; int intervalHours; };
+void ValidatePeekState(const Json& doc) {
+    Require(!doc.contains("peekMinutes") || Integer(doc.at("peekMinutes"), 1, kPeekMaximumMinutes), "Invalid saved peek setting.");
+    Require(!doc.contains("peekIntervalHours") || Integer(doc.at("peekIntervalHours"), 1, kPeekMaximumIntervalHours), "Invalid saved peek setting.");
+    if (doc.contains("peekPending")) {
+        const auto& pending = doc.at("peekPending");
+        Require(pending.is_object() && pending.contains("minutes") && Integer(pending.at("minutes"), 1, kPeekMaximumMinutes)
+            && pending.contains("intervalHours") && Integer(pending.at("intervalHours"), 1, kPeekMaximumIntervalHours)
+            && pending.contains("effectiveAt") && pending.at("effectiveAt").is_number_integer(), "Invalid saved peek setting.");
+    }
+    Require(!doc.contains("peekLastStartedAt") || doc.at("peekLastStartedAt").is_number_integer(), "Invalid saved peek.");
+    if (doc.contains("peekActive")) {
+        const auto& active = doc.at("peekActive");
+        Require(active.is_object() && active.contains("groupIDs") && active.at("groupIDs").is_array() && !active.at("groupIDs").empty()
+            && active.at("groupIDs").size() <= kHallPassGroupsLimit && active.contains("startedAt") && active.at("startedAt").is_number_integer()
+            && active.contains("endsAt") && active.at("endsAt").is_number_integer()
+            && (!active.contains("minutes") || Integer(active.at("minutes"), 1, kPeekMaximumMinutes)), "Invalid saved peek.");
+        for (const auto& id : active.at("groupIDs")) Require(id.is_string(), "Invalid saved peek.");
+    }
+}
+// The length and interval in force at `now`: a loosening applies whole once its 7 days have passed.
+PeekSettings PeekInForce(const Json& doc, int64_t now) {
+    if (doc.contains("peekPending")) {
+        const auto& pending = doc.at("peekPending");
+        if (now >= pending.at("effectiveAt").get<int64_t>()) return {pending.at("minutes").get<int>(), pending.at("intervalHours").get<int>()};
+    }
+    return {doc.contains("peekMinutes") ? doc.at("peekMinutes").get<int>() : kPeekDefaultMinutes,
+        doc.contains("peekIntervalHours") ? doc.at("peekIntervalHours").get<int>() : kPeekDefaultIntervalHours};
+}
+// A peek never lasts more than its length when it started, and never more than 30 minutes.
+int64_t PeekStoredEnd(const Json& active) {
+    const int64_t started = active.at("startedAt").get<int64_t>();
+    const int minutes = active.contains("minutes") ? std::min(kPeekMaximumMinutes, active.at("minutes").get<int>()) : kPeekMaximumMinutes;
+    return std::min(active.at("endsAt").get<int64_t>(), started + static_cast<int64_t>(minutes) * 60);
+}
+// The running peek's end, or 0 when no peek is running at `now`.
+int64_t PeekEnd(const Json& doc, int64_t now) {
+    if (!doc.contains("peekActive")) return 0;
+    const auto& active = doc.at("peekActive");
+    const int64_t end = PeekStoredEnd(active);
+    return active.at("startedAt").get<int64_t>() <= now && now < end ? end : 0;
+}
+// As with hall passes, a running peek stops a group blocking only while the group stays eligible.
+bool PeekCovers(const Json& doc, const Json& group, int64_t now) {
+    if (PeekEnd(doc, now) == 0 || !HallPassEligible(group).at("ok").get<bool>()) return false;
+    for (const auto& id : doc.at("peekActive").at("groupIDs")) if (id == group.at("id")) return true;
+    return false;
+}
+// Whether a peek may pause this group now: hall-pass eligible, not already in the hall pass, and blocking right now.
+Json PeekEligible(const Json& doc, const Json& group, int64_t now, int weekday, int minute) {
+    auto result = HallPassEligible(group);
+    if (!result.at("ok").get<bool>()) return result;
+    if (HallPassCovers(doc, group, now)) return Eligibility("Already paused by the hall pass.");
+    if (!doc.at("enabled").get<bool>() || PauseOpen(doc, group.at("id").get<std::string>(), now) || PeekCovers(doc, group, now)
+        || !Workspace::Scheduled(group, weekday, minute)) return Eligibility("Not blocking right now.");
+    return result;
+}
+// When the interval next allows a peek (the interval in force now), or 0 when it already does.
+int64_t PeekAvailableAt(const Json& doc, int64_t now) {
+    if (!doc.contains("peekLastStartedAt")) return 0;
+    const int64_t at = doc.at("peekLastStartedAt").get<int64_t>() + static_cast<int64_t>(PeekInForce(doc, now).intervalHours) * 3600;
+    return now < at ? at : 0;
+}
+// Why no peek can be used now, in the host's words; empty when one can.
+std::string PeekUnavailable(const Json& doc, int64_t now) {
+    if (PeekEnd(doc, now) != 0) return "A peek is running.";
+    const int64_t availableAt = PeekAvailableAt(doc, now);
+    if (availableAt != 0) return "Next peek at " + ISOTime(availableAt) + ".";
+    return {};
+}
+// Tidied before every commit: a loosening now in force applies and an ended peek is dropped.
+void NormalizePeek(Json& doc, int64_t now) {
+    if (doc.contains("peekPending") && now >= doc.at("peekPending").at("effectiveAt").get<int64_t>()) {
+        const int minutes = doc.at("peekPending").at("minutes").get<int>(), hours = doc.at("peekPending").at("intervalHours").get<int>();
+        doc["peekMinutes"] = minutes; doc["peekIntervalHours"] = hours; doc.erase("peekPending");
+    }
+    if (doc.contains("peekActive") && now >= PeekStoredEnd(doc.at("peekActive"))) doc.erase("peekActive");
+}
+std::string PeekDescription(int minutes, int hours) {
+    return Minutes(minutes) + " every " + std::to_string(hours) + (hours == 1 ? " hour" : " hours");
+}
+Json PeekSnapshot(const Json& doc, int64_t now) {
+    const auto settings = PeekInForce(doc, now);
+    Json result = Json::object();
+    result["minutes"] = settings.minutes; result["intervalHours"] = settings.intervalHours;
+    const int64_t availableAt = PeekAvailableAt(doc, now);
+    if (availableAt != 0) result["availableAt"] = ISOTime(availableAt);
+    const auto unavailable = PeekUnavailable(doc, now);
+    if (!unavailable.empty()) result["unavailableReason"] = unavailable;
+    if (doc.contains("peekPending")) {
+        const auto& pending = doc.at("peekPending");
+        const int64_t effectiveAt = pending.at("effectiveAt").get<int64_t>();
+        if (now < effectiveAt) result["pending"] = {{"minutes", pending.at("minutes")}, {"intervalHours", pending.at("intervalHours")}, {"effectiveAt", ISOTime(effectiveAt)}};
+    }
+    const int64_t end = PeekEnd(doc, now);
+    if (end != 0) {
+        const auto& active = doc.at("peekActive");
+        result["active"] = {{"groupIDs", active.at("groupIDs")}, {"startedAt", ISOTime(active.at("startedAt").get<int64_t>())}, {"endsAt", ISOTime(end)}};
+    }
+    return result;
+}
 }
 std::string NewIdentifier() {
     std::random_device random; std::ostringstream output;
@@ -286,8 +553,11 @@ Workspace::Workspace(Json document, Save save) : document_(std::move(document)),
     for (const auto& group : document_.at("groups")) { ValidateGroup(group); Require(ids.insert(group.at("id").get<std::string>()).second, "Duplicate saved group."); }
     for (const auto* key : {"pauses", "unlocks", "backoff"}) Require(document_.at(key).is_object(), "Invalid saved authorization state.");
     Require(document_.at("history").is_array() && document_.at("history").size() <= 10000, "Invalid saved history.");
+    ValidateHallPassState(document_);
+    ValidatePeekState(document_);
 }
-void Workspace::Commit(Json next) {
+void Workspace::Commit(Json next, int64_t now) {
+    NormalizeHallPass(next, now); NormalizePeek(next, now);
     std::set<std::string> applications;
     for (const auto& group : next.at("groups")) for (const auto& path : group.at("applications")) applications.insert(Fold(path.get<std::string>()));
     Require(applications.size() <= ED_GUARD_MAX_RULES, "A workspace supports at most 256 distinct application paths.");
@@ -316,6 +586,8 @@ bool Workspace::SameOrStricter(const Json& old, const Json& next) {
     if (old.at("enabled").get<bool>() && !next.at("enabled").get<bool>()) return false;
     if (!Superset(next.at("applications"), old.at("applications")) || !Superset(next.at("domains"), old.at("domains"))) return false;
     if (!PolicyStricter(old.at("changePolicy"), next.at("changePolicy"))) return false;
+    // Letting hall passes pause the group again loosens it (absent means on); turning them off is stricter.
+    if (next.value("hallPassAllowed", true) && !old.value("hallPassAllowed", true)) return false;
     const auto& a = old.at("temporaryPolicy"); const auto& b = next.at("temporaryPolicy");
     if (b.at("allowed").get<bool>() && (!a.at("allowed").get<bool>() || b.at("words") < a.at("words")
         || b.at("maximumMinutes") > a.at("maximumMinutes") || WaitMinutes(b) < WaitMinutes(a)
@@ -435,7 +707,7 @@ Json Workspace::ApplyChallenge(const Json& command, int64_t now) {
         message = wait > 0 ? "Temporary access opens in " + Minutes(wait) + " and lasts " + Minutes(minutes) + "."
             : "Temporary access granted for " + Minutes(minutes) + ".";
     } else throw std::runtime_error("Unknown passage action.");
-    Commit(std::move(next)); return {{"message", message}};
+    Commit(std::move(next), now); return {{"message", message}};
 }
 Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute) {
     const auto type = Text(command.at("type"));
@@ -444,6 +716,19 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
     if (type == "submitChallenge") reply = ApplyChallenge(command, now);
     else {
         Require(command.at("revision") == std::to_string(document_.at("revision").get<uint64_t>()), "Settings changed. Close this dialog and refresh before saving.");
+        // The groups a hall pass or peek names: a non-empty list of distinct existing groups, each eligible now.
+        const auto chosenGroups = [this](const Json& requested, const auto& eligibility) {
+            Require(requested.is_array() && !requested.empty() && requested.size() <= kHallPassGroupsLimit, "Choose at least one blocking group.");
+            Json ids = Json::array(); std::set<std::string> seen;
+            for (const auto& item : requested) {
+                const auto groupID = Text(item, 80);
+                Require(seen.insert(groupID).second, "Each blocking group can be chosen once.");
+                const auto& group = Group(groupID); const Json eligible = eligibility(group);
+                if (!eligible.at("ok").get<bool>()) throw std::runtime_error(group.at("name").get<std::string>() + ": " + eligible.at("reason").get<std::string>());
+                ids.push_back(groupID);
+            }
+            return ids;
+        };
         if (type == "saveGroup") {
             auto group = CleanGroup(command.at("group")); ValidateGroup(group);
             auto next = document_; bool replaced = false;
@@ -452,13 +737,13 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
                 old = group; replaced = true; break;
             }
             if (!replaced) { Require(next["groups"].size() < 256, "Maximum 256 groups."); next["groups"].push_back(group); }
-            Commit(std::move(next)); reply["message"] = "Blocking group saved by the service.";
+            Commit(std::move(next), now); reply["message"] = "Blocking group saved by the service.";
         } else if (type == "deleteGroup") {
             const auto id = Text(command.at("groupID")); const auto& group = Group(id);
             Require(Unlocked(group, now), "Unlock this group before deleting it.");
             auto next = document_;
             auto& groups = next["groups"]; groups.erase(std::remove_if(groups.begin(), groups.end(), [&](const auto& g){ return g.at("id") == id; }), groups.end());
-            next["pauses"].erase(id); next["unlocks"].erase(id); Commit(std::move(next)); reply["message"] = "Blocking group deleted.";
+            next["pauses"].erase(id); next["unlocks"].erase(id); Commit(std::move(next), now); reply["message"] = "Blocking group deleted.";
         } else if (type == "setEnforcement") {
             Require(command.at("enabled").is_boolean(), "Invalid enforcement value.");
             if (command.at("enabled") == false && document_.at("enabled") == true) {
@@ -469,7 +754,7 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
                 return Challenge({{"type", "setEnforcement"}, {"enabled", false}}, words, now, "Disable application blocking",
                     "Turning blocking off is recorded in bypass history.");
             }
-            auto next = document_; next["enabled"] = command.at("enabled"); Commit(std::move(next)); reply["message"] = "Application enforcement setting saved. Check the filter status for acknowledgement.";
+            auto next = document_; next["enabled"] = command.at("enabled"); Commit(std::move(next), now); reply["message"] = "Application enforcement setting saved. Check the filter status for acknowledgement.";
         } else if (type == "requestTemporaryAccess") {
             const auto& group = Group(Text(command.at("groupID"))); const auto& policy = group.at("temporaryPolicy");
             Require(policy.at("allowed").get<bool>(), "This group's saved policy does not allow temporary access.");
@@ -517,8 +802,116 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
             const auto id = Text(command.at("groupID")); Group(id);
             // Cancelling only strengthens, so a pending (not yet open) grant is cancelled without a passage. Counters are not refunded.
             const bool pending = PauseLive(document_, id, now) && !PauseOpen(document_, id, now);
-            auto next = document_; next["pauses"].erase(id); Commit(std::move(next));
+            auto next = document_; next["pauses"].erase(id); Commit(std::move(next), now);
             reply["message"] = pending ? "Scheduled temporary access cancelled. Blocking continues." : "Temporary access ended. The normal schedule applies again.";
+        } else if (type == "useHallPass") {
+            // No passage and no wait: the allowance, the groups' settings and the explanation are the whole check.
+            const auto unavailable = HallPassUnavailable(document_, now);
+            if (!unavailable.empty()) throw std::runtime_error(unavailable);
+            const auto& minutesValue = command.at("minutes");
+            Require(Integer(minutesValue, 1, kHallPassMaximumMinutes) && std::find(std::begin(kHallPassDurations), std::end(kHallPassDurations),
+                minutesValue.get<int>()) != std::end(kHallPassDurations), "Choose 30 minutes, or 1, 2, 4 or 8 hours.");
+            const int minutes = minutesValue.get<int>();
+            const Json groupIDs = chosenGroups(command.at("groupIDs"), [](const Json& group) { return HallPassEligible(group); });
+            const auto reason = HallPassReason(command.at("reason"));
+            const int64_t endsAt = now + static_cast<int64_t>(minutes) * 60;
+            auto next = document_;
+            if (!next.contains("hallPassUses")) next["hallPassUses"] = Json::array();
+            next["hallPassUses"].push_back(now);
+            next["hallPassActive"] = {{"groupIDs", groupIDs}, {"startedAt", now}, {"endsAt", endsAt}, {"reason", reason}};
+            // One bypass entry per group. The temporary-access budget, backoff and pauses are untouched.
+            for (const auto& groupID : groupIDs) next["history"].push_back({{"id", NewIdentifier()}, {"groupID", groupID},
+                {"groupName", Group(groupID.get<std::string>()).at("name")}, {"startedAt", ISOTime(now)}, {"endsAt", ISOTime(endsAt)},
+                {"reason", "hallPass"}, {"explanation", reason}});
+            Commit(std::move(next), now);
+            reply["message"] = "Hall pass started on this device until " + ISOTime(endsAt) + ". Blocking resumes then.";
+        } else if (type == "endHallPass") {
+            const int64_t end = HallPassEnd(document_, now);
+            if (end == 0) reply["message"] = "No hall pass is running.";
+            else {
+                // Ended early, not given back: the use stays counted. Its bypass entries now end here.
+                const auto& active = document_.at("hallPassActive");
+                const auto startedAt = ISOTime(active.at("startedAt").get<int64_t>()), endsAt = ISOTime(active.at("endsAt").get<int64_t>());
+                auto next = document_;
+                for (auto& entry : next["history"])
+                    if (entry.at("reason") == "hallPass" && entry.at("startedAt") == startedAt && entry.at("endsAt") == endsAt) entry["endsAt"] = ISOTime(now);
+                next.erase("hallPassActive");
+                Commit(std::move(next), now);
+                reply["message"] = "Hall pass ended. Blocking applies again; the pass is not given back.";
+            }
+        } else if (type == "setHallPassesPerWeek") {
+            Require(Integer(command.at("value"), 0, 7), "Choose 0 to 7 hall passes per week.");
+            const int value = command.at("value").get<int>(), current = HallPassesPerWeek(document_, now);
+            auto next = document_; NormalizeHallPass(next, now);
+            if (value <= current) {
+                // Fewer passes is stricter, so it applies at once and replaces any raise still waiting.
+                next["hallPassesPerWeek"] = value; next.erase("hallPassesPerWeekPending");
+                Commit(std::move(next), now);
+                reply["message"] = "Hall passes set to " + std::to_string(value) + " per week.";
+            } else if (next.contains("hallPassesPerWeekPending") && next.at("hallPassesPerWeekPending").at("value") == value) {
+                reply["message"] = "Hall passes already rise to " + std::to_string(value) + " per week at "
+                    + ISOTime(next.at("hallPassesPerWeekPending").at("effectiveAt").get<int64_t>()) + ".";
+            } else {
+                // More passes loosens, so it waits 7 days; a newer raise replaces an older one and starts over.
+                const int64_t effectiveAt = now + kHallPassWindow;
+                next["hallPassesPerWeekPending"] = {{"value", value}, {"effectiveAt", effectiveAt}};
+                Commit(std::move(next), now);
+                reply["message"] = "Hall passes rise to " + std::to_string(value) + " per week at " + ISOTime(effectiveAt) + ". Until then "
+                    + std::to_string(current) + " per week apply.";
+            }
+        } else if (type == "cancelHallPassChange") {
+            const bool waiting = document_.contains("hallPassesPerWeekPending")
+                && now < document_.at("hallPassesPerWeekPending").at("effectiveAt").get<int64_t>();
+            if (!waiting) reply["message"] = "No hall pass change is waiting.";
+            else {
+                auto next = document_; next.erase("hallPassesPerWeekPending"); Commit(std::move(next), now);
+                reply["message"] = "Hall pass change cancelled. " + std::to_string(HallPassesPerWeek(document_, now)) + " per week still apply.";
+            }
+        } else if (type == "usePeek") {
+            // No passage, no explanation, no end-early and no extension: one short look per interval.
+            const auto unavailable = PeekUnavailable(document_, now);
+            if (!unavailable.empty()) throw std::runtime_error(unavailable);
+            const Json groupIDs = chosenGroups(command.at("groupIDs"), [&](const Json& group) { return PeekEligible(document_, group, now, weekday, minute); });
+            const int minutes = std::min(kPeekMaximumMinutes, PeekInForce(document_, now).minutes);
+            const int64_t endsAt = now + static_cast<int64_t>(minutes) * 60;
+            auto next = document_;
+            next["peekLastStartedAt"] = now;
+            next["peekActive"] = {{"groupIDs", groupIDs}, {"startedAt", now}, {"endsAt", endsAt}, {"minutes", minutes}};
+            // One bypass entry per group. Hall passes, temporary-access pauses, budget and backoff are untouched.
+            for (const auto& groupID : groupIDs) next["history"].push_back({{"id", NewIdentifier()}, {"groupID", groupID},
+                {"groupName", Group(groupID.get<std::string>()).at("name")}, {"startedAt", ISOTime(now)}, {"endsAt", ISOTime(endsAt)}, {"reason", "peek"}});
+            Commit(std::move(next), now);
+            reply["message"] = "Peek started on this device until " + ISOTime(endsAt) + ".";
+        } else if (type == "setPeekSettings") {
+            Require(Integer(command.at("minutes"), 1, kPeekMaximumMinutes) && Integer(command.at("intervalHours"), 1, kPeekMaximumIntervalHours),
+                "Choose a peek of 1 to 30 minutes, every 1 to 24 hours.");
+            const int minutes = command.at("minutes").get<int>(), hours = command.at("intervalHours").get<int>();
+            const auto current = PeekInForce(document_, now);
+            auto next = document_; NormalizePeek(next, now);
+            // Tightening applies at once, each part on its own: a shorter peek, a longer interval.
+            const int tightMinutes = std::min(current.minutes, minutes), tightHours = std::max(current.intervalHours, hours);
+            next["peekMinutes"] = tightMinutes; next["peekIntervalHours"] = tightHours;
+            if (minutes <= current.minutes && hours >= current.intervalHours) {
+                next.erase("peekPending");
+                reply["message"] = "Peek set to " + PeekDescription(minutes, hours) + ".";
+            } else if (next.contains("peekPending") && next.at("peekPending").at("minutes") == minutes && next.at("peekPending").at("intervalHours") == hours) {
+                reply["message"] = "This peek change already applies at " + ISOTime(next.at("peekPending").at("effectiveAt").get<int64_t>()) + ".";
+            } else {
+                // A longer or more frequent peek loosens, so the whole request waits 7 days; a newer one starts over.
+                const int64_t effectiveAt = now + kHallPassWindow;
+                next["peekPending"] = {{"minutes", minutes}, {"intervalHours", hours}, {"effectiveAt", effectiveAt}};
+                reply["message"] = "Peeks of " + PeekDescription(minutes, hours) + " apply at " + ISOTime(effectiveAt) + ". Until then: "
+                    + PeekDescription(tightMinutes, tightHours) + ".";
+            }
+            if (next != document_) Commit(std::move(next), now);
+        } else if (type == "cancelPeekChange") {
+            const bool waiting = document_.contains("peekPending") && now < document_.at("peekPending").at("effectiveAt").get<int64_t>();
+            if (!waiting) reply["message"] = "No peek change is waiting.";
+            else {
+                auto next = document_; next.erase("peekPending"); Commit(std::move(next), now);
+                const auto settings = PeekInForce(document_, now);
+                reply["message"] = "Peek change cancelled. " + PeekDescription(settings.minutes, settings.intervalHours) + " still apply.";
+            }
         } else throw std::runtime_error("This Windows capability is not available. No change was made.");
     }
     reply["snapshot"] = Snapshot(now, weekday, minute); return reply;
@@ -526,7 +919,8 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
 std::vector<std::string> Workspace::ActiveApplications(int64_t now, int weekday, int minute) const {
     std::set<std::string> paths;
     if (document_.at("enabled").get<bool>()) for (const auto& g : document_.at("groups")) {
-        if (!g.at("enabled").get<bool>() || PauseOpen(document_, g.at("id").get<std::string>(), now) || !Scheduled(g, weekday, minute)) continue;
+        if (!g.at("enabled").get<bool>() || PauseOpen(document_, g.at("id").get<std::string>(), now) || HallPassCovers(document_, g, now)
+            || PeekCovers(document_, g, now) || !Scheduled(g, weekday, minute)) continue;
         for (const auto& path : g.at("applications")) paths.insert(Fold(path.get<std::string>()));
     }
     return {paths.begin(), paths.end()};
@@ -538,18 +932,36 @@ Json Workspace::Snapshot(int64_t now, int weekday, int minute) const {
         const auto until = PauseUntil(document_, id), opensAt = PauseOpensAt(document_, id);
         const bool open = PauseOpen(document_, id, now), pending = PauseLive(document_, id, now) && !open;
         const bool active = document_.at("enabled").get<bool>() && g.at("enabled").get<bool>(), scheduled = Scheduled(g, weekday, minute);
+        // A hall pass on this device stops the group blocking until its end, reported like a pause.
+        const bool hallPass = HallPassCovers(document_, g, now);
+        const int64_t hallPassEnd = HallPassEnd(document_, now);
+        g["hallPassAllowed"] = g.value("hallPassAllowed", true);
+        g["hallPassEligible"] = HallPassEligible(g);
+        // A peek on this device is reported the same way.
+        const bool peek = PeekCovers(document_, g, now);
+        const int64_t peekEnd = PeekEnd(document_, now);
+        g["peekEligible"] = PeekEligible(document_, g, now, weekday, minute);
         g["temporaryPolicy"]["waitMinutes"] = WaitMinutes(g.at("temporaryPolicy"));
         g["temporaryPolicy"]["durations"] = Durations(document_, g, now);
         g["unlock"] = UnlockState(document_, g, now);
         // A pending grant never changes status: blocking continues through the wait.
-        g["status"] = !active ? "disabled" : open ? "suspended" : scheduled ? "blocking" : "allowed";
-        g["detail"] = !active ? "Application blocking disabled" : open ? "Temporarily suspended" : scheduled
+        g["status"] = !active ? "disabled" : open || hallPass || peek ? "suspended" : scheduled ? "blocking" : "allowed";
+        g["detail"] = !active ? "Application blocking disabled" : hallPass ? "Paused by a hall pass on this device until " + ISOTime(hallPassEnd)
+            : peek ? "Paused by a peek on this device until " + ISOTime(peekEnd) : open ? "Temporarily suspended" : scheduled
             ? (pending ? "Blocking until scheduled temporary access opens" : std::string("Scheduled to block application networking")) : "Outside this group's blocking windows";
         if (open) g["suspendedUntil"] = ISOTime(until);
+        if (hallPass) {
+            g["hallPassUntil"] = ISOTime(hallPassEnd);
+            if (active) g["now"] = {{"state", "paused"}, {"changesAt", ISOTime(hallPassEnd)}, {"headline", "Hall pass until " + ISOTime(hallPassEnd)}};
+        }
+        if (peek) {
+            g["peekUntil"] = ISOTime(peekEnd);
+            if (active && !hallPass) g["now"] = {{"state", "paused"}, {"changesAt", ISOTime(peekEnd)}, {"headline", "Peek until " + ISOTime(peekEnd)}};
+        }
         if (pending) {
             g["accessOpensAt"] = ISOTime(opensAt);
             // "waiting" is a blocking state, so it is reported only while a block is in force (as on Apple).
-            if (active && scheduled) g["now"] = {{"state", "waiting"}, {"changesAt", ISOTime(opensAt)},
+            if (active && scheduled && !hallPass && !peek) g["now"] = {{"state", "waiting"}, {"changesAt", ISOTime(opensAt)},
                 {"headline", "Access opens in " + DurationText(opensAt - now) + " \xC2\xB7 blocking until then"}};
         }
         g["canEdit"] = Unlocked(g, now);
@@ -558,10 +970,11 @@ Json Workspace::Snapshot(int64_t now, int weekday, int minute) const {
         groups.push_back(std::move(g));
     }
     return {{"schema", 1}, {"platform", "windows"}, {"revision", std::to_string(document_.at("revision").get<uint64_t>())},
-        {"capabilities", {"editGroups", "temporaryAccess", "pickApplications", "enforcementControl"}},
+        {"capabilities", {"editGroups", "temporaryAccess", "pickApplications", "enforcementControl", "hallPass", "peek"}},
         {"enforcementEnabled", document_.at("enabled")},
         {"enforcement", {{"state", "unknown"}, {"title", "Waiting for filter acknowledgement"}, {"detail", "Application-network enforcement only. Website filtering and all-device sync are not available on Windows yet."}}},
         {"sync", {{"state", "unavailable"}, {"detail", "Stored securely on this Windows device. All-device lockdowns and retreats are unavailable until sync is connected."}}},
-        {"groups", groups}, {"retreats", Json::array()}, {"bypasses", document_.at("history")}, {"lockdown", nullptr}};
+        {"groups", groups}, {"retreats", Json::array()}, {"bypasses", document_.at("history")}, {"lockdown", nullptr},
+        {"hallPass", HallPassSnapshot(document_, now)}, {"peek", PeekSnapshot(document_, now)}};
 }
 }

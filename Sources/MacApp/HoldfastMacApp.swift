@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct HoldfastMacApp: App {
     @StateObject private var model: MacAppModel
+    @StateObject private var updater: MacSoftwareUpdater
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -12,7 +13,11 @@ struct HoldfastMacApp: App {
         if CommandLine.arguments.contains(MacEnforcementSafetyStateReporter.argument) {
             MacEnforcementSafetyStateReporter.reportAndExit()
         }
-        _model = StateObject(wrappedValue: MacAppModel())
+        let model = MacAppModel()
+        _model = StateObject(wrappedValue: model)
+        _updater = StateObject(wrappedValue: MacSoftwareUpdater(
+            enforcement: model.enforcement
+        ))
     }
 
     var body: some Scene {
@@ -27,5 +32,8 @@ struct HoldfastMacApp: App {
                 }
         }
         .defaultSize(width: 1320, height: 840)
+        .commands {
+            CommandGroup(after: .appInfo) { MacCheckForUpdatesCommand(updater: updater) }
+        }
     }
 }

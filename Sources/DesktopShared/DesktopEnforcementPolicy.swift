@@ -140,6 +140,9 @@ struct DesktopEnforcementPolicy: Codable, Equatable {
             // the forced check deliberately comes first.
             if forced.contains(rule.id) { return true }
             if rule.isPaused(at: date) { return false }
+            // A hall pass is a local pause too, and like one it never undoes
+            // a lockdown session (checked above). The rule bounds itself.
+            if rule.isHallPassed(at: date) || rule.isPeeked(at: date) { return false }
             guard rule.isWithinPlannedInterval(at: date) else { return false }
             return rule.isEnabled && rule.windows.contains { $0.isActive(at: date, calendar: calendar) }
         }
@@ -266,6 +269,50 @@ struct DesktopEnforcementRule: Codable, Equatable, Identifiable {
     /// at `pendingPauseOpensAt` by itself, without the app.
     var pendingPauseOpensAt: Date? = nil
     var pendingPauseUntil: Date? = nil
+    /// This Mac's hall pass on the rule: not blocking from `hallPassStartedAt`
+    /// until `hallPassUntil`, and never more than eight hours after the start
+    /// whatever the end says. Distinct keys, never `pausedUntil`: a filter
+    /// built before hall passes does not know them, so it either refuses the
+    /// policy (the HMAC is over the re-encoded policy, which no longer
+    /// matches without them) or, from the provider configuration, drops them;
+    /// either way it keeps blocking. Never honoured on a Retreat copy (a rule
+    /// with a planned interval), on a rule whose policy turns hall passes off,
+    /// or, in `activeRules`, against a lockdown session.
+    var hallPassStartedAt: Date? = nil
+    var hallPassUntil: Date? = nil
+    /// This Mac's peek on the rule, exactly like a hall pass but never more
+    /// than thirty minutes after its start. The app publishes the configured
+    /// length as `peekUntil`; the cap here holds whatever it says.
+    var peekStartedAt: Date? = nil
+    var peekUntil: Date? = nil
+
+    /// The instant the hall pass on this rule stops, or nil when it carries
+    /// none it may honour.
+    var hallPassBoundedEnd: Date? {
+        localPassEnd(start: hallPassStartedAt, until: hallPassUntil, kind: .hallPass)
+    }
+
+    var peekBoundedEnd: Date? {
+        localPassEnd(start: peekStartedAt, until: peekUntil, kind: .peek)
+    }
+
+    private func localPassEnd(start: Date?, until: Date?, kind: LocalPassKind) -> Date? {
+        guard let start, let until,
+              activeFrom == nil, activeUntil == nil,
+              lockdown.effectiveAllowsHallPasses else { return nil }
+        let end = min(until, start.addingTimeInterval(kind.maximumDuration))
+        return end > start ? end : nil
+    }
+
+    func isHallPassed(at date: Date) -> Bool {
+        guard let start = hallPassStartedAt, let end = hallPassBoundedEnd else { return false }
+        return start <= date && date < end
+    }
+
+    func isPeeked(at date: Date) -> Bool {
+        guard let start = peekStartedAt, let end = peekBoundedEnd else { return false }
+        return start <= date && date < end
+    }
 
     func isWithinPlannedInterval(at date: Date) -> Bool {
         if let activeFrom, date < activeFrom { return false }
@@ -320,6 +367,13 @@ struct DesktopLockdownPolicy: Codable, Equatable {
     var maximumTemporaryAccessMinutes: Int? = nil
     /// Minutes access stays closed after the passage. Nil means no wait.
     var temporaryAccessWaitMinutes: Int? = nil
+    /// "Hall passes can pause this group". Nil means on; only "off" is
+    /// written. A filter that does not know the key refuses the policy (its
+    /// HMAC no longer matches) or drops it with every hall pass, so it keeps
+    /// blocking either way.
+    var allowsHallPasses: Bool? = nil
+
+    var effectiveAllowsHallPasses: Bool { allowsHallPasses != false }
 
     var effectiveTemporaryAccessPassageWordCount: Int {
         min(300, max(20, temporaryAccessPassageWordCount ?? passageWordCount))
@@ -385,10 +439,24 @@ struct DesktopBlockProfile: Equatable {
         temporaryPauses: [UUID: Date] = [:],
         temporaryPauseAuthorizationIDs: [UUID: String] = [:],
         pendingTemporaryPauses: [UUID: DateInterval] = [:],
+        localPasses: [LocalPass] = [],
         now: Date = Date()
     ) {
         rules = cloudRules.map { rule in
             var desktop = Self.desktopRule(rule)
+            // This Mac's hall pass and peek, only on a rule that allows them
+            // and only while still running. The filter bounds them again.
+            for pass in localPasses where pass.ruleIDs.contains(rule.id)
+                && desktop.lockdown.effectiveAllowsHallPasses && now < pass.boundedEnd {
+                switch pass.kind {
+                case .hallPass:
+                    desktop.hallPassStartedAt = pass.startedAt
+                    desktop.hallPassUntil = pass.boundedEnd
+                case .peek:
+                    desktop.peekStartedAt = pass.startedAt
+                    desktop.peekUntil = pass.boundedEnd
+                }
+            }
             // Only a rule that opted into temporary access can carry a pause,
             // so a stale or hand-edited record cannot weaken a rule that never
             // allowed one.
@@ -474,7 +542,8 @@ struct DesktopBlockProfile: Equatable {
                 temporaryAllowanceResetDays: rule.lockdown.temporaryAllowanceResetDays,
                 temporaryAccessPassageWordCount: rule.lockdown.temporaryAccessPassageWordCount,
                 maximumTemporaryAccessMinutes: rule.lockdown.effectiveMaximumTemporaryAccessMinutes,
-                temporaryAccessWaitMinutes: rule.lockdown.temporaryAccessWaitMinutes
+                temporaryAccessWaitMinutes: rule.lockdown.temporaryAccessWaitMinutes,
+                allowsHallPasses: rule.lockdown.effectiveAllowsHallPasses ? nil : false
             )
         )
     }
@@ -586,6 +655,8 @@ enum DesktopPolicyRestrictionEvaluator {
         if old.severity == "repeatedConfirmations",
            new.confirmationWindowHours > old.confirmationWindowHours { return false }
         if !old.permitsAnyTemporaryAccess && new.permitsAnyTemporaryAccess { return false }
+        // Allowing hall passes again is a loosening, whatever temporary access says.
+        if !old.effectiveAllowsHallPasses && new.effectiveAllowsHallPasses { return false }
         if old.permitsAnyTemporaryAccess && new.permitsAnyTemporaryAccess,
            new.effectiveMaximumTemporaryAccessMinutes > old.effectiveMaximumTemporaryAccessMinutes { return false }
         if old.permitsAnyTemporaryAccess && new.permitsAnyTemporaryAccess,

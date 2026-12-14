@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Merged into the HoldfastMac Info.plist that Xcode generates
+  (GENERATE_INFOPLIST_FILE = YES). Only Sparkle's keys live here.
+  See Docs/AutoUpdates.md before changing any of them: several exist to stop
+  the updater from becoming a way out of a lock.
+-->
+<plist version="1.0">
+<dict>
+	<!-- Single Mac feed URL: set HOLDFAST_SPARKLE_FEED_URL in project.yml. HTTPS only. -->
+	<key>SUFeedURL</key>
+	<string>$(HOLDFAST_SPARKLE_FEED_URL)</string>
+	<!-- Filled from Config/SparklePublicEDKey.txt by Scripts/release-mac-developer-id.zsh. -->
+	<key>SUPublicEDKey</key>
+	<string>$(HOLDFAST_SPARKLE_PUBLIC_ED_KEY)</string>
+	<!-- The app is sandboxed, so installs go through Sparkle's Installer XPC service. -->
+	<key>SUEnableInstallerLauncherService</key>
+	<true/>
+	<!-- The app already has com.apple.security.network.client, so the
+	     Downloader XPC service is deliberately not enabled. -->
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
+	<!-- Verify the EdDSA signature before extracting anything, and require
+	     the appcast itself to be signed (generate_appcast does this). -->
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUEnableJavaScript</key>
+	<false/>
+	<key>SUEnableSystemProfiling</key>
+	<false/>
+</dict>
+</plist>

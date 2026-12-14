@@ -1,11 +1,21 @@
 import type {
   Adapter,
+  Command,
+  HallPass,
+  Peek,
   Snapshot,
   Group,
   GroupNow,
   Preset,
   ScheduleDay,
   Slot,
+} from "./contract.ts";
+import {
+  hallPassDurations,
+  hallPassMinimumReason,
+  hallPassReasonLength,
+  peekIntervalHoursRange,
+  peekMinutesRange,
 } from "./contract.ts";
 import { daySegments, moment } from "./presentation.ts";
 /** Explicit, in-memory UI fixture. Never imported by a native policy engine.
@@ -94,6 +104,18 @@ function evaluate(g: Group, now: Date): GroupNow {
       headline: `Locked down · until ${moment(g.lockdownUntil, now)}`,
     };
   if (!g.enabled) return { state: "off", headline: "Off" };
+  if (g.peekUntil && Date.parse(g.peekUntil) > now.getTime())
+    return {
+      state: "paused",
+      changesAt: g.peekUntil,
+      headline: `Peek until ${moment(g.peekUntil, now)}`,
+    };
+  if (g.hallPassUntil && Date.parse(g.hallPassUntil) > now.getTime())
+    return {
+      state: "paused",
+      changesAt: g.hallPassUntil,
+      headline: `Hall pass until ${moment(g.hallPassUntil, now)}`,
+    };
   const horizon = new Date(now.getTime() + 8 * DAY);
   const list = intervals(blockingSlots(g), now, horizon);
   if (g.suspendedUntil && Date.parse(g.suspendedUntil) > now.getTime()) {
@@ -435,13 +457,329 @@ export function nativeReferenceSnapshot(): Snapshot {
   };
   return refresh(state);
 }
+/**
+ * Fixture-only hall passes for the in-memory preview: 2 a week, a used pass
+ * back 7 days later, a raise held for 7 days. A real host owns all of this;
+ * the preview only fills the same fields so the screens can be tried.
+ */
+class PreviewHallPasses {
+  perWeek = 2;
+  uses: number[] = [];
+  pending: { value: number; at: number } | null = null;
+  active: NonNullable<HallPass["active"]> | null = null;
+  /** Expires what has run out and fills the host's fields on `state`. */
+  apply(state: Snapshot) {
+    const now = Date.now();
+    if (this.pending && this.pending.at <= now) {
+      this.perWeek = this.pending.value;
+      this.pending = null;
+    }
+    if (this.active && Date.parse(this.active.endsAt) <= now)
+      this.active = null;
+    this.uses = this.uses.filter((t) => t + 7 * DAY > now);
+    const left = Math.max(0, this.perWeek - this.uses.length);
+    const nextBack = this.uses.length ? Math.min(...this.uses) + 7 * DAY : null;
+    const unavailableReason = this.active
+      ? "A hall pass is already running on this device."
+      : this.perWeek === 0
+        ? "Hall passes are set to 0 a week."
+        : left === 0
+          ? `No hall passes left. The next one comes back ${moment(new Date(nextBack!).toISOString(), new Date(now), true)}.`
+          : undefined;
+    state.hallPass = {
+      perWeek: this.perWeek,
+      left,
+      durations: [...hallPassDurations],
+      minimumReason: hallPassMinimumReason,
+      ...(nextBack && left < this.perWeek
+        ? { nextBackAt: new Date(nextBack).toISOString() }
+        : {}),
+      ...(this.pending
+        ? {
+            pendingPerWeek: {
+              value: this.pending.value,
+              effectiveAt: new Date(this.pending.at).toISOString(),
+            },
+          }
+        : {}),
+      ...(unavailableReason ? { unavailableReason } : {}),
+      ...(this.active ? { active: structuredClone(this.active) } : {}),
+    };
+    for (const g of state.groups) {
+      if (this.active?.groupIDs.includes(g.id))
+        g.hallPassUntil = this.active.endsAt;
+      else delete g.hallPassUntil;
+      g.hallPassEligible =
+        g.lockdownUntil && Date.parse(g.lockdownUntil) > now
+          ? { ok: false, reason: "Held by a lockdown" }
+          : g.hallPassAllowed === false
+            ? { ok: false, reason: "Hall passes are off for this group" }
+            : { ok: true };
+    }
+    if (!state.capabilities.includes("hallPass"))
+      state.capabilities = [...state.capabilities, "hallPass"];
+  }
+  /** One of the four hall-pass commands; the message to show. */
+  run(state: Snapshot, command: Command): string {
+    const now = Date.now();
+    switch (command.type) {
+      case "useHallPass": {
+        this.apply(state);
+        const hp = state.hallPass!;
+        if (hp.unavailableReason) throw new Error(hp.unavailableReason);
+        if (!command.groupIDs.length)
+          throw new Error("Choose at least one group.");
+        if (!hp.durations.includes(command.minutes))
+          throw new Error("Choose one of the offered durations.");
+        if (hallPassReasonLength(command.reason) < hp.minimumReason)
+          throw new Error(
+            `Say what you are doing in at least ${hp.minimumReason} characters.`,
+          );
+        const groups = command.groupIDs.map((id) =>
+          state.groups.find((g) => g.id === id),
+        );
+        for (const g of groups) {
+          if (!g) throw new Error("A chosen group no longer exists.");
+          if (g.hallPassEligible?.ok === false)
+            throw new Error(`${g.name}: ${g.hallPassEligible.reason}.`);
+        }
+        const endsAt = new Date(now + command.minutes * 60_000).toISOString();
+        const startedAt = new Date(now).toISOString();
+        this.active = {
+          groupIDs: [...command.groupIDs],
+          startedAt,
+          endsAt,
+          reason: command.reason.trim(),
+        };
+        this.uses.push(now);
+        for (const g of groups)
+          state.bypasses.push({
+            id: crypto.randomUUID(),
+            groupID: g!.id,
+            groupName: g!.name,
+            startedAt,
+            endsAt,
+            reason: "hallPass",
+            explanation: command.reason.trim(),
+          });
+        return "Hall pass started in this preview. No device settings changed.";
+      }
+      case "endHallPass": {
+        if (!this.active) throw new Error("No hall pass is running.");
+        const ended = new Date(now).toISOString();
+        for (const b of state.bypasses)
+          if (b.reason === "hallPass" && b.startedAt === this.active.startedAt)
+            b.endsAt = ended;
+        this.active = null;
+        return "Hall pass ended. Blocking is back in this preview.";
+      }
+      case "setHallPassesPerWeek": {
+        const v = command.value;
+        if (!Number.isInteger(v) || v < 0 || v > 7)
+          throw new Error("Choose 0 to 7 hall passes a week.");
+        if (v <= this.perWeek) {
+          this.perWeek = v;
+          this.pending = null;
+          return `Hall passes are now ${v} a week.`;
+        }
+        this.pending = { value: v, at: now + 7 * DAY };
+        return `Hall passes go up to ${v} a week in 7 days.`;
+      }
+      case "cancelHallPassChange":
+        this.pending = null;
+        return "The raise was cancelled.";
+      default:
+        throw new Error("Not a hall-pass command.");
+    }
+  }
+}
+
+/**
+ * Fixture-only peeks for the in-memory preview: one every 8 hours (from when
+ * the last one started) for 8 minutes; a loosening waits 7 days. A real host
+ * owns all of this.
+ */
+class PreviewPeeks {
+  minutes = 8;
+  intervalHours = 8;
+  lastStart: number | null = null;
+  pending: { minutes: number; intervalHours: number; at: number } | null = null;
+  active: NonNullable<Peek["active"]> | null = null;
+  /** Expires what has run out and fills the host's fields, before `refresh`. */
+  apply(state: Snapshot) {
+    const now = Date.now();
+    if (this.pending && this.pending.at <= now) {
+      this.minutes = this.pending.minutes;
+      this.intervalHours = this.pending.intervalHours;
+      this.pending = null;
+    }
+    if (this.active && Date.parse(this.active.endsAt) <= now)
+      this.active = null;
+    const next =
+      this.lastStart === null
+        ? null
+        : this.lastStart + this.intervalHours * 3_600_000;
+    const waiting = next !== null && next > now;
+    state.peek = {
+      minutes: this.minutes,
+      intervalHours: this.intervalHours,
+      ...(waiting ? { availableAt: new Date(next).toISOString() } : {}),
+      ...(this.active
+        ? { unavailableReason: "A peek is running on this device." }
+        : waiting
+          ? {
+              unavailableReason: `One peek every ${this.intervalHours} ${this.intervalHours === 1 ? "hour" : "hours"}.`,
+            }
+          : {}),
+      ...(this.pending
+        ? {
+            pending: {
+              minutes: this.pending.minutes,
+              intervalHours: this.pending.intervalHours,
+              effectiveAt: new Date(this.pending.at).toISOString(),
+            },
+          }
+        : {}),
+      ...(this.active ? { active: structuredClone(this.active) } : {}),
+    };
+    for (const g of state.groups)
+      if (this.active?.groupIDs.includes(g.id))
+        g.peekUntil = this.active.endsAt;
+      else delete g.peekUntil;
+    if (!state.capabilities.includes("peek"))
+      state.capabilities = [...state.capabilities, "peek"];
+  }
+  /** Which groups a peek can pause, after `refresh` has said what blocks now. */
+  judge(state: Snapshot) {
+    const now = Date.now();
+    for (const g of state.groups)
+      g.peekEligible =
+        g.lockdownUntil && Date.parse(g.lockdownUntil) > now
+          ? { ok: false, reason: "Held by a lockdown" }
+          : g.hallPassAllowed === false
+            ? { ok: false, reason: "Peeks are off for this group" }
+            : g.hallPassUntil
+              ? { ok: false, reason: "Already on a hall pass" }
+              : g.peekUntil
+                ? { ok: false, reason: "Already peeking" }
+                : g.now?.state !== "blocking"
+                  ? { ok: false, reason: "Not blocking right now" }
+                  : { ok: true };
+    return state;
+  }
+  run(state: Snapshot, command: Command): string {
+    const now = Date.now();
+    switch (command.type) {
+      case "usePeek": {
+        const peek = state.peek!;
+        if (peek.unavailableReason) throw new Error(peek.unavailableReason);
+        if (!command.groupIDs.length)
+          throw new Error("Choose at least one group.");
+        const groups = command.groupIDs.map((id) =>
+          state.groups.find((g) => g.id === id),
+        );
+        for (const g of groups) {
+          if (!g) throw new Error("A chosen group no longer exists.");
+          if (!g.peekEligible?.ok)
+            throw new Error(
+              `${g.name}: ${g.peekEligible?.reason ?? "cannot be peeked at"}.`,
+            );
+        }
+        const startedAt = new Date(now).toISOString();
+        const endsAt = new Date(now + this.minutes * 60_000).toISOString();
+        this.active = { groupIDs: [...command.groupIDs], startedAt, endsAt };
+        this.lastStart = now;
+        for (const g of groups)
+          state.bypasses.push({
+            id: crypto.randomUUID(),
+            groupID: g!.id,
+            groupName: g!.name,
+            startedAt,
+            endsAt,
+            reason: "peek",
+          });
+        return "Peek started in this preview. No device settings changed.";
+      }
+      case "setPeekSettings": {
+        const { minutes, intervalHours } = command;
+        const [minM, maxM] = peekMinutesRange;
+        const [minH, maxH] = peekIntervalHoursRange;
+        if (
+          !Number.isInteger(minutes) ||
+          minutes < minM ||
+          minutes > maxM ||
+          !Number.isInteger(intervalHours) ||
+          intervalHours < minH ||
+          intervalHours > maxH
+        )
+          throw new Error("Choose 1 to 30 minutes and 1 to 24 hours.");
+        // Tightening applies now; any loosening waits 7 days.
+        const looser =
+          minutes > this.minutes || intervalHours < this.intervalHours;
+        this.minutes = Math.min(this.minutes, minutes);
+        this.intervalHours = Math.max(this.intervalHours, intervalHours);
+        this.pending = looser
+          ? { minutes, intervalHours, at: now + 7 * DAY }
+          : null;
+        return looser
+          ? "Longer or more frequent peeks apply in 7 days."
+          : "Peek settings saved.";
+      }
+      case "cancelPeekChange":
+        this.pending = null;
+        return "The change was cancelled.";
+      default:
+        throw new Error("Not a peek command.");
+    }
+  }
+}
+
 export function createPreviewAdapter(reference = false): Adapter {
   let state = reference ? nativeReferenceSnapshot() : previewSnapshot(),
     revision = 1;
-  const reply = () => (state = refresh(state));
+  const hall = reference ? null : new PreviewHallPasses();
+  const peeks = reference ? null : new PreviewPeeks();
+  if (hall) {
+    // One group says no, so the preview shows a pass that cannot pause it.
+    const video = state.groups.find((g) => g.id === "video");
+    if (video) video.hallPassAllowed = false;
+  }
+  const reply = () => {
+    hall?.apply(state);
+    peeks?.apply(state);
+    state = refresh(state);
+    peeks?.judge(state);
+    return state;
+  };
   return {
     async send(command) {
       if (command.type === "snapshot") return { snapshot: reply() };
+      if (
+        hall &&
+        (command.type === "useHallPass" ||
+          command.type === "endHallPass" ||
+          command.type === "setHallPassesPerWeek" ||
+          command.type === "cancelHallPassChange")
+      ) {
+        if (command.revision !== state.revision)
+          throw new Error("This view is out of date. Refresh and try again.");
+        const message = hall.run(state, command);
+        state = { ...state, revision: `preview-${++revision}` };
+        return { snapshot: reply(), message };
+      }
+      if (
+        peeks &&
+        (command.type === "usePeek" ||
+          command.type === "setPeekSettings" ||
+          command.type === "cancelPeekChange")
+      ) {
+        if (command.revision !== state.revision)
+          throw new Error("This view is out of date. Refresh and try again.");
+        reply();
+        const message = peeks.run(state, command);
+        state = { ...state, revision: `preview-${++revision}` };
+        return { snapshot: reply(), message };
+      }
       if (
         command.type === "saveGroup" ||
         command.type === "deleteGroup" ||

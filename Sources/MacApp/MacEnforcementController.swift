@@ -38,6 +38,8 @@ private struct SystemExtensionLogContext: Sendable {
     var startedAt: Date
     var stateGeneration: UInt64
     var preferenceGeneration: UInt64? = nil
+    /// Set on the properties re-check that follows a filter replacement.
+    var replacementOutcome: MacFilterReplacementHandoff.Outcome? = nil
 }
 
 private struct SystemExtensionPropertyObservation: Sendable {
@@ -71,11 +73,17 @@ private enum FilterPreferenceGoal: Sendable {
     /// Extension preference is disabled. This prevents a provider-less enabled
     /// preference from remaining live while sysextd waits for approval or
     /// reports the installed extension's state.
+    ///
+    /// `preflight` carries the system-extension properties read just before.
+    /// When they show an older build running behind an enabled preference, the
+    /// loaded preference is left enabled and the build is replaced in place
+    /// instead (see `MacFilterReplacementHandoff`).
     case disabledForActivation(
         trigger: String,
         configurationTrigger: NetworkFilterConfigurationTrigger,
         activationGeneration: UInt64,
-        retry: Int
+        retry: Int,
+        preflight: MacFilterReplacementPreflight
     )
     /// A short, availability-first handoff before resolving public retry-guard
     /// addresses. Stopping the old provider makes the root block-page daemon
@@ -105,7 +113,7 @@ private enum FilterPreferenceGoal: Sendable {
     var retry: Int {
         switch self {
         case let .enabled(_, _, _, _, _, _, retry), let .disabled(_, retry): retry
-        case let .disabledForActivation(_, _, _, retry): retry
+        case let .disabledForActivation(_, _, _, retry, _): retry
         case let .suspendedForPreparation(_, _, _, retry): retry
         }
     }
@@ -113,7 +121,7 @@ private enum FilterPreferenceGoal: Sendable {
     var triggerDescription: String {
         switch self {
         case let .enabled(_, _, trigger, _, _, _, _): trigger.rawValue
-        case let .disabledForActivation(trigger, _, _, _): trigger
+        case let .disabledForActivation(trigger, _, _, _, _): trigger
         case let .suspendedForPreparation(_, trigger, _, _): trigger.rawValue
         case let .disabled(trigger, _): trigger
         }
@@ -132,7 +140,7 @@ private enum FilterPreferenceGoal: Sendable {
     var activationGeneration: UInt64? {
         switch self {
         case let .enabled(_, _, _, activationGeneration, _, _, _),
-             let .disabledForActivation(_, _, activationGeneration, _),
+             let .disabledForActivation(_, _, activationGeneration, _, _),
              let .suspendedForPreparation(_, _, activationGeneration, _):
             activationGeneration
         case .disabled:
@@ -171,13 +179,15 @@ private enum FilterPreferenceGoal: Sendable {
             trigger,
             configurationTrigger,
             activationGeneration,
-            _
+            _,
+            preflight
         ):
             .disabledForActivation(
                 trigger: trigger,
                 configurationTrigger: configurationTrigger,
                 activationGeneration: activationGeneration,
-                retry: retry
+                retry: retry,
+                preflight: preflight
             )
         case let .suspendedForPreparation(revision, trigger, activationGeneration, _):
             .suspendedForPreparation(
@@ -198,6 +208,12 @@ private struct PendingFinalEnableVerification {
     var manager: NEFilterManager
     var preferenceOperationID: String
     var preferenceStartedAt: Date
+}
+
+/// System-extension properties read immediately before an activation. `nil`
+/// properties mean macOS could not be asked, which selects the standard path.
+private struct MacFilterReplacementPreflight: Sendable {
+    var properties: [MacFilterExtensionProperty]?
 }
 
 private struct FilterPreferenceMutation: Sendable {
@@ -288,6 +304,14 @@ final class MacEnforcementController: NSObject, ObservableObject {
     @Published private(set) var deliveryError: String?
     @Published private(set) var recoveryWarning: String?
     @Published private(set) var enforcementPreparationMessage: String?
+    /// Set while the installed filter is deliberately left as it is: an update
+    /// whose replacement has not finished (the previous filter keeps blocking),
+    /// or an app older than the installed filter. Deliberately not a recovery
+    /// warning or delivery error while a filter is running: those mark the
+    /// filter unhealthy, and a broken update must never unlock instant removal.
+    @Published private(set) var filterHandoffHold: MacFilterReplacementHandoff.Hold?
+    /// Plain text for `filterHandoffHold`, following the filter's heartbeats.
+    @Published private(set) var filterHandoffNotice: String?
     private var recoveryWarnings: [String: String] = [:]
     /// External (System Settings) disable tracking; see ExternalFilterToggleGate.
     private var externalToggleObserver: NSObjectProtocol?
@@ -457,6 +481,17 @@ final class MacEnforcementController: NSObject, ObservableObject {
     private var activationPropertiesRetryTask: Task<Void, Never>?
     private var activationPropertiesRetryGeneration: UInt64?
     private var startupWatchdogAttempt: MacFilterStartupWatchdogAttempt?
+    /// The one outstanding pre-flight, replacement or re-check request. Every
+    /// callback and deadline for those steps must match it.
+    private var replacementOperationID: String?
+    private var replacementPreflightAttempt = 0
+    private var replacementRunningBuild: String?
+    /// Consecutive replacements that ended with the previous filter still
+    /// running. Drives the retry backoff; cleared once a replacement takes.
+    private var replacementFailureCount = 0
+    private var replacementDeadlineTask: Task<Void, Never>?
+    private var replacementRetryTask: Task<Void, Never>?
+    private var journaledHandoffSignature: String?
     private var startupWatchdogTask: Task<Void, Never>?
     /// Domain retry guards are prepared while the old configuration is still
     /// active (or while filtering is disabled). A provider must never need DNS
@@ -853,6 +888,9 @@ final class MacEnforcementController: NSObject, ObservableObject {
         }
         cancelRetryGuardPreparation(reason: trigger)
         cancelActivationEvidenceDeadline(reason: trigger)
+        cancelFilterReplacementWork(reason: trigger)
+        clearFilterHandoffHold(reason: trigger)
+        replacementRunningBuild = nil
         let disableAlreadyQueued = activePreferenceMutation?.goal.isExplicitDisable == true
             || pendingPreferenceMutation?.goal.isExplicitDisable == true
         if status == .disabling, disableAlreadyQueued {
@@ -2005,9 +2043,30 @@ final class MacEnforcementController: NSObject, ObservableObject {
         enforcementPreparationMessage = "Web enforcement is restarting for updated rules. Waiting for extension verification and DNS preparation."
         pendingActivationTrigger = trigger
         activationRequestGeneration = nil
-        // Serialize this behind any uncancellable preference operation already
-        // in flight. A successful callback proves that an old provider-less
-        // enabled preference is off before sysextd activation can begin.
+        cancelFilterReplacementWork(reason: "superseded-by-\(trigger)")
+        // Ask macOS what is installed before touching the preference: an older
+        // build that is running behind an enabled preference must keep running
+        // while it is replaced, and a newer one must be left alone.
+        submitReplacementPreflight(
+            trigger: trigger,
+            configurationTrigger: configurationTrigger,
+            activationGeneration: activationGeneration,
+            attempt: 0
+        )
+    }
+
+    /// The standard first step of every activation. Serialize this behind any
+    /// uncancellable preference operation already in flight. A successful
+    /// callback proves that an old provider-less enabled preference is off
+    /// before sysextd activation can begin, unless the pre-flight shows a
+    /// running filter that must be kept (`applyLoadedPreferenceMutation`).
+    private func enqueueDisableForActivation(
+        trigger: String,
+        configurationTrigger: NetworkFilterConfigurationTrigger,
+        activationGeneration: UInt64,
+        preflight: MacFilterReplacementPreflight
+    ) {
+        guard currentActivationAttempt(generation: activationGeneration) != nil else { return }
         preferenceGeneration &+= 1
         enqueuePreferenceMutation(
             FilterPreferenceMutation(
@@ -2016,10 +2075,442 @@ final class MacEnforcementController: NSObject, ObservableObject {
                     trigger: trigger,
                     configurationTrigger: configurationTrigger,
                     activationGeneration: activationGeneration,
-                    retry: 0
+                    retry: 0,
+                    preflight: preflight
                 )
             )
         )
+    }
+
+    // MARK: - Filter replacement (updates and downgrades)
+
+    private func submitReplacementPreflight(
+        trigger: String,
+        configurationTrigger: NetworkFilterConfigurationTrigger,
+        activationGeneration: UInt64,
+        attempt: Int
+    ) {
+        guard currentActivationAttempt(generation: activationGeneration) != nil else { return }
+        guard !Self.isRunningTests else {
+            enqueueDisableForActivation(
+                trigger: trigger,
+                configurationTrigger: configurationTrigger,
+                activationGeneration: activationGeneration,
+                preflight: MacFilterReplacementPreflight(properties: nil)
+            )
+            return
+        }
+        let request = OSSystemExtensionRequest.propertiesRequest(
+            forExtensionWithIdentifier: DesktopEnforcementConstants.webFilterExtensionIdentifier,
+            queue: requestQueue
+        )
+        let context = SystemExtensionLogContext(
+            operationID: diagnosticOperationID(),
+            action: "preflight-properties",
+            trigger: trigger,
+            configurationTrigger: configurationTrigger,
+            startedAt: Date(),
+            stateGeneration: activationGeneration
+        )
+        replacementOperationID = context.operationID
+        replacementPreflightAttempt = attempt
+        armReplacementDeadline(
+            operationID: context.operationID,
+            seconds: Self.replacementPreflightDeadline
+        ) { [weak self] in
+            self?.replacementPreflightFinished(context: context, properties: nil, reason: "timeout")
+        }
+        systemExtensionLogRegistry.register(context, for: request)
+        request.delegate = self
+        MacEnforcementLog.lifecycle.notice(
+            "System-extension request submitted op=\(context.operationID, privacy: .public) action=\(context.action, privacy: .public) trigger=\(trigger, privacy: .public) attempt=\(attempt, privacy: .public) ownBuild=\(Self.providerBuild, privacy: .public)"
+        )
+        OSSystemExtensionManager.shared.submitRequest(request)
+    }
+
+    /// `properties` is nil when the request failed or timed out. A few quick
+    /// retries come first; after that the standard path runs, as it always
+    /// did, because an unanswered properties request says nothing about
+    /// whether a provider exists behind an enabled preference.
+    private func replacementPreflightFinished(
+        context: SystemExtensionLogContext,
+        properties: [MacFilterExtensionProperty]?,
+        reason: String
+    ) {
+        guard replacementOperationID == context.operationID else { return }
+        replacementOperationID = nil
+        cancelReplacementDeadline()
+        guard context.stateGeneration == desiredStateGeneration,
+              let configurationTrigger = context.configurationTrigger,
+              currentActivationAttempt(generation: context.stateGeneration) != nil else {
+            return
+        }
+        if properties == nil, replacementPreflightAttempt < Self.replacementPreflightRetries {
+            let attempt = replacementPreflightAttempt + 1
+            let delay = Self.replacementPreflightRetryDelay * Double(attempt)
+            MacEnforcementLog.lifecycle.error(
+                "System-extension pre-flight properties unavailable op=\(context.operationID, privacy: .public) reason=\(reason, privacy: .public) nextAttempt=\(attempt, privacy: .public) delayMs=\(Int(delay * 1_000), privacy: .public) action=keep-preference-unchanged"
+            )
+            let generation = context.stateGeneration
+            replacementRetryTask?.cancel()
+            replacementRetryTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                self.submitReplacementPreflight(
+                    trigger: context.trigger,
+                    configurationTrigger: configurationTrigger,
+                    activationGeneration: generation,
+                    attempt: attempt
+                )
+            }
+            return
+        }
+        DesktopDiagnosticTrace.record(
+            component: "system-extension",
+            event: "replacement_preflight",
+            fields: [
+                "operation_id": context.operationID,
+                "result": properties == nil ? "unavailable-\(reason)" : "available",
+                "builds": properties?.map { "\($0.bundleVersion):\($0.isEnabled)" }.joined(separator: ",") ?? "none",
+                "own_build": Self.providerBuild
+            ]
+        )
+        enqueueDisableForActivation(
+            trigger: context.trigger,
+            configurationTrigger: configurationTrigger,
+            activationGeneration: context.stateGeneration,
+            preflight: MacFilterReplacementPreflight(properties: properties)
+        )
+    }
+
+    /// The preference load for this activation found the old filter running
+    /// behind an enabled preference. Nothing was written; release the
+    /// preference lane before the replacement request goes out.
+    private func finishPreferenceInspection(
+        _ mutation: FilterPreferenceMutation,
+        operationID: String,
+        startedAt: Date,
+        outcome: String
+    ) {
+        configurationOperations.remove(operationID)
+        guard activePreferenceMutation?.generation == mutation.generation else { return }
+        cancelPreferenceMutationDeadline(for: mutation.generation)
+        activePreferenceMutation = nil
+        MacEnforcementLog.delivery.notice(
+            "Network Extension preference left enabled op=\(operationID, privacy: .public) generation=\(mutation.generation, privacy: .public) outcome=\(outcome, privacy: .public) durationMs=\(diagnosticElapsedMilliseconds(since: startedAt), privacy: .public)"
+        )
+        startNextPreferenceMutationIfNeeded()
+    }
+
+    private func beginFilterReplacement(
+        runningBuild: String,
+        trigger: String,
+        configurationTrigger: NetworkFilterConfigurationTrigger,
+        activationGeneration: UInt64
+    ) {
+        guard currentActivationAttempt(generation: activationGeneration) != nil else { return }
+        replacementRunningBuild = runningBuild
+        status = .activating
+        enforcementPreparationMessage = "Updating the web filter from build \(runningBuild) to \(Self.providerBuild). The current filter keeps blocking until the new one has taken over."
+        DesktopDiagnosticTrace.record(
+            component: "system-extension",
+            event: "replacement_requested",
+            fields: [
+                "running_build": runningBuild,
+                "own_build": Self.providerBuild,
+                "failures": replacementFailureCount,
+                "preference": "kept-enabled"
+            ]
+        )
+        guard !Self.isRunningTests else { return }
+        let request = OSSystemExtensionRequest.activationRequest(
+            forExtensionWithIdentifier: DesktopEnforcementConstants.webFilterExtensionIdentifier,
+            queue: requestQueue
+        )
+        let context = SystemExtensionLogContext(
+            operationID: diagnosticOperationID(),
+            action: "replacement",
+            trigger: trigger,
+            configurationTrigger: configurationTrigger,
+            startedAt: Date(),
+            stateGeneration: activationGeneration
+        )
+        replacementOperationID = context.operationID
+        armReplacementDeadline(
+            operationID: context.operationID,
+            seconds: Self.activationEvidenceDeadline
+        ) { [weak self] in
+            self?.recheckAfterFilterReplacement(context: context, outcome: .timedOut)
+        }
+        systemExtensionLogRegistry.register(context, for: request)
+        request.delegate = self
+        MacEnforcementLog.lifecycle.notice(
+            "System-extension request submitted op=\(context.operationID, privacy: .public) action=replacement trigger=\(trigger, privacy: .public) runningBuild=\(runningBuild, privacy: .public) ownBuild=\(Self.providerBuild, privacy: .public) preference=kept-enabled"
+        )
+        OSSystemExtensionManager.shared.submitRequest(request)
+    }
+
+    /// macOS answered (or never answered) the replacement. `.completed` is not
+    /// evidence either way, so every outcome is followed by a fresh properties
+    /// read before deciding.
+    private func recheckAfterFilterReplacement(
+        context: SystemExtensionLogContext,
+        outcome: MacFilterReplacementHandoff.Outcome
+    ) {
+        guard replacementOperationID == context.operationID else { return }
+        cancelReplacementDeadline()
+        guard context.stateGeneration == desiredStateGeneration,
+              currentActivationAttempt(generation: context.stateGeneration) != nil else {
+            replacementOperationID = nil
+            return
+        }
+        let request = OSSystemExtensionRequest.propertiesRequest(
+            forExtensionWithIdentifier: DesktopEnforcementConstants.webFilterExtensionIdentifier,
+            queue: requestQueue
+        )
+        var recheck = context
+        recheck.operationID = diagnosticOperationID()
+        recheck.action = "replacement-properties"
+        recheck.startedAt = Date()
+        recheck.replacementOutcome = outcome
+        replacementOperationID = recheck.operationID
+        armReplacementDeadline(
+            operationID: recheck.operationID,
+            seconds: Self.replacementPreflightDeadline
+        ) { [weak self] in
+            self?.decideAfterFilterReplacement(context: recheck, properties: nil)
+        }
+        systemExtensionLogRegistry.register(recheck, for: request)
+        request.delegate = self
+        MacEnforcementLog.lifecycle.notice(
+            "System-extension replacement answered op=\(context.operationID, privacy: .public) outcome=\(outcome.rawValue, privacy: .public) recheck=\(recheck.operationID, privacy: .public)"
+        )
+        OSSystemExtensionManager.shared.submitRequest(request)
+    }
+
+    private func decideAfterFilterReplacement(
+        context: SystemExtensionLogContext,
+        properties: [MacFilterExtensionProperty]?
+    ) {
+        guard replacementOperationID == context.operationID else { return }
+        replacementOperationID = nil
+        cancelReplacementDeadline()
+        guard context.stateGeneration == desiredStateGeneration,
+              let configurationTrigger = context.configurationTrigger,
+              currentActivationAttempt(generation: context.stateGeneration) != nil,
+              let previousRunningBuild = replacementRunningBuild else {
+            return
+        }
+        let outcome = context.replacementOutcome ?? .failed
+        let failures = replacementFailureCount + 1
+        let next = MacFilterReplacementHandoff.next(
+            after: outcome,
+            ownBuild: Self.providerBuild,
+            bundleIdentifier: DesktopEnforcementConstants.webFilterExtensionIdentifier,
+            previousRunningBuild: previousRunningBuild,
+            properties: properties,
+            failures: failures
+        )
+        DesktopDiagnosticTrace.record(
+            component: "system-extension",
+            event: "replacement_decided",
+            fields: [
+                "outcome": outcome.rawValue,
+                "previous_build": previousRunningBuild,
+                "own_build": Self.providerBuild,
+                "properties": properties == nil ? "unavailable" : "available",
+                "decision": String(describing: next)
+            ]
+        )
+        switch next {
+        case .continueWithStandardActivation:
+            MacEnforcementLog.lifecycle.notice(
+                "System-extension replacement verified build=\(Self.providerBuild, privacy: .public) previousBuild=\(previousRunningBuild, privacy: .public) action=standard-activation"
+            )
+            replacementFailureCount = 0
+            replacementRunningBuild = nil
+            clearFilterHandoffHold(reason: "replacement-verified")
+            enforcementPreparationMessage = "Web enforcement is restarting for updated rules. Waiting for extension verification and DNS preparation."
+            enqueueDisableForActivation(
+                trigger: context.trigger,
+                configurationTrigger: configurationTrigger,
+                activationGeneration: context.stateGeneration,
+                preflight: MacFilterReplacementPreflight(properties: properties)
+            )
+
+        case let .keepRunningFilter(runningBuild, retryAfter):
+            MacEnforcementLog.lifecycle.error(
+                "System-extension replacement unfinished outcome=\(outcome.rawValue, privacy: .public) runningBuild=\(runningBuild, privacy: .public) ownBuild=\(Self.providerBuild, privacy: .public) failures=\(failures, privacy: .public) retryMs=\(Int(retryAfter * 1_000), privacy: .public) action=keep-running-filter-and-enabled-preference"
+            )
+            replacementFailureCount = failures
+            enterFilterHandoffHold(
+                .replacementUnfinished(
+                    runningBuild: runningBuild,
+                    failures: failures,
+                    finishesAfterRestart: outcome == .willCompleteAfterReboot
+                )
+            )
+            scheduleFilterReplacementRetry(after: retryAfter)
+
+        case .runningFilterGone:
+            MacEnforcementLog.lifecycle.fault(
+                "System-extension replacement left no running filter outcome=\(outcome.rawValue, privacy: .public) previousBuild=\(previousRunningBuild, privacy: .public) action=standard-activation-disables-preference-first"
+            )
+            replacementFailureCount = 0
+            replacementRunningBuild = nil
+            clearFilterHandoffHold(reason: "running-filter-gone")
+            // Never leave an enabled preference pointing at a provider macOS no
+            // longer runs. The standard path saves it disabled before trying
+            // the install again, and reports blocking as off if that fails.
+            enforcementPreparationMessage = "The web filter update didn't finish and macOS no longer reports the previous filter running, so web blocking is off. Holdfast is installing the new filter again."
+            enqueueDisableForActivation(
+                trigger: context.trigger,
+                configurationTrigger: configurationTrigger,
+                activationGeneration: context.stateGeneration,
+                preflight: MacFilterReplacementPreflight(properties: properties)
+            )
+        }
+    }
+
+    /// Enters a state where the installed filter is deliberately left as it
+    /// is. Ends the activation attempt without touching the preference.
+    private func enterFilterHandoffHold(_ hold: MacFilterReplacementHandoff.Hold) {
+        cancelActivationEvidenceDeadline(reason: "filter-handoff-hold")
+        activationRequestGeneration = nil
+        pendingActivationTrigger = nil
+        invalidateVerifiedActivation(reason: "filter-handoff-hold")
+        enforcementPreparationMessage = nil
+        filterHandoffHold = hold
+        switch hold {
+        case .replacementUnfinished:
+            deliveryError = nil
+        case let .installedFilterKept(build, reason), let .installedFilterCannotBeEnabled(build, reason):
+            let signature = "\(Self.providerBuild)|\(build)|\(reason.rawValue)"
+            if journaledHandoffSignature != signature {
+                journaledHandoffSignature = signature
+                TamperJournal.shared.record(
+                    .localStateEdited,
+                    detail: "Holdfast build \(Self.providerBuild) is not newer than the installed web filter build \(build) (\(reason.rawValue)); the filter was not replaced"
+                )
+            }
+            if case .installedFilterCannotBeEnabled = hold {
+                // Nothing is filtering. Say so where every other delivery fault
+                // is shown, which also counts the filter as unhealthy.
+                deliveryError = "This copy of Holdfast can't deliver rules to the installed web filter or turn it on."
+            } else {
+                deliveryError = nil
+            }
+        }
+        DesktopDiagnosticTrace.record(
+            component: "enforcement",
+            event: "filter_handoff_hold",
+            fields: ["hold": String(describing: hold), "own_build": Self.providerBuild]
+        )
+        refreshFilterHandoffNotice(heartbeat: FilterStatusStore.read(), now: Date())
+    }
+
+    private func clearFilterHandoffHold(reason: String) {
+        replacementRetryTask?.cancel()
+        replacementRetryTask = nil
+        guard filterHandoffHold != nil else { return }
+        filterHandoffHold = nil
+        filterHandoffNotice = nil
+        MacEnforcementLog.lifecycle.notice(
+            "Filter handoff hold cleared reason=\(reason, privacy: .public)"
+        )
+    }
+
+    /// Called with every heartbeat read, so the notice and status follow what
+    /// the filter itself reports. Never shows `.active` without a fresh one.
+    func observeFilterHeartbeat(_ heartbeat: FilterEnforcementStatus?, now: Date = Date()) {
+        refreshFilterHandoffNotice(heartbeat: heartbeat, now: now)
+    }
+
+    private func refreshFilterHandoffNotice(heartbeat: FilterEnforcementStatus?, now: Date) {
+        guard let hold = filterHandoffHold else { return }
+        let notice = MacFilterReplacementHandoff.notice(for: hold, heartbeat: heartbeat, now: now)
+        if filterHandoffNotice != notice.message {
+            filterHandoffNotice = notice.message
+        }
+        // A retry in flight owns `status` until it ends in a hold again.
+        guard activationAttempt == nil, replacementOperationID == nil,
+              !isBlockingDisabled, !isRemoving else { return }
+        let newStatus: Status
+        if notice.filterConfirmedRunning {
+            newStatus = .active
+        } else {
+            switch hold {
+            case .replacementUnfinished:
+                newStatus = .failed("The web filter update didn't finish and the previous filter isn't reporting.")
+            case .installedFilterKept:
+                newStatus = .failed("The installed web filter isn't reporting.")
+            case .installedFilterCannotBeEnabled:
+                newStatus = .failed("This copy of Holdfast can't turn on the installed web filter.")
+            }
+        }
+        if status != newStatus { status = newStatus }
+    }
+
+    private func scheduleFilterReplacementRetry(after delay: TimeInterval) {
+        replacementRetryTask?.cancel()
+        replacementRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self,
+                  case .replacementUnfinished = self.filterHandoffHold,
+                  !self.isRemoving,
+                  !self.isBlockingDisabled,
+                  !self.isResettingEnforcement,
+                  !self.activationSafetyRequiresRestart else { return }
+            self.replacementRetryTask = nil
+            MacEnforcementLog.lifecycle.notice(
+                "System-extension replacement retry due failures=\(self.replacementFailureCount, privacy: .public)"
+            )
+            self.desiredStateGeneration &+= 1
+            self.invalidateVerifiedActivation(reason: "filter-replacement-retry")
+            self.requestActivationBeforeEnablingPreferences(
+                trigger: "filter-replacement-retry",
+                configurationTrigger: .activationCompleted
+            )
+        }
+    }
+
+    private func armReplacementDeadline(
+        operationID: String,
+        seconds: TimeInterval,
+        onExpiry: @escaping @MainActor () -> Void
+    ) {
+        replacementDeadlineTask?.cancel()
+        replacementDeadlineTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            } catch {
+                return
+            }
+            guard let self, self.replacementOperationID == operationID else { return }
+            MacEnforcementLog.lifecycle.error(
+                "System-extension replacement step timed out op=\(operationID, privacy: .public) deadlineMs=\(Int(seconds * 1_000), privacy: .public)"
+            )
+            onExpiry()
+        }
+    }
+
+    private func cancelReplacementDeadline() {
+        replacementDeadlineTask?.cancel()
+        replacementDeadlineTask = nil
+    }
+
+    /// Drops any outstanding pre-flight, replacement or re-check. Callbacks
+    /// for them are then ignored because their operation ID no longer matches.
+    private func cancelFilterReplacementWork(reason: String) {
+        cancelReplacementDeadline()
+        replacementRetryTask?.cancel()
+        replacementRetryTask = nil
+        if let operationID = replacementOperationID {
+            replacementOperationID = nil
+            MacEnforcementLog.lifecycle.notice(
+                "System-extension replacement work cancelled op=\(operationID, privacy: .public) reason=\(reason, privacy: .public)"
+            )
+        }
     }
 
     private func submitActivation(
@@ -2351,6 +2842,8 @@ final class MacEnforcementController: NSObject, ObservableObject {
         cancelStartupWatchdog(reason: "authorized-removal")
         cancelRetryGuardPreparation(reason: "authorized-removal")
         cancelActivationEvidenceDeadline(reason: "authorized-removal")
+        cancelFilterReplacementWork(reason: "authorized-removal")
+        clearFilterHandoffHold(reason: "authorized-removal")
         invalidateVerifiedActivation(reason: "authorized-removal")
         status = .disabling
         isBlockingDisabled = true
@@ -2522,6 +3015,9 @@ final class MacEnforcementController: NSObject, ObservableObject {
     private static let preferenceOperationDeadline: TimeInterval = 8
     private static let breakGlassPreferenceRemovalDeadline: TimeInterval = 8
     private static let activationEvidenceDeadline: TimeInterval = 60
+    private static let replacementPreflightDeadline: TimeInterval = 15
+    private static let replacementPreflightRetries = 3
+    private static let replacementPreflightRetryDelay: TimeInterval = 2
     private static let activationPropertiesRetryDelay: TimeInterval = 2
     private static let lateEnableQuarantineDuration: TimeInterval = 30
     private static let lateEnableQuarantineProbeInterval: TimeInterval = 2
@@ -3164,6 +3660,65 @@ final class MacEnforcementController: NSObject, ObservableObject {
             )
         }
 
+        // An update must not start by switching the running filter off. When
+        // the pre-flight showed an older build running and this load shows its
+        // preference enabled, nothing is written: macOS replaces the build in
+        // place and the old one keeps enforcing if that fails. A newer filter
+        // is left alone entirely.
+        if case let .disabledForActivation(
+            trigger,
+            configurationTrigger,
+            activationGeneration,
+            _,
+            preflight
+        ) = mutation.goal,
+           currentActivationAttempt(generation: activationGeneration) != nil {
+            let preferenceTargetsFilter = previousConfiguration?.filterDataProviderBundleIdentifier
+                == DesktopEnforcementConstants.webFilterExtensionIdentifier
+            let plan = MacFilterReplacementHandoff.plan(
+                ownBuild: Self.providerBuild,
+                bundleIdentifier: DesktopEnforcementConstants.webFilterExtensionIdentifier,
+                properties: preflight.properties,
+                preferenceEnabled: wasEnabled && preferenceTargetsFilter
+            )
+            MacEnforcementLog.delivery.notice(
+                "Activation handoff planned op=\(operationID, privacy: .public) generation=\(mutation.generation, privacy: .public) preferenceEnabled=\(wasEnabled, privacy: .public) targetsFilter=\(preferenceTargetsFilter, privacy: .public) plan=\(String(describing: plan), privacy: .public)"
+            )
+            switch plan {
+            case let .replaceKeepingRunningFilter(runningBuild):
+                finishPreferenceInspection(
+                    mutation,
+                    operationID: operationID,
+                    startedAt: startedAt,
+                    outcome: "kept-enabled-for-replacement"
+                )
+                beginFilterReplacement(
+                    runningBuild: runningBuild,
+                    trigger: trigger,
+                    configurationTrigger: configurationTrigger,
+                    activationGeneration: activationGeneration
+                )
+                return
+            case let .keepInstalledFilter(runningBuild, reason):
+                finishPreferenceInspection(
+                    mutation,
+                    operationID: operationID,
+                    startedAt: startedAt,
+                    outcome: "kept-enabled-newer-filter"
+                )
+                enterFilterHandoffHold(
+                    .installedFilterKept(runningBuild: runningBuild, reason: reason)
+                )
+                return
+            case .standardActivation:
+                clearFilterHandoffHold(reason: "standard-activation")
+            case .cannotEnableInstalledFilter:
+                // Save it disabled like the standard path: nothing this app
+                // can prove is running behind it. Completion skips activation.
+                break
+            }
+        }
+
         switch mutation.goal {
         case let .enabled(deliveredRevision, vendorConfiguration, _, _, _, _, _):
             configurationChanged = configurationChanged
@@ -3425,7 +3980,8 @@ final class MacEnforcementController: NSObject, ObservableObject {
                 trigger,
                 configurationTrigger,
                 activationGeneration,
-                _
+                _,
+                preflight
             ):
                 guard let attempt = currentActivationAttempt(
                     generation: activationGeneration
@@ -3448,6 +4004,23 @@ final class MacEnforcementController: NSObject, ObservableObject {
                     break
                 }
                 disabledPreferenceProof = proof
+                if case let .cannotEnableInstalledFilter(installedBuild, reason) =
+                    MacFilterReplacementHandoff.plan(
+                        ownBuild: Self.providerBuild,
+                        bundleIdentifier: DesktopEnforcementConstants.webFilterExtensionIdentifier,
+                        properties: preflight.properties,
+                        preferenceEnabled: false
+                    ) {
+                    // Activating this older build would only be refused by the
+                    // replacement policy. Report it instead of failing.
+                    MacEnforcementLog.delivery.error(
+                        "System-extension activation skipped generation=\(mutation.generation, privacy: .public) installedBuild=\(installedBuild, privacy: .public) ownBuild=\(Self.providerBuild, privacy: .public) reason=\(reason.rawValue, privacy: .public) preference=disabled"
+                    )
+                    enterFilterHandoffHold(
+                        .installedFilterCannotBeEnabled(installedBuild: installedBuild, reason: reason)
+                    )
+                    break
+                }
                 activationRequestGeneration = activationGeneration
                 status = .activating
                 armActivationEvidenceDeadline(generation: activationGeneration)
@@ -4257,7 +4830,7 @@ final class MacEnforcementController: NSObject, ObservableObject {
             return currentActivationAttempt(generation: activationGeneration) != nil
                 && latestPolicy.revision == revision
                 && retryGuardPreparationGeneration == preparationGeneration
-        case let .disabledForActivation(_, _, activationGeneration, _):
+        case let .disabledForActivation(_, _, activationGeneration, _, _):
             return currentActivationAttempt(generation: activationGeneration) != nil
         case let .suspendedForPreparation(revision, _, activationGeneration, _):
             return currentActivationAttempt(generation: activationGeneration) != nil
@@ -4529,6 +5102,8 @@ final class MacEnforcementController: NSObject, ObservableObject {
                         )
                     }
                     MacEnforcementSafetyPersistence.recordFilterEnabled(defaults: .standard)
+                    self.clearFilterHandoffHold(reason: "provider-ready")
+                    self.replacementFailureCount = 0
                     self.status = .active
                     self.enforcementPreparationMessage = nil
                     for trigger in ["provider-startup-watchdog", "retry-guard-preparation-incomplete", "retry-guard-preparation-invalid", "system-extension-activation-evidence-timeout", "preference-read-timeout"] {
@@ -4591,10 +5166,31 @@ extension MacEnforcementController: OSSystemExtensionRequestDelegate {
         withExtension ext: OSSystemExtensionProperties
     ) -> OSSystemExtensionRequest.ReplacementAction {
         let context = systemExtensionLogRegistry.context(for: request)
-        MacEnforcementLog.lifecycle.notice(
-            "System-extension replacement requested op=\(context?.operationID ?? "unknown", privacy: .public) trigger=\(context?.trigger ?? "unknown", privacy: .public) existingShortVersion=\(existing.bundleShortVersion, privacy: .public) existingBuild=\(existing.bundleVersion, privacy: .public) proposedShortVersion=\(ext.bundleShortVersion, privacy: .public) proposedBuild=\(ext.bundleVersion, privacy: .public) decision=replace"
+        // Never swap a newer filter for an older one, and never replace on a
+        // build that cannot be compared. Cancelling keeps the installed filter
+        // and its enabled configuration running; the request then fails and
+        // the failure path keeps the preference (see `MacFilterReplacementHandoff`).
+        let decision = MacFilterReplacementPolicy.action(
+            existingBuild: existing.bundleVersion,
+            proposedBuild: ext.bundleVersion
         )
-        return .replace
+        MacEnforcementLog.lifecycle.notice(
+            "System-extension replacement requested op=\(context?.operationID ?? "unknown", privacy: .public) action=\(context?.action ?? "unknown", privacy: .public) trigger=\(context?.trigger ?? "unknown", privacy: .public) existingShortVersion=\(existing.bundleShortVersion, privacy: .public) existingBuild=\(existing.bundleVersion, privacy: .public) proposedShortVersion=\(ext.bundleShortVersion, privacy: .public) proposedBuild=\(ext.bundleVersion, privacy: .public) decision=\(decision == .replace ? "replace" : "cancel", privacy: .public)"
+        )
+        DesktopDiagnosticTrace.record(
+            component: "system-extension",
+            event: "replacement_decision",
+            fields: [
+                "operation_id": context?.operationID ?? "unknown",
+                "existing_build": existing.bundleVersion,
+                "proposed_build": ext.bundleVersion,
+                "decision": decision == .replace ? "replace" : "cancel"
+            ]
+        )
+        switch decision {
+        case .replace: return .replace
+        case .cancel: return .cancel
+        }
     }
 
     nonisolated func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
@@ -4697,6 +5293,15 @@ extension MacEnforcementController: OSSystemExtensionRequestDelegate {
                     self.disableBlockingForSafety(trigger: "unknown-system-extension-activation-result")
                 }
 
+            case "replacement":
+                let outcome: MacFilterReplacementHandoff.Outcome
+                switch result {
+                case .completed: outcome = .completed
+                case .willCompleteAfterReboot: outcome = .willCompleteAfterReboot
+                @unknown default: outcome = .failed
+                }
+                self.recheckAfterFilterReplacement(context: context, outcome: outcome)
+
             case "deactivation":
                 guard self.isRemoving else { return }
                 self.invalidateVerifiedActivation(reason: "deactivation-completed")
@@ -4747,6 +5352,16 @@ extension MacEnforcementController: OSSystemExtensionRequestDelegate {
             }
 
             switch context.action {
+            case "preflight-properties":
+                self.replacementPreflightFinished(
+                    context: context,
+                    properties: properties,
+                    reason: "answered"
+                )
+
+            case "replacement-properties":
+                self.decideAfterFilterReplacement(context: context, properties: properties)
+
             case "activation-properties":
                 guard context.stateGeneration == self.desiredStateGeneration,
                       self.activationRequestGeneration == context.stateGeneration,
@@ -4919,7 +5534,22 @@ extension MacEnforcementController: OSSystemExtensionRequestDelegate {
                 return
             }
             switch context.action {
+            case "replacement":
+                // The previous filter and its enabled preference were never
+                // touched. Re-check what macOS runs before deciding anything.
+                self.recheckAfterFilterReplacement(context: context, outcome: .failed)
+            case "preflight-properties":
+                self.replacementPreflightFinished(
+                    context: context,
+                    properties: nil,
+                    reason: "error-\(nsError.code)"
+                )
+            case "replacement-properties":
+                self.decideAfterFilterReplacement(context: context, properties: nil)
             case "activation":
+                // Reached only on the standard path, which confirmed the
+                // preference disabled before activating: an update with a
+                // running filter goes through "replacement" instead.
                 guard !self.isBlockingDisabled, !self.isRemoving else { return }
                 self.activationRequestGeneration = nil
                 self.invalidateVerifiedActivation(reason: "system-extension-activation-failed")

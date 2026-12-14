@@ -36,6 +36,9 @@ struct SharedInterfaceGroup: Codable {
     var domainCategories: [DomainCategory]? = nil
     /// Targets for another platform's enforcement (the Mac editor's cross-platform lists).
     var otherTargets: OtherTargets? = nil
+    /// "Hall passes can pause this group". Absent: unchanged. Turning it on
+    /// for a locked group is a loosening the caller's lock check refuses.
+    var hallPassAllowed: Bool? = nil
 
     init(_ group: CloudBlockingGroup) {
         id = group.id; name = group.name; enabled = group.isEnabled
@@ -69,6 +72,7 @@ struct SharedInterfaceGroup: Codable {
                                 maximumMinutes: p.effectiveMaximumTemporaryAccessMinutes,
                                 resetDays: p.temporaryAllowanceResetDays.map { Self.clamp($0, Self.resetRange) },
                                 waitMinutes: p.effectiveTemporaryAccessWaitMinutes)
+        hallPassAllowed = p.effectiveAllowsHallPasses
     }
 
     static let wordRange = 20...300, delayRange = 0...365, resetRange = 1...365
@@ -169,6 +173,7 @@ struct SharedInterfaceGroup: Codable {
             Self.keepingStored($0, stored: stored?.temporaryAllowanceResetDays, range: Self.resetRange)
         }
         if let wait = temporaryPolicy.waitMinutes { group.modificationPolicy.setTemporaryAccessWait(minutes: wait) }
+        if let hallPassAllowed { group.modificationPolicy.setAllowsHallPasses(hallPassAllowed) }
         // Preserve inheritance when it has not actually changed. Re-encoding a
         // legacy policy is not a user request to pin a formerly inherited value.
         if temporaryPolicy.words != existing?.modificationPolicy.effectiveTemporaryAccessPassageWordCount || existing == nil {
@@ -354,8 +359,18 @@ enum SharedInterfaceHistory {
             var row = ["id": event.id.uuidString, "groupID": event.groupID.uuidString, "groupName": event.groupName,
                 "startedAt": iso(event.startedAt), "endsAt": iso(event.expiresAt),
                 "reason": event.intent == nil ? "unspecified" : event.intent == .consciousIntervention ? "conscious" : "edulgence"]
-            if let reflection = event.reflection, !reflection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                row["reflection"] = reflection
+            switch event.source {
+            case .hallPass:
+                row["reason"] = "hallPass"
+                if let explanation = event.reflection, !explanation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    row["explanation"] = explanation
+                }
+            case .peek:
+                row["reason"] = "peek"
+            default:
+                if let reflection = event.reflection, !reflection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    row["reflection"] = reflection
+                }
             }
             return row
         }

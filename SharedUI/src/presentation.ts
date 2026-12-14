@@ -214,8 +214,42 @@ export function nextLine(snapshot: Snapshot): string {
     : snapshot.enforcement.detail;
 }
 
+/**
+ * The hall pass or peek pausing this group on this device (the later one if
+ * both), or null. Only while the host does not also say it is blocking.
+ */
+export function devicePause(
+  g: Group,
+): { kind: "hallPass" | "peek"; until: string } | null {
+  if (
+    g.status === "blocking" ||
+    g.status === "lockdown" ||
+    g.now?.state === "blocking" ||
+    g.now?.state === "lockdown" ||
+    g.now?.state === "waiting"
+  )
+    return null;
+  const hall = g.hallPassUntil ? Date.parse(g.hallPassUntil) : NaN;
+  const peek = g.peekUntil ? Date.parse(g.peekUntil) : NaN;
+  if (g.peekUntil && !(hall > peek))
+    return { kind: "peek", until: g.peekUntil };
+  if (g.hallPassUntil) return { kind: "hallPass", until: g.hallPassUntil };
+  return null;
+}
 /** Fallback when a host does not send `now`: derived from its authoritative status only. */
 export function groupNow(g: Group): GroupNow {
+  // A hall pass or a peek on this device: said as such, never as blocking.
+  // Only while the host's own status says the group is not blocking.
+  const pause = devicePause(g);
+  if (pause)
+    return {
+      state: "paused",
+      changesAt: pause.until,
+      headline:
+        pause.kind === "peek"
+          ? peekUntilText(pause.until)
+          : hallPassUntilText(pause.until),
+    };
   // The waiting sentence is rebuilt from its instant, so it is worded the same
   // on every host and never shows a raw timestamp (the Windows host embeds one).
   if (g.now?.state === "waiting" && g.now.changesAt)
@@ -389,12 +423,22 @@ export const retreatStateText: Record<
 export function pendingAccessText(opensAt: string, now = new Date()): string {
   return `Access requested · opens ${moment(opensAt, now, true)}`;
 }
-/** The two reasons a temporary-access request can give, in the person's words. */
+/** Why a bypass happened, in the person's words: the two temporary-access reasons, or a hall pass. */
 export const reasonLabels: Record<Bypass["reason"], string> = {
   conscious: "I planned this",
   edulgence: "I'm giving in",
   unspecified: "Reason not recorded",
+  hallPass: "Hall pass",
+  peek: "Peek",
 };
+/** A peeked group's row: "Peek until 6:38 PM". */
+export function peekUntilText(iso: string, now = new Date()): string {
+  return `Peek until ${moment(iso, now)}`;
+}
+/** A hall-passed group's row: "Hall pass until 6:30 PM". */
+export function hallPassUntilText(iso: string, now = new Date()): string {
+  return `Hall pass until ${moment(iso, now)}`;
+}
 /**
  * What a group's row offers for temporary access right now: the request
  * itself, cancelling a pending one, resuming blocking, or a few words on why
@@ -407,6 +451,9 @@ export type AccessOffer =
   | { kind: "open"; text: string }
   | { kind: "none"; text: string };
 export function accessOffer(g: Group, now = new Date()): AccessOffer | null {
+  // A hall pass or a peek is not temporary access: nothing to request or
+  // cancel here.
+  if (devicePause(g)) return null;
   const still = overlapRowText(g.alsoBlockedBy);
   if (g.accessOpensAt && !g.suspendedUntil)
     return {

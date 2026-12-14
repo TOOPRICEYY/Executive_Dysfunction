@@ -27,6 +27,7 @@
 		08EAF6533E9127983D28A373 /* GroupNowStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6D5F3C0836BD070129646E1 /* GroupNowStatus.swift */; };
 		0923D66871ECA0132CB7D643 /* TemporaryAccessLedger.swift in Sources */ = {isa = PBXBuildFile; fileRef = C01430D4948E1F5C15A002CD /* TemporaryAccessLedger.swift */; };
 		0B1BCAC078FBC1C2929CCF23 /* KeyValueLedger.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24738343606C25BE423E2FF1 /* KeyValueLedger.swift */; };
+		0BBD2E65297C8CF154E993A4 /* MacSoftwareUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA48AAC67E4C58BFBC0BF22A /* MacSoftwareUpdater.swift */; };
 		0D2261ABA25AB9E8019399CE /* MacFilterActivationAuthorization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C5DB7F2DA5314B64F3E263F /* MacFilterActivationAuthorization.swift */; };
 		110D8FBE3CA8E43CBD5CDCA1 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F446292A6E9FF30D8A3D0EB0 /* NetworkExtension.framework */; };
 		1190A9E26F8338186764FB28 /* HoldfastWorkspaceUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B65BCFEC6765E7AF07BAF63 /* HoldfastWorkspaceUITests.swift */; };
@@ -42,6 +43,7 @@
 		1B3A625730269280BE1C1306 /* MacFilterInterceptionPlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = 529CA96CC53BBC880A3C3D63 /* MacFilterInterceptionPlan.swift */; };
 		1B3E30DC0BA3C6CF43F9998D /* DesktopLockdownSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 417299D70A1258BEE245F121 /* DesktopLockdownSession.swift */; };
 		1CC76DF88FEF269E61A85448 /* FilterEnforcementStatusTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A7E0DBE7576F5B9225B45BB /* FilterEnforcementStatusTests.swift */; };
+		1D2CBE2C53B0772940F6339B /* HallPassTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93B140B363A0060C042AEBC7 /* HallPassTests.swift */; };
 		1E623706DB5C52B1AC5DE279 /* HoldfastDiagnosticReport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B3291F0759C57985A53C772 /* HoldfastDiagnosticReport.swift */; };
 		1FC8CD6D55A7BD43FF0A5F34 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EF8656C65902DAF66EA3056 /* main.swift */; };
 		221978AAF6E0484648485ED7 /* HoldfastEnforcementIdentitiesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08273F0D99AA0843E451A081 /* HoldfastEnforcementIdentitiesTests.swift */; };
@@ -80,6 +82,7 @@
 		3B51C2428F6A3007D81F1DE8 /* BlockPageTemporaryPause.swift in Sources */ = {isa = PBXBuildFile; fileRef = 697C0AA5E42A655A2CB38E54 /* BlockPageTemporaryPause.swift */; };
 		3C6C73A0E64575C7728FE87D /* Lockdown.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F2CCC327D6A8E31870B7CFD /* Lockdown.swift */; };
 		3C9907172F68F4D538D98E73 /* TamperJournal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BC6156020B548EBAACD3463 /* TamperJournal.swift */; };
+		3D378F878E279B873B2FA359 /* HallPass.swift in Sources */ = {isa = PBXBuildFile; fileRef = 288836815DC152ADD0F4AC94 /* HallPass.swift */; };
 		3D7DA268FC3BEE5015EE5F37 /* WebFilterDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB77B155F9D35C52D1ED6A2D /* WebFilterDiagnostics.swift */; };
 		3E3A6678DDF3A5EC1133DAC5 /* HoldfastApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B1AE5565970A227456C059B /* HoldfastApp.swift */; };
 		3E54FA82E199435D218B894B /* BlockPageRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 010841574DCAF624068064DB /* BlockPageRenderer.swift */; };
@@ -90,6 +93,7 @@
 		3FD3CC6D0AD41F27141C38B9 /* WebFilterOutageRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F229F892462061C835E14140 /* WebFilterOutageRegressionTests.swift */; };
 		40859350C9852A67BD1CC5C3 /* MacFilterSameBootResetSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABA9A39D47EDA933D92935BB /* MacFilterSameBootResetSafety.swift */; };
 		40E934A506A95939545911D9 /* GenerationalMutationQueueTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC089F9B17BCA0D675C5AE0A /* GenerationalMutationQueueTests.swift */; };
+		40FAE096632A38834A99D488 /* HallPass.swift in Sources */ = {isa = PBXBuildFile; fileRef = 288836815DC152ADD0F4AC94 /* HallPass.swift */; };
 		41901DDCBAA182E398A5E209 /* FilterEnforcementStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = E453F2F15843170DBFDF0B45 /* FilterEnforcementStatus.swift */; };
 		4244961350E84232B7F887A4 /* HoldfastDiagnosticReport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B3291F0759C57985A53C772 /* HoldfastDiagnosticReport.swift */; };
 		425E9F83764A67F7B876B370 /* ShieldConfigurationExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 66BD3B878A1B883BB16CE97D /* ShieldConfigurationExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -146,6 +150,7 @@
 		65506170558370BF9227F76F /* TemporaryAccessLedger.swift in Sources */ = {isa = PBXBuildFile; fileRef = C01430D4948E1F5C15A002CD /* TemporaryAccessLedger.swift */; };
 		65519227A57BFC010C2D2B31 /* HoldfastPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 328F517375DE7456A3AB9DE0 /* HoldfastPresentation.swift */; };
 		65D7DBF8AF08255CEEE79A04 /* RemoteWeakeningHoldTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E0F1CB9C250EC1C0EC42422 /* RemoteWeakeningHoldTests.swift */; };
+		67A5831C98373DA7E1A536C2 /* DesktopHallPassTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8203D4AE6AA0E256523A1EB /* DesktopHallPassTests.swift */; };
 		6A2A5E828377D46183CAA2C9 /* TamperJournal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BC6156020B548EBAACD3463 /* TamperJournal.swift */; };
 		6A7D7B104F03270AD769E4B3 /* CloudPreferencesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4ABC8FA5B802FFD46E2EA1F /* CloudPreferencesTests.swift */; };
 		6C0DBE023CC60C4A75BAE2A7 /* RuleSchedulerShieldSweep.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88E2C1D8E0B1480261DF8406 /* RuleSchedulerShieldSweep.swift */; };
@@ -258,6 +263,7 @@
 		B329A38EBAB8FE1EFD585002 /* MacEnforcementSafetyPersistence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60237A9BF0CE16FA454D77A7 /* MacEnforcementSafetyPersistence.swift */; };
 		B3974DC22DCB315A2502F689 /* ExternalFilterToggle.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF9B834069D8A217E0AAB46 /* ExternalFilterToggle.swift */; };
 		B3C4E434977F2B8DD3C3A3B5 /* ShieldTemporaryAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2828B88C7E1419933B9F1CD6 /* ShieldTemporaryAccess.swift */; };
+		B446FE697759927449A3A440 /* HallPass.swift in Sources */ = {isa = PBXBuildFile; fileRef = 288836815DC152ADD0F4AC94 /* HallPass.swift */; };
 		B499B0A8FBC10B7599528BEB /* MacWebFilterProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA96FBD0DDF34755042BAD6E /* MacWebFilterProvider.swift */; };
 		B4F17996CF1F84DFB6675B97 /* MacFilterSameBootResetSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABA9A39D47EDA933D92935BB /* MacFilterSameBootResetSafety.swift */; };
 		B55EACEAB5C754BDBBCDA6AA /* TemporaryAccessLedger.swift in Sources */ = {isa = PBXBuildFile; fileRef = C01430D4948E1F5C15A002CD /* TemporaryAccessLedger.swift */; };
@@ -265,6 +271,7 @@
 		B784743A4423FAE88F88DACE /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D8B62CF5610156155935D0DA /* Assets.xcassets */; };
 		B917CF646A5F5D59431CA202 /* HoldfastIconVariantTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 605F722019D205398698068F /* HoldfastIconVariantTests.swift */; };
 		B9A175662E57CB68F83F15D2 /* MacFilterSettingsLifecycle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A9EAF29AC65DF900052AF50 /* MacFilterSettingsLifecycle.swift */; };
+		BA2BB4460A4AA76C60AE6BDA /* HallPass.swift in Sources */ = {isa = PBXBuildFile; fileRef = 288836815DC152ADD0F4AC94 /* HallPass.swift */; };
 		BC46938EEFE191856A311237 /* MacFilterStartupWatchdogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3131DF21F66D17979ED93FE6 /* MacFilterStartupWatchdogTests.swift */; };
 		BCC74171FB6496C2A586E5A4 /* SharedConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 066F156AD5B75D2110D2BAFE /* SharedConfiguration.swift */; };
 		BD290A9C5A69D735BBDB6AD4 /* HoldfastEnforcementIdentities.swift in Sources */ = {isa = PBXBuildFile; fileRef = 646CE204FB7377F36F9D7AAC /* HoldfastEnforcementIdentities.swift */; };
@@ -315,6 +322,7 @@
 		DB1CE67024A3EB061966B5A7 /* CloudRuleBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C117E312EF03D9E3DCE497C /* CloudRuleBridge.swift */; };
 		DB220E8A5E10D418B3156C40 /* BlockedEndpointCorrelationCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 093ADF44E328299D2B2A5253 /* BlockedEndpointCorrelationCache.swift */; };
 		DB4CB69DC7BBDA217F8FEEF3 /* ExternalFilterToggle.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF9B834069D8A217E0AAB46 /* ExternalFilterToggle.swift */; };
+		DB601A0EA89E0911C48E72C5 /* HallPassTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93B140B363A0060C042AEBC7 /* HallPassTests.swift */; };
 		DBED5B3FC377034639615565 /* GroupNowStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6D5F3C0836BD070129646E1 /* GroupNowStatus.swift */; };
 		DD10D586C31E30E1BFAB5048 /* ShieldActionExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 0AF562FE1BBD0B2A796D1C3C /* ShieldActionExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		DDA5E28281D4B82E28F86022 /* FilterStatusPublisher.swift in Sources */ = {isa = PBXBuildFile; fileRef = D86DE061491C40E4219571DA /* FilterStatusPublisher.swift */; };
@@ -324,6 +332,7 @@
 		E03C46C91E643A0E820DF37B /* ProtectedLedger.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23AEACC34054C1781EA5887E /* ProtectedLedger.swift */; };
 		E08A290F0548EDC2652BD4B7 /* HoldfastEnforcementIdentities.swift in Sources */ = {isa = PBXBuildFile; fileRef = 646CE204FB7377F36F9D7AAC /* HoldfastEnforcementIdentities.swift */; };
 		E0930799F0924409FBA051FB /* RuleRestrictionEvaluator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B52F84BA68A56CE58C652F4 /* RuleRestrictionEvaluator.swift */; };
+		E0D388C3FFDA064329E206D0 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = 51C0D3AE6D28F03E07B04BCF /* Sparkle */; };
 		E182A7BD2C7006211247C074 /* DesktopNetworkExtensionRemovalAuthorization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4ADD3F61807F74CEDD039514 /* DesktopNetworkExtensionRemovalAuthorization.swift */; };
 		E1D5350041A830BEE798223C /* BlockPageTemporaryPause.swift in Sources */ = {isa = PBXBuildFile; fileRef = 697C0AA5E42A655A2CB38E54 /* BlockPageTemporaryPause.swift */; };
 		E3AEEC0675170AC23A5D5065 /* CloudLockdownExitPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96DF37FC054BAD27104341C1 /* CloudLockdownExitPolicy.swift */; };
@@ -352,8 +361,10 @@
 		F27556A5D5B1A4D6CEB7C9DC /* NetworkPacketInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 518B38A6C09A07E4D42BE53D /* NetworkPacketInspector.swift */; };
 		F2E6277A461C8D3AF6AFEA81 /* SharedTemporaryPauses.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDADE8CE64AAEB6339D5BBCC /* SharedTemporaryPauses.swift */; };
 		F3BD585635A8AE1CA8358052 /* DesktopRemovalAuthorization.swift in Sources */ = {isa = PBXBuildFile; fileRef = E07F24204374587F47E2BF20 /* DesktopRemovalAuthorization.swift */; };
+		F5E81474AFD49F55457838E0 /* HallPassShieldTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F555257018B618450CF10694 /* HallPassShieldTests.swift */; };
 		F647333ABB83C15B8DE977DA /* ReflectionPrompt.swift in Sources */ = {isa = PBXBuildFile; fileRef = 765875B9EDE6E91C6F53B90E /* ReflectionPrompt.swift */; };
 		F78806DD065E6B7642375707 /* DeviceRuleSelectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7B8261770C5BA2EC16587D0 /* DeviceRuleSelectionTests.swift */; };
+		F8D1ECE2AA7968976AF155E9 /* HallPass.swift in Sources */ = {isa = PBXBuildFile; fileRef = 288836815DC152ADD0F4AC94 /* HallPass.swift */; };
 		F9A8C893A1AE3F70BED71FFB /* DesktopPauseBound.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21798EB35936590FB4588367 /* DesktopPauseBound.swift */; };
 		F9B25059954BFC2A5886F68A /* DesktopNetworkExtensionRemovalAuthorizationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C30E25725E064BD5266AB77 /* DesktopNetworkExtensionRemovalAuthorizationTests.swift */; };
 		F9B586F32D6A29643E0DD083 /* ReflectionPrompt.swift in Sources */ = {isa = PBXBuildFile; fileRef = 765875B9EDE6E91C6F53B90E /* ReflectionPrompt.swift */; };
@@ -473,6 +484,7 @@
 		23AEACC34054C1781EA5887E /* ProtectedLedger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtectedLedger.swift; sourceTree = "<group>"; };
 		24738343606C25BE423E2FF1 /* KeyValueLedger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyValueLedger.swift; sourceTree = "<group>"; };
 		2828B88C7E1419933B9F1CD6 /* ShieldTemporaryAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShieldTemporaryAccess.swift; sourceTree = "<group>"; };
+		288836815DC152ADD0F4AC94 /* HallPass.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HallPass.swift; sourceTree = "<group>"; };
 		29CB87020C3FEA9A0DFD28EA /* IOSDynamicAppIcon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSDynamicAppIcon.swift; sourceTree = "<group>"; };
 		2A467A39815F8200E2EA5452 /* WebFilterFlowDeciderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebFilterFlowDeciderTests.swift; sourceTree = "<group>"; };
 		2BC6156020B548EBAACD3463 /* TamperJournal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TamperJournal.swift; sourceTree = "<group>"; };
@@ -546,6 +558,7 @@
 		8E0F1CB9C250EC1C0EC42422 /* RemoteWeakeningHoldTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteWeakeningHoldTests.swift; sourceTree = "<group>"; };
 		92D5B57F05C4940E1F13422B /* LockdownTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LockdownTests.swift; sourceTree = "<group>"; };
 		9322B2F633E5C99F18363A5B /* MacFilterStartupWatchdog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacFilterStartupWatchdog.swift; sourceTree = "<group>"; };
+		93B140B363A0060C042AEBC7 /* HallPassTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HallPassTests.swift; sourceTree = "<group>"; };
 		93D35F96A5E8C07829D47388 /* DesktopRemovalAuthorizationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopRemovalAuthorizationTests.swift; sourceTree = "<group>"; };
 		955E06F9D07CD2FD889A30C3 /* Holdfast.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Holdfast.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		96DF37FC054BAD27104341C1 /* CloudLockdownExitPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudLockdownExitPolicy.swift; sourceTree = "<group>"; };
@@ -566,6 +579,7 @@
 		B6D5F3C0836BD070129646E1 /* GroupNowStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GroupNowStatus.swift; sourceTree = "<group>"; };
 		B89EBDF2F4104C994074B1AC /* MacTemporaryPauseStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacTemporaryPauseStoreTests.swift; sourceTree = "<group>"; };
 		B996FB98981A20B80949A3BB /* CloudLockdownTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudLockdownTests.swift; sourceTree = "<group>"; };
+		BA48AAC67E4C58BFBC0BF22A /* MacSoftwareUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacSoftwareUpdater.swift; sourceTree = "<group>"; };
 		BA96FBD0DDF34755042BAD6E /* MacWebFilterProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacWebFilterProvider.swift; sourceTree = "<group>"; };
 		BC089F9B17BCA0D675C5AE0A /* GenerationalMutationQueueTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GenerationalMutationQueueTests.swift; sourceTree = "<group>"; };
 		BD65CE5485FBB8F94C96530D /* HoldfastPresetsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HoldfastPresetsTests.swift; sourceTree = "<group>"; };
@@ -575,6 +589,7 @@
 		C296B3A4519719D64503D389 /* DesktopEnforcementPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopEnforcementPolicyTests.swift; sourceTree = "<group>"; };
 		C69E411B509A36EDBAEFD2F4 /* MacFilterLateEnableQuarantineSafetyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacFilterLateEnableQuarantineSafetyTests.swift; sourceTree = "<group>"; };
 		C6EB54EDADF74B88B494757C /* BypassHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BypassHistory.swift; sourceTree = "<group>"; };
+		C8203D4AE6AA0E256523A1EB /* DesktopHallPassTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopHallPassTests.swift; sourceTree = "<group>"; };
 		CB77B155F9D35C52D1ED6A2D /* WebFilterDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebFilterDiagnostics.swift; sourceTree = "<group>"; };
 		CF6B7241F25B6E951C3F073A /* ShieldActionExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShieldActionExtension.swift; sourceTree = "<group>"; };
 		CFEC0BFE15FC1E436FA634CC /* MacFilterActivationSafetyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacFilterActivationSafetyTests.swift; sourceTree = "<group>"; };
@@ -601,6 +616,7 @@
 		F229F892462061C835E14140 /* WebFilterOutageRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebFilterOutageRegressionTests.swift; sourceTree = "<group>"; };
 		F3834FED69E9403B73782078 /* HoldfastDiagnosticReportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HoldfastDiagnosticReportTests.swift; sourceTree = "<group>"; };
 		F446292A6E9FF30D8A3D0EB0 /* NetworkExtension.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = NetworkExtension.framework; path = System/Library/Frameworks/NetworkExtension.framework; sourceTree = SDKROOT; };
+		F555257018B618450CF10694 /* HallPassShieldTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HallPassShieldTests.swift; sourceTree = "<group>"; };
 		F55EAA2A3610FFEF954A8030 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		FFC232291EA6E5BB000C8F16 /* ShieldConfigurationExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShieldConfigurationExtension.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -610,6 +626,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E0D388C3FFDA064329E206D0 /* Sparkle in Frameworks */,
 				110D8FBE3CA8E43CBD5CDCA1 /* NetworkExtension.framework in Frameworks */,
 				57530742DEDE582451F9CC42 /* SystemExtensions.framework in Frameworks */,
 			);
@@ -637,6 +654,7 @@
 				B33F366441C2E592E9FC2C69 /* CloudPreferences.swift */,
 				2C5AD95EE029DA00708787BD /* DeviceRuleSelection.swift */,
 				B6D5F3C0836BD070129646E1 /* GroupNowStatus.swift */,
+				288836815DC152ADD0F4AC94 /* HallPass.swift */,
 				975039DDA6C7FA535D205D32 /* HoldfastDiagnosticDocumentSections.swift */,
 				7B3291F0759C57985A53C772 /* HoldfastDiagnosticReport.swift */,
 				646CE204FB7377F36F9D7AAC /* HoldfastEnforcementIdentities.swift */,
@@ -735,6 +753,7 @@
 				3BD8D95FDCDCB5E6F4297D84 /* MacDiagnosticsReport.swift */,
 				1EF688022B715ED76C718E27 /* MacEnforcementController.swift */,
 				E9DB7BAD220260C893DC7304 /* MacEnforcementSafetyStateReporter.swift */,
+				BA48AAC67E4C58BFBC0BF22A /* MacSoftwareUpdater.swift */,
 				A9FF2B5604988862006C8BAB /* MacTemporaryPauseStore.swift */,
 			);
 			path = MacApp;
@@ -860,6 +879,7 @@
 				A4ABC8FA5B802FFD46E2EA1F /* CloudPreferencesTests.swift */,
 				3E6B9300078732CE2FCF05CC /* DesktopDiagnosticTraceTests.swift */,
 				C296B3A4519719D64503D389 /* DesktopEnforcementPolicyTests.swift */,
+				C8203D4AE6AA0E256523A1EB /* DesktopHallPassTests.swift */,
 				0C06AE1B06D5577C87FB90A7 /* DesktopLockdownSessionTests.swift */,
 				8C30E25725E064BD5266AB77 /* DesktopNetworkExtensionRemovalAuthorizationTests.swift */,
 				5F793BE15E621B485744A215 /* DesktopPauseBoundTests.swift */,
@@ -869,6 +889,8 @@
 				0A7E0DBE7576F5B9225B45BB /* FilterEnforcementStatusTests.swift */,
 				BC089F9B17BCA0D675C5AE0A /* GenerationalMutationQueueTests.swift */,
 				4E2B6233C30E8EDE6A452EF5 /* GroupNowStatusTests.swift */,
+				F555257018B618450CF10694 /* HallPassShieldTests.swift */,
+				93B140B363A0060C042AEBC7 /* HallPassTests.swift */,
 				5409B7CC26DB804DB2AAF9F2 /* HoldfastDiagnosticDocumentSectionsTests.swift */,
 				F3834FED69E9403B73782078 /* HoldfastDiagnosticReportTests.swift */,
 				08273F0D99AA0843E451A081 /* HoldfastEnforcementIdentitiesTests.swift */,
@@ -981,6 +1003,7 @@
 			);
 			name = HoldfastMac;
 			packageProductDependencies = (
+				51C0D3AE6D28F03E07B04BCF /* Sparkle */,
 			);
 			productName = HoldfastMac;
 			productReference = 955E06F9D07CD2FD889A30C3 /* Holdfast.app */;
@@ -1209,6 +1232,9 @@
 			);
 			mainGroup = 472E6D8C4A173916A16558FB;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				4B0CB7133503D6232BA6F61C /* XCRemoteSwiftPackageReference "Sparkle" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = C57A51C8A94658B93C1647B5 /* Products */;
 			projectDirPath = "";
@@ -1340,6 +1366,7 @@
 				41901DDCBAA182E398A5E209 /* FilterEnforcementStatus.swift in Sources */,
 				8D9E0973F955884D7C28D2BF /* GenerationalMutationQueue.swift in Sources */,
 				08EAF6533E9127983D28A373 /* GroupNowStatus.swift in Sources */,
+				3D378F878E279B873B2FA359 /* HallPass.swift in Sources */,
 				F172B21EDA6B5CD7DB7D73BA /* HoldfastDiagnosticDocumentSections.swift in Sources */,
 				1E623706DB5C52B1AC5DE279 /* HoldfastDiagnosticReport.swift in Sources */,
 				BFCF911C890ACF03A523EE9F /* HoldfastEnforcementIdentities.swift in Sources */,
@@ -1366,6 +1393,7 @@
 				04A797E5F952DAC7E8900964 /* MacFilterSettingsLifecycle.swift in Sources */,
 				EC3E83233B29CA219CBE246E /* MacFilterSmokeTest.swift in Sources */,
 				9898FCF6DDDEDA6B5FB53907 /* MacFilterStartupWatchdog.swift in Sources */,
+				0BBD2E65297C8CF154E993A4 /* MacSoftwareUpdater.swift in Sources */,
 				79A3C8B2A66CB6C0E91FAD4D /* MacTemporaryPauseStore.swift in Sources */,
 				BEABED4CB8710CD3DBA22D70 /* NetworkHostnameInspector.swift in Sources */,
 				F27556A5D5B1A4D6CEB7C9DC /* NetworkPacketInspector.swift in Sources */,
@@ -1430,6 +1458,7 @@
 				3F15A856FCBB4B17056CCD68 /* FlowSourceResolver.swift in Sources */,
 				8875454EFBDBA6E57AD2F316 /* GenerationalMutationQueue.swift in Sources */,
 				591761E0CE6988CFA9F3CDF6 /* GroupNowStatus.swift in Sources */,
+				BA2BB4460A4AA76C60AE6BDA /* HallPass.swift in Sources */,
 				6DE23E5C8ECD94C6841A4C06 /* HoldfastDiagnosticDocumentSections.swift in Sources */,
 				5AAFA153EEC560F02AC9880D /* HoldfastDiagnosticReport.swift in Sources */,
 				E08A290F0548EDC2652BD4B7 /* HoldfastEnforcementIdentities.swift in Sources */,
@@ -1490,6 +1519,7 @@
 				462B0F2426889EB8365502AE /* CloudLockdownExitPolicy.swift in Sources */,
 				514668DF2A0B052BF5A5D035 /* DeviceActivityMonitorExtension.swift in Sources */,
 				D1DE4D802667A3B395B704C1 /* EnforcementEngine.swift in Sources */,
+				B446FE697759927449A3A440 /* HallPass.swift in Sources */,
 				953F467AE16F37B0C4A9A939 /* KeyValueLedger.swift in Sources */,
 				BEFB17986CF0A49E9E8FE24F /* Lockdown.swift in Sources */,
 				16F94A9663D5D4EA9D4EAF15 /* Rule.swift in Sources */,
@@ -1533,6 +1563,7 @@
 				5669D4370FAFCD91224D3119 /* DesktopDiagnosticTraceTests.swift in Sources */,
 				50062A16EBFF98814EC9B1DC /* DesktopEnforcementPolicy.swift in Sources */,
 				5AD8E5BA0BF37E35FECFFF76 /* DesktopEnforcementPolicyTests.swift in Sources */,
+				67A5831C98373DA7E1A536C2 /* DesktopHallPassTests.swift in Sources */,
 				12CA45097C12F6FD2FD2BDD6 /* DesktopLockdownSession.swift in Sources */,
 				83C5A68C49D4D976E802AB96 /* DesktopLockdownSessionTests.swift in Sources */,
 				E182A7BD2C7006211247C074 /* DesktopNetworkExtensionRemovalAuthorization.swift in Sources */,
@@ -1554,6 +1585,8 @@
 				40E934A506A95939545911D9 /* GenerationalMutationQueueTests.swift in Sources */,
 				DBED5B3FC377034639615565 /* GroupNowStatus.swift in Sources */,
 				0802478A4055B2B44F156804 /* GroupNowStatusTests.swift in Sources */,
+				F8D1ECE2AA7968976AF155E9 /* HallPass.swift in Sources */,
+				1D2CBE2C53B0772940F6339B /* HallPassTests.swift in Sources */,
 				B31D8D0B58BED5C9C02C68C8 /* HoldfastDiagnosticDocumentSections.swift in Sources */,
 				488E7A0BF6AD6ECC13DE25CC /* HoldfastDiagnosticDocumentSectionsTests.swift in Sources */,
 				4244961350E84232B7F887A4 /* HoldfastDiagnosticReport.swift in Sources */,
@@ -1636,6 +1669,7 @@
 				533F6C2F0F4E2BEF226C65DA /* DomainClassifier.swift in Sources */,
 				5ACAF2A8562DA8C967EC090A /* EnforcementEngine.swift in Sources */,
 				E50C46CDFEB69F3EF8ADB269 /* GroupNowStatus.swift in Sources */,
+				40FAE096632A38834A99D488 /* HallPass.swift in Sources */,
 				3E3A6678DDF3A5EC1133DAC5 /* HoldfastApp.swift in Sources */,
 				527056778F71CB3CAEF5CA9F /* HoldfastDiagnosticDocumentSections.swift in Sources */,
 				D2A41104AE309D413DEA3541 /* HoldfastDiagnosticReport.swift in Sources */,
@@ -1681,6 +1715,8 @@
 				6A7D7B104F03270AD769E4B3 /* CloudPreferencesTests.swift in Sources */,
 				86FC612F6BFF22FDF2F6D050 /* DeviceRuleSelectionTests.swift in Sources */,
 				2836C1912DE9403913388E17 /* GroupNowStatusTests.swift in Sources */,
+				F5E81474AFD49F55457838E0 /* HallPassShieldTests.swift in Sources */,
+				DB601A0EA89E0911C48E72C5 /* HallPassTests.swift in Sources */,
 				4BB1A74A366A65583AAADFD0 /* HoldfastDiagnosticDocumentSectionsTests.swift in Sources */,
 				D0D30A2762BEA50BC850E4B9 /* HoldfastDiagnosticReportTests.swift in Sources */,
 				040D062E1FA0F0DB08017F19 /* HoldfastEnforcementIdentitiesTests.swift in Sources */,
@@ -1820,7 +1856,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 121;
+				CURRENT_PROJECT_VERSION = 123;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = 7GXNZJMGPD;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -1879,6 +1915,9 @@
 				CODE_SIGN_ENTITLEMENTS = Config/Mac.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				HOLDFAST_SPARKLE_FEED_URL = "https://github.com/TOOPRICEYY/Executive_Dysfunction/releases/download/update-feed/appcast-mac.xml";
+				HOLDFAST_SPARKLE_PUBLIC_ED_KEY = HOLDFAST_SPARKLE_PUBLIC_KEY_NOT_SET;
+				INFOPLIST_FILE = "Config/Mac-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = Holdfast;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2018,6 +2057,9 @@
 				CODE_SIGN_ENTITLEMENTS = Config/MacDevelopment.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				HOLDFAST_SPARKLE_FEED_URL = "https://github.com/TOOPRICEYY/Executive_Dysfunction/releases/download/update-feed/appcast-mac.xml";
+				HOLDFAST_SPARKLE_PUBLIC_ED_KEY = HOLDFAST_SPARKLE_PUBLIC_KEY_NOT_SET;
+				INFOPLIST_FILE = "Config/Mac-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = Holdfast;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.productivity";
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -2166,7 +2208,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 121;
+				CURRENT_PROJECT_VERSION = 123;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = 7GXNZJMGPD;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -2386,6 +2428,25 @@
 			defaultConfigurationName = Debug;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		4B0CB7133503D6232BA6F61C /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = exactVersion;
+				version = 2.10.1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		51C0D3AE6D28F03E07B04BCF /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 4B0CB7133503D6232BA6F61C /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 35ADC9A49FC1FC68CD941FA5 /* Project object */;
 }

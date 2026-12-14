@@ -81,7 +81,12 @@ export function History({
               <p>
                 {when(b.startedAt)} — {endMoment(b.endsAt, b.startedAt)}
               </p>
-              {b.reflection && (
+              {b.reason === "hallPass" && b.explanation && (
+                <p className="bypass-explanation" data-bypass-explanation>
+                  “{b.explanation}”
+                </p>
+              )}
+              {b.reason !== "hallPass" && b.reflection && (
                 <p className="bypass-reflection" data-bypass-reflection>
                   “{b.reflection}”
                 </p>
