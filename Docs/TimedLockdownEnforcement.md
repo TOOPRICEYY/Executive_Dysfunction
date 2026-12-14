@@ -27,15 +27,14 @@ only displays the advertised options.
 
 | | iPhone | Mac |
 | --- | --- | --- |
-| Durations | 1 h, 4 h, 12 h, 24 h, 3 days, 7 days | the same, plus 30 days |
+| Durations | 1 h, 4 h, 12 h, 24 h, 3 days, 7 days, 30 days | the same |
 | Exit lock | passage, passage + wait, or passage + daily checkpoints | the same |
 | Passage | 20–300 words (80 without a chosen lock) | the same |
 | Wait / checkpoints | 0–30 days | the same |
 
-30 days is left out on iOS because each iOS lockdown's release is one
-non-repeating DeviceActivity schedule, and Screen Time refuses an interval
-longer than a week (`MonitoringError.intervalTooLong`); the iPhone never
-applies a lockdown shield whose expiry it cannot register.
+The two hosts advertise exactly the same list. On iOS a lockdown longer than
+Screen Time's one-week schedule limit is enforced by chaining schedules; see
+"Long lockdowns on iOS: chained monitor segments" below.
 
 The iPhone saves the chosen policy as `sharedExitPolicy` and generates a
 passage of the chosen length. Ending early on iOS goes through
@@ -105,14 +104,66 @@ Screen Time receives an outward-rounded 15-minute envelope. Exact intended
 times remain in the model; opening/foregrounding Holdfast reconciles
 the exact state. iOS callbacks may be delayed until device use. The setup and
 dashboard explain this approximation, as accepted by the user. A registration
-failure does not apply new lockdown shields. A missing monitor during recovery
-is reported; unmonitored lockdown shields are cleared rather than left forever.
+failure at the start does not apply new lockdown shields (the lockdown is not
+started and the app says why). A missing monitor during recovery is reported
+and re-registered; a lockdown already shielding this device keeps its shields
+(fail closed) until trusted time passes its end. A synced session that was
+never admitted on this device (refused for the store budget) applies nothing.
 The diagnostics report includes exact/padded end, monitor registration, and
 snapshot-shield counts. Sessions created on iOS keep the exit lock chosen at the
 start (an 80-word passage if none was chosen; older local sessions keep their
 80-word passage); imported sessions keep the originating device's exit policy.
 Admission also budgets snapshot/current-target stores against Apple's
 [50 named Managed Settings stores per process](https://developer.apple.com/videos/play/wwdc2022/110336/).
+
+## Long lockdowns on iOS: chained monitor segments
+
+Screen Time refuses a non-repeating schedule longer than about a week
+(`DeviceActivityCenter.MonitoringError.intervalTooLong`). `LockdownMonitorChain`
+(in `Sources/Shared/TimedLockdownSession.swift`) plans how a session is
+monitored, as pure date arithmetic:
+
+- **Up to 7 days:** one schedule covering the 15-minute envelope, exactly as
+  before chaining. Sessions saved by older builds are unchanged.
+- **Longer (30 days, or a longer session synced from another device):** a
+  chain of segments of at most 6 days, a day clear of the limit, from the
+  envelope's start to its end. A 30-day lockdown is 5 segments (6 when its
+  start or end is not on a 15-minute boundary, the last being 15 minutes);
+  8 days is 6 + 2, 13 days 6 + 6 + 1.
+
+Every segment uses the session's one monitor name, so a lockdown holds one of
+the roughly 20 monitor slots however long it runs; the capacity count and the
+diagnostics budget are unchanged.
+
+The shields are not tied to a segment. They are applied when the lockdown
+starts. When a segment ends, the monitor extension (which runs with the app
+closed) re-applies them and registers the next segment, from the wall clock,
+for what trusted time says is left (at least 15 minutes, at most 6 days). Only
+when trusted time has passed the exact end does the extension clear them
+instead. If Screen Time refuses the next segment, nothing is cleared: the
+lockdown stays shielded and the app registers the missing segment the next
+time it is opened or foregrounded (`rebuildMonitoringReport`, which never
+replaces or shortens a registered segment). A broken link can delay the
+release until Holdfast is opened after the end; it can never bring it forward.
+
+Ending early (or a cancellation tombstone arriving by sync) removes the saved
+session and stops its monitor; a late callback for it finds no session and
+registers nothing. Other lockdowns' chains are untouched.
+
+The diagnostics report shows each session's chain ("N segments of up to 6
+days, one monitor" or "single schedule") beside whether its monitor is
+registered.
+
+Not verified without a physical iPhone (the simulator has no Screen Time):
+
+- that Screen Time accepts a 6-day segment and the 7-day-plus-15-minute
+  envelope, and refuses longer ones as documented;
+- that registering the next segment from inside `intervalDidEnd`, under the
+  same activity name, is accepted and fires on time with the app closed;
+- how late `intervalDidEnd` arrives after a segment ends on a locked or idle
+  device, and that the shields hold across that gap (they should: Managed
+  Settings stores persist independently of monitors);
+- a 30-day lockdown started on the Mac and synced over, run to its end.
 
 ## Windows limitation
 
@@ -139,6 +190,10 @@ Before release, on a physical iPhone/iPad with Screen Time authorization:
    expiry on device use. Inspect diagnostics if callbacks are late.
 5. Repeat with denied authorization and exhausted monitor capacity; the app
    must explain failure, not show a newly active lockdown.
+6. Start a 30-day lockdown (and one synced from the Mac). Check diagnostics
+   shows the chain and a registered monitor; after the first 6-day segment
+   ends with the app closed, confirm the shields held and the monitor is
+   registered again.
 
 On Mac, verify the same selected-site/unrelated-site matrix, existing browser
 connections and retry behavior, normal pause restoration after expiry, and
