@@ -185,6 +185,10 @@ export interface RetreatGroup {
   temporaryPolicy?: TemporaryPolicy;
   /** As `Group.temporaryPassageWords`, for this copy. */
   temporaryPassageWords?: number;
+  /** As `Group.suspendedUntil`, for this copy. */
+  suspendedUntil?: string;
+  /** As `Group.accessOpensAt`, for this copy. */
+  accessOpensAt?: string;
   /** As `Group.alsoBlockedBy`, for this copy. */
   alsoBlockedBy?: AlsoBlockedBy[];
 }
@@ -407,6 +411,7 @@ export interface LockdownLock {
 }
 export type Command =
   | { type: "snapshot" }
+  | { type: "dismissError" }
   | { type: "setAppearance"; key: "theme" | "accent"; value: string }
   | { type: "setEnforcement"; revision: string; enabled: boolean }
   | { type: "enforcementAction"; revision: string; id: string }
@@ -715,6 +720,8 @@ export function isSnapshot(value: unknown): value is Snapshot {
               isTemporaryPolicy(r.temporaryPolicy)) &&
             (r.temporaryPassageWords === undefined ||
               integer(r.temporaryPassageWords, 20, 38400)) &&
+            (r.suspendedUntil === undefined || isDate(r.suspendedUntil)) &&
+            (r.accessOpensAt === undefined || isDate(r.accessOpensAt)) &&
             (r.alsoBlockedBy === undefined || isAlsoBlockedBy(r.alsoBlockedBy)),
         ))) &&
     (s.schedule === undefined ||

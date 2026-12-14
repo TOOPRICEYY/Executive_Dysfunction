@@ -12,7 +12,12 @@ final class ShieldConfigurationExtension: ShieldConfigurationDataSource {
         shielding application: Application,
         in category: ActivityCategory
     ) -> ShieldConfiguration {
-        shield(item: .init(application: application.token, category: category.token))
+        // ShieldActionDelegate only receives the category token for category-shielded
+        // items, so only offer temporary access when a category rule is eligible.
+        shield(
+            item: .init(application: application.token, category: category.token),
+            actionItem: .init(category: category.token)
+        )
     }
 
     override func configuration(shielding webDomain: WebDomain) -> ShieldConfiguration {
@@ -23,12 +28,18 @@ final class ShieldConfigurationExtension: ShieldConfigurationDataSource {
         shielding webDomain: WebDomain,
         in category: ActivityCategory
     ) -> ShieldConfiguration {
-        shield(item: .init(webDomain: webDomain.token, category: category.token))
+        shield(
+            item: .init(webDomain: webDomain.token, category: category.token),
+            actionItem: .init(category: category.token)
+        )
     }
 
-    private func shield(item: ShieldTemporaryAccessCoordinator.ShieldedItem) -> ShieldConfiguration {
+    private func shield(
+        item: ShieldTemporaryAccessCoordinator.ShieldedItem,
+        actionItem: ShieldTemporaryAccessCoordinator.ShieldedItem? = nil
+    ) -> ShieldConfiguration {
         let eligibleRuleIDs = ShieldTemporaryAccessCoordinator.eligibleRuleIDs(
-            for: item, rules: ShieldTemporaryAccessCoordinator.loadRules()
+            for: actionItem ?? item, rules: ShieldTemporaryAccessCoordinator.loadRules()
         )
         let pendingRequest = ShieldTemporaryAccessCoordinator.loadPendingRequest(now: Date())
         let requestMatchesShield = pendingRequest.map {

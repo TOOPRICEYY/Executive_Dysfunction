@@ -56,9 +56,11 @@ function accessNotice(action: Command | null, reply: Reply): string | null {
     : copy
       ? {
           accessOpensAt:
-            copy.now.state === "waiting" ? copy.now.changesAt : undefined,
+            copy.accessOpensAt ??
+            (copy.now.state === "waiting" ? copy.now.changesAt : undefined),
           suspendedUntil:
-            copy.now.state === "paused" ? copy.now.changesAt : undefined,
+            copy.suspendedUntil ??
+            (copy.now.state === "paused" ? copy.now.changesAt : undefined),
         }
       : undefined;
   const ends = reply.snapshot.bypasses
@@ -415,9 +417,19 @@ export function App({ connection }: { connection: Adapter | null }) {
             {refresh}
           </div>
         )}
-        {snapshot?.errorMessage && (
+        {snapshot?.errorMessage && snapshot.errorMessage !== error && (
           <div role="alert" className="banner error" data-host-error>
             {snapshot.errorMessage}
+            {(snapshot.platform === "macos" || snapshot.platform === "ios") && (
+              <button
+                type="button"
+                className="banner-button"
+                disabled={busy}
+                onClick={() => void request({ type: "dismissError" })}
+              >
+                Dismiss
+              </button>
+            )}
           </div>
         )}
         {dropped.length > 0 && (

@@ -23,7 +23,9 @@ struct SharedInterfaceScreen: View {
             case .checking:
                 ProgressView("Checking interface…").task { checkBundle() }
             case .loading(let assets), .connected(let assets):
-                HoldfastWebView(assets: assets, onLoadFailure: {
+                HoldfastWebView(assets: assets, onReloading: {
+                    phase = .loading(assets)
+                }, onLoadFailure: {
                     phase = .failed("The interface stopped responding after WebKit tried to reload it.")
                 }) { data in
                     if case .loading = phase { phase = .connected(assets) }

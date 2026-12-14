@@ -189,11 +189,20 @@ final class HoldfastWorkspaceUITests: XCTestCase {
     private func addWorkHoursPresetIfMissing() {
         let row = button("Edit Work hours")
         if row.waitForExistence(timeout: 2) { return }
-        button("Add").tap()
+        // `aria-haspopup="menu"` exposes the Add menu trigger as an AX popup/other
+        // element in iOS WebKit rather than a plain Button.
+        let add = app.webViews.descendants(matching: .any)
+            .matching(NSPredicate(format: "label ==[c] %@", "Add")).firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 5), "The dashboard has no Add menu button")
+        add.tap()
         let preset = app.webViews.descendants(matching: .any)
             .matching(NSPredicate(format: "label ==[c] %@", "Work hours")).firstMatch
         XCTAssertTrue(preset.waitForExistence(timeout: 5), "The add menu offers no Work hours preset")
         preset.tap()
+        let confirm = button("Add it")
+        if confirm.waitForExistence(timeout: 3) {
+            confirm.tap()
+        }
         XCTAssertTrue(row.waitForExistence(timeout: 10), "The Work hours preset was not added")
     }
 

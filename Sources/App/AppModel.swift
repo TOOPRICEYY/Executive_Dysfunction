@@ -74,13 +74,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    @discardableResult
-    func endTimedLockdown(_ session: TimedLockdownSession, passage: String) -> Bool {
-        let result = submitTimedLockdownExit(session, passage: passage)
-        if result == .recorded { errorMessage = LockdownExitResult.pendingMessage }
-        return result == .ended
-    }
-
     func submitTimedLockdownExit(_ session: TimedLockdownSession, passage: String) -> LockdownExitResult {
         guard let saved = SharedConfiguration.loadTimedLockdowns().first(where: { $0.id == session.id }),
               CommitmentPassage.matches(passage, passage: saved.earlyExitPassage) else { return .failed }

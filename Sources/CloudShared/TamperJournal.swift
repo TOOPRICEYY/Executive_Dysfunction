@@ -451,6 +451,14 @@ final class ClockTamperGuard: @unchecked Sendable {
         refresh(wall: Date(), clock: .current(), force: true)
     }
 
+    /// Installs only when no ledger has been configured yet (e.g. inside iOS extensions).
+    func installIfNeeded(defaults: any KeyValueLedger) {
+        lock.lock()
+        let needsInstall = self.defaults == nil
+        lock.unlock()
+        if needsInstall { install(defaults: defaults) }
+    }
+
     /// The earlier of wall time and trusted time: the right clock for timing a
     /// wait, since neither direction of clock change can shorten it.
     func conservativeNow(wall: Date = Date()) -> Date {

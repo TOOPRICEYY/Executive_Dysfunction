@@ -50,6 +50,19 @@ final class DeviceRuleSelectionTests: XCTestCase {
         XCTAssertTrue(selection.enforces(a))
     }
 
+    func testFirstLocalCreationOnFreshDeviceCompletesSetup() {
+        var selection = DeviceRuleSelection()
+        selection.observeLocalCreation(a)
+        XCTAssertTrue(selection.setupComplete)
+        XCTAssertTrue(selection.enforces(a))
+
+        // If synced groups were already observed before local creation, setup remains pending.
+        var withSynced = DeviceRuleSelection()
+        withSynced.observe([a], removable: { _ in true })
+        withSynced.observeLocalCreation(b)
+        XCTAssertFalse(withSynced.setupComplete)
+    }
+
     func testAGroupThatBrieflyDisappearsIsNotReDecided() {
         var selection = DeviceRuleSelection()
         _ = selection.completeSetup(available: [a], included: [a], addsNewGroups: true, removable: { _ in true })

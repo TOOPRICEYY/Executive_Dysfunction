@@ -23,6 +23,11 @@ enum ShieldTemporaryAccessCoordinator {
     private static let allowancesKey = "lockdown.rule-time-allowances.v1"
     private static let pendingRequestKey = "lockdown.pending-temporary-access.v1"
 
+    static func trustedNow() -> Date {
+        ClockTamperGuard.shared.installIfNeeded(defaults: sharedDefaults)
+        return ClockTamperGuard.shared.conservativeNow()
+    }
+
     static func loadRules() -> [BlockingRule] {
         loadRules(defaults: sharedDefaults)
     }
@@ -30,7 +35,7 @@ enum ShieldTemporaryAccessCoordinator {
     static func eligibleRuleIDs(
         forApplication token: ApplicationToken,
         rules: [BlockingRule],
-        at now: Date = Date()
+        at now: Date = trustedNow()
     ) -> [UUID] {
         eligibleRuleIDs(for: .init(application: token), rules: rules, at: now)
     }
@@ -38,7 +43,7 @@ enum ShieldTemporaryAccessCoordinator {
     static func eligibleRuleIDs(
         forWebDomain token: WebDomainToken,
         rules: [BlockingRule],
-        at now: Date = Date()
+        at now: Date = trustedNow()
     ) -> [UUID] {
         eligibleRuleIDs(for: .init(webDomain: token), rules: rules, at: now)
     }
@@ -46,7 +51,7 @@ enum ShieldTemporaryAccessCoordinator {
     static func eligibleRuleIDs(
         forCategory token: ActivityCategoryToken,
         rules: [BlockingRule],
-        at now: Date = Date()
+        at now: Date = trustedNow()
     ) -> [UUID] {
         eligibleRuleIDs(for: .init(category: token), rules: rules, at: now)
     }
@@ -329,7 +334,7 @@ extension ShieldTemporaryAccessCoordinator {
             .filter { $0.startedAt <= now && now < $0.endsAt }
     }
 
-    static func eligibleRuleIDs(for item: ShieldedItem, rules: [BlockingRule], at now: Date = Date()) -> [UUID] {
+    static func eligibleRuleIDs(for item: ShieldedItem, rules: [BlockingRule], at now: Date = trustedNow()) -> [UUID] {
         guard item.application != nil || item.webDomain != nil || item.category != nil else { return [] }
         return eligibleRuleIDs(
             rules: rules, at: now,
@@ -344,7 +349,7 @@ extension ShieldTemporaryAccessCoordinator {
     /// When no store can be seen to hold it (a token Screen Time did not hand
     /// over, or a policy shape not read here), falls back to the enforcing
     /// groups whose selections contain it.
-    static func blockers(for item: ShieldedItem, at now: Date = Date()) -> [ShieldBlockerNaming.Blocker] {
+    static func blockers(for item: ShieldedItem, at now: Date = trustedNow()) -> [ShieldBlockerNaming.Blocker] {
         let defaults = sharedDefaults
         let rules = loadRules(defaults: defaults)
         let lockdowns = activeLockdowns(at: now, defaults: defaults)

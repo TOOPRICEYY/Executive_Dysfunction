@@ -63,8 +63,13 @@ struct DeviceRuleSelection: Codable, Equatable {
     }
 
     /// A group created on this device is always enforced here, whatever the
-    /// default for groups from other devices is.
+    /// default for groups from other devices is. Creating the first group on a
+    /// fresh device with no synced groups also completes setup so the user is
+    /// not immediately asked whether their own group came from other devices.
     mutating func observeLocalCreation(_ id: UUID) {
+        if !setupComplete && known.isEmpty {
+            setupComplete = true
+        }
         known.insert(id)
         excluded.remove(id)
     }

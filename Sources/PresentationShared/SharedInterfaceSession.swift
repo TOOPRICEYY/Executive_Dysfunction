@@ -881,7 +881,11 @@ final class SharedInterfaceSession: ObservableObject {
     }
 
     private func ensure(_ success: Bool) throws {
-        if !success { throw SharedInterfaceError(model.errorMessage ?? "The native policy did not authorize this change.") }
+        if !success {
+            let message = model.errorMessage
+            model.errorMessage = nil
+            throw SharedInterfaceError(message ?? "The native policy did not authorize this change.")
+        }
     }
     func handle(_ data: Data) async throws -> Data {
         guard let c = try JSONSerialization.jsonObject(with: data) as? [String: Any], let type = c["type"] as? String else { throw SharedInterfaceError("Invalid command.") }
@@ -890,6 +894,10 @@ final class SharedInterfaceSession: ObservableObject {
     }
     private func perform(_ type: String, _ c: [String: Any]) async throws -> [String: Any] {
         if type == "snapshot" { return ["snapshot": try snapshot()] }
+        if type == "dismissError" {
+            model.errorMessage = nil
+            return ["snapshot": try snapshot()]
+        }
         if type == "setAppearance" {
             guard let key = c["key"] as? String, let value = c["value"] as? String else { throw SharedInterfaceError("Invalid appearance setting.") }
             if key == "theme", ["light", "dark"].contains(value) {
@@ -1157,7 +1165,7 @@ final class SharedInterfaceSession: ObservableObject {
                 // A refused install only sets the controller's own error. Without
                 // this the button would appear to do nothing.
                 if model.enforcement.isBlockingDisabled, model.enforcement.activationSafetyRequiresRestart {
-                    throw SharedInterfaceError("The web filter is safety locked after a failed start, so it was not turned on. Choose “Reset enforcement without restart” in the web filter controls, or restart this Mac, then try again.")
+                    throw SharedInterfaceError("The web filter is safety locked after a failed start, so it was not turned on. Choose “Reset enforcement without restart” in the status banner above, or restart this Mac, then try again.")
                 }
                 if model.enforcement.isBlockingDisabled, let reason = model.enforcement.deliveryError {
                     throw SharedInterfaceError(reason)
@@ -1231,8 +1239,9 @@ final class SharedInterfaceSession: ObservableObject {
                 }
                 return try issue(title: title, passage: CommitmentPassage.generate(wordCount: policy.passageWordCount), detail: detail, expiresBy: expiresBy) { [weak self] _ in
                     guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
+                    let current = model.retreatUnlockPhase(for: id)
                     guard model.retreatChangePolicy(for: id) == policy,
-                          model.retreatUnlockPhase(for: id) == phase else {
+                          current == phase || (phase.isIdleOrCancelled && current.isIdleOrCancelled) else {
                         throw SharedInterfaceError("The Retreat or its checkpoint changed. Request a new passage.", endsChallenge: true)
                     }
                     if case .confirmationDue = phase { model.confirmRetreatUnlock(id) }

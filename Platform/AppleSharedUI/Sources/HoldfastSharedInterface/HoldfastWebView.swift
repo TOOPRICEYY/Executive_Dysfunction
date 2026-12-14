@@ -10,18 +10,20 @@ import WebKit
 public struct HoldfastWebView {
     let assets: URL
     let preview: Bool
+    let onReloading: (() -> Void)?
     let onLoadFailure: (() -> Void)?
     let handle: (Data) async throws -> Data
 
-    public init(assets: URL, preview: Bool = false, onLoadFailure: (() -> Void)? = nil,
+    public init(assets: URL, preview: Bool = false, onReloading: (() -> Void)? = nil, onLoadFailure: (() -> Void)? = nil,
                 handle: @escaping (Data) async throws -> Data) {
         self.assets = assets.standardizedFileURL
         self.preview = preview
+        self.onReloading = onReloading
         self.onLoadFailure = onLoadFailure
         self.handle = handle
     }
 
-    public func makeCoordinator() -> Coordinator { Coordinator(assets: assets, preview: preview, onLoadFailure: onLoadFailure, handle: handle) }
+    public func makeCoordinator() -> Coordinator { Coordinator(assets: assets, preview: preview, onReloading: onReloading, onLoadFailure: onLoadFailure, handle: handle) }
 
     func makeWebView(coordinator: Coordinator) -> WKWebView {
         let config = WKWebViewConfiguration()
@@ -50,14 +52,16 @@ public struct HoldfastWebView {
     @MainActor
     public final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
         let indexURL: URL
+        let onReloading: (() -> Void)?
         let onLoadFailure: (() -> Void)?
         let handle: (Data) async throws -> Data
         var generation = 0
         private var retried = false
-        init(assets: URL, preview: Bool, onLoadFailure: (() -> Void)?, handle: @escaping (Data) async throws -> Data) {
+        init(assets: URL, preview: Bool, onReloading: (() -> Void)?, onLoadFailure: (() -> Void)?, handle: @escaping (Data) async throws -> Data) {
             var components = URLComponents(url: assets.appendingPathComponent("index.html"), resolvingAgainstBaseURL: false)!
             if preview { components.queryItems = [URLQueryItem(name: "preview", value: "1")] }
             self.indexURL = components.url!
+            self.onReloading = onReloading
             self.onLoadFailure = onLoadFailure
             self.handle = handle
         }
@@ -70,6 +74,7 @@ public struct HoldfastWebView {
                   body["version"] as? Int == 1, let id = body["id"] as? String, UUID(uuidString: id) != nil,
                   let command = body["command"] as? [String: Any],
                   let data = try? JSONSerialization.data(withJSONObject: command), data.count <= 524_288 else { return }
+            retried = false
             let epoch = generation
             Task { @MainActor [weak self, weak view] in
                 guard let self, let view else { return }
@@ -106,7 +111,12 @@ public struct HoldfastWebView {
                 return
             }
             retried = true
+            onReloading?()
             webView.loadFileURL(indexURL, allowingReadAccessTo: indexURL.deletingLastPathComponent())
+        }
+
+        public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            if trusted(webView.url) { retried = false }
         }
 
         public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

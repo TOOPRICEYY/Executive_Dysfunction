@@ -321,6 +321,7 @@ final class MacAppModel: ObservableObject {
             store.synchronize()
             apply(try store.load())
             syncStatus = "Synced"
+            errorMessage = nil
             publishDesktopPolicy()
         } catch {
             syncStatus = "Sync failed"
@@ -417,6 +418,10 @@ final class MacAppModel: ObservableObject {
             if isNew { DeviceRuleSelectionStore.save(deviceRules, to: MacLockLedger.shared) }
             syncStatus = "Blocking Group saved"
             return true
+        } catch let error as SharedInterfaceError {
+            syncStatus = "Conflict — reload required"
+            errorMessage = error.localizedDescription
+            return false
         } catch {
             syncStatus = "Sync failed"
             errorMessage = error.localizedDescription
@@ -809,6 +814,10 @@ final class MacAppModel: ObservableObject {
             refreshRetreatLockdowns(now: now)
             syncStatus = "Retreat ended through change policy"
             return true
+        } catch let error as SharedInterfaceError {
+            syncStatus = "Conflict — reload required"
+            errorMessage = error.localizedDescription
+            return false
         } catch {
             syncStatus = "Sync failed"
             errorMessage = error.localizedDescription
@@ -833,6 +842,10 @@ final class MacAppModel: ObservableObject {
             apply(document)
             syncStatus = "Retreat recreated as draft"
             return publishDesktopPolicy()
+        } catch let error as SharedInterfaceError {
+            syncStatus = "Conflict — reload required"
+            errorMessage = error.localizedDescription
+            return false
         } catch {
             syncStatus = "Sync failed"
             errorMessage = error.localizedDescription
@@ -1817,13 +1830,6 @@ final class MacAppModel: ObservableObject {
     /// the filter independently refuses to shorten a session unless the policy
     /// carries a signed, session-specific authorization — so a policy published without
     /// this call does not end anything.
-    @discardableResult
-    func endLockdownSession(id: UUID, passage: String) -> Bool {
-        let result = submitLockdownExit(id: id, passage: passage)
-        if result == .recorded { errorMessage = LockdownExitResult.pendingMessage }
-        return result == .ended
-    }
-
     func submitLockdownExit(id: UUID, passage: String) -> LockdownExitResult {
         guard let index = lockdownSessions.firstIndex(where: { $0.id == id }) else { return .failed }
         let session = lockdownSessions[index]
