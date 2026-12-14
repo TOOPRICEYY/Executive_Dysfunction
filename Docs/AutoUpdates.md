@@ -24,7 +24,7 @@ analysis ends with the risks that remain, stated plainly.
 | Elevated signature check (Monocypher `4.0.2` Ed25519, SHA-256 pinned) | `Platform/Windows/tools/HoldfastUpdateVerify.cpp` |
 | Windows update zip | `Platform/Windows/scripts/New-UpdatePackage.ps1` |
 | Windows appcast and upload (runs on the Mac) | `Scripts/publish-windows-update.zsh` |
-| Update hosting repository (public) | `TOOPRICEYY/holdfast-updates`; `HOLDFAST_UPDATE_REPO` in both publish scripts |
+| Update hosting repository (public) | `TOOPRICEYY/Executive_Dysfunction`; `HOLDFAST_UPDATE_REPO` in both publish scripts |
 
 `Holdfast.xcodeproj` is committed and generated from `project.yml`. The
 Sparkle changes were made in both places by hand, mirroring XcodeGen's output,
@@ -38,18 +38,26 @@ too. Its pinned revision for `2.10.1` should be
 ## Hosting and feed URLs
 
 Sparkle and WinSparkle send no credentials, so the feeds and packages must be
-publicly readable. The source repository is meant to stay private, so updates
-are hosted on GitHub Releases in a **separate public repository**,
-`TOOPRICEYY/holdfast-updates`. It holds only releases: no source, no keys.
+publicly readable. They are hosted on GitHub Releases of the public source
+repository itself, `TOOPRICEYY/Executive_Dysfunction`. Release assets carry
+only signed packages and feeds, never keys.
 
 - **Feeds** live on one fixed release tagged `update-feed`:
-  - Mac: `https://github.com/TOOPRICEYY/holdfast-updates/releases/download/update-feed/appcast-mac.xml`
-  - Windows: `https://github.com/TOOPRICEYY/holdfast-updates/releases/download/update-feed/appcast-windows.xml`
+  - Mac: `https://github.com/TOOPRICEYY/Executive_Dysfunction/releases/download/update-feed/appcast-mac.xml`
+  - Windows: `https://github.com/TOOPRICEYY/Executive_Dysfunction/releases/download/update-feed/appcast-windows.xml`
 - **Packages** live on one release per build: `mac-<version>-<build>` and
   `windows-<version>-<build>`.
 
 A fixed tag is used instead of `releases/latest/download/...` because "latest"
-would jump between the Mac and Windows releases.
+would jump between the Mac and Windows releases. Both scripts create every
+release with `--latest=false`, so the repository page never shows an update
+package or the feed as its "latest release".
+
+**CI.** `.github/workflows/ci.yml` runs only on pushes to `main`, on pull
+requests and on manual dispatch. Creating a release, and the tag `gh release
+create` makes for it (on the default branch's head), matches none of those, so
+publishing never starts a workflow run. If a `release:` or tag trigger is ever
+added to CI, make sure it cannot publish or modify releases.
 
 Each platform has **one** compiled-in feed value. Change it there and nowhere
 else:
@@ -60,7 +68,7 @@ else:
   (a CMake cache value).
 
 Both publish scripts take the hosting repository from one variable,
-`HOLDFAST_UPDATE_REPO` (default `TOOPRICEYY/holdfast-updates`), and the feed
+`HOLDFAST_UPDATE_REPO` (default `TOOPRICEYY/Executive_Dysfunction`), and the feed
 tag from `HOLDFAST_UPDATE_FEED_TAG` (default `update-feed`). They upload to
 that repository and write download URLs pointing into it. Each script refuses
 to publish unless the build it is given reads its feed from
@@ -75,16 +83,14 @@ Changing a feed URL only affects builds made after the change. Installed
 copies keep polling the old URL, so keep the old one serving until everyone
 has updated.
 
-### One-time setup of the hosting repository
+### Hosting rules
 
-1. Create `TOOPRICEYY/holdfast-updates` as a **public** repository, **with an
-   initial commit** (for example a README that says installed copies of
-   Holdfast read their updates from its releases). GitHub cannot create a
-   release in an empty repository, because a release needs a tag on a commit.
-2. Don't put source code or keys in it. The scripts only create releases and
-   upload assets.
-3. Don't delete the `update-feed` release or its two assets. Installed apps
-   poll them daily.
+1. The repository must stay **public**. Sparkle and WinSparkle cannot
+   authenticate.
+2. Don't delete the `update-feed` release, its tag or its two assets.
+   Installed apps poll them daily.
+3. Don't reuse the tag names `update-feed`, `mac-<version>-<build>` or
+   `windows-<version>-<build>` for anything else.
 
 ### What publishing needs on the release Mac
 
@@ -103,7 +109,7 @@ has updated.
   `base64`, `awk`. Without `--upload`, that is all a dry run needs.
 - **For `--upload` only: the GitHub CLI** (`brew install gh`), signed in with
   `gh auth login` (or `GH_TOKEN` set) as an account that can write to
-  `TOOPRICEYY/holdfast-updates`. A classic token needs the `public_repo` (or
+  `TOOPRICEYY/Executive_Dysfunction`. A classic token needs the `public_repo` (or
   `repo`) scope. A fine-grained token needs **Contents: read and write** on that
   one repository. The git SSH key used for `origin` does not authenticate `gh`.
   The scripts call `gh release view`, `gh release create` and
@@ -202,7 +208,7 @@ Until the key is set:
    - verifies the feed signature;
    - checks that the app's `SUFeedURL` is the feed on `HOLDFAST_UPDATE_REPO`;
    - with `--upload` (gh CLI), creates release `mac-<v>-<b>` in
-     `TOOPRICEYY/holdfast-updates` with the zip **first**, then replaces
+     `TOOPRICEYY/Executive_Dysfunction` with the zip **first**, then replaces
      `appcast-mac.xml` on `update-feed`.
 4. If the release changed `BlockPageServer`, also tell yourself in the release
    notes to run `sudo /bin/bash Scripts/update-block-page-helper.sh`. Sparkle
@@ -256,7 +262,7 @@ Until the key is set:
      (`sparkle:os="windows-arm64"`/`"windows-x64"`) and checks it with
      `xmllint`;
    - with `--upload`, puts the `.hfupdate` files on `windows-<v>-<b>` in
-     `TOOPRICEYY/holdfast-updates` first, then the feed on `update-feed`.
+     `TOOPRICEYY/Executive_Dysfunction` first, then the feed on `update-feed`.
      Repeating the run is safe.
 
    WinSparkle also ships `winsparkle-tool.exe`, which can sign on Windows. It
@@ -531,7 +537,7 @@ an older signed copy can be installed manually. Since build 123:
    shipping a weakened build to their own machines more convenient, but no
    cheaper in principle than path 7 in `MacAdministratorHardening.md` (rebuild
    from source). An update still has to pass notarization, and it shows up in
-   the public release history of `holdfast-updates`. To raise the cost, keep the exported private key
+   the public release history of `Executive_Dysfunction`. To raise the cost, keep the exported private key
    with someone else and remove it from the release Mac's Keychain between
    releases.
 3. **Every update relaunch costs one short web-filter gap** on the Mac, and one
@@ -540,7 +546,7 @@ an older signed copy can be installed manually. Since build 123:
 4. **The block page helper is not updated by Sparkle.** It keeps running the old
    build until `update-block-page-helper.sh` is run. That never weakens
    enforcement, but versions can drift apart.
-5. **Hosting.** If `holdfast-updates` is made private or deleted, or its
+5. **Hosting.** If `Executive_Dysfunction` is made private or deleted, or its
    `update-feed` release is deleted, updates silently stop. Locks are
    unaffected. Anyone with write access to that repository can replace the
    feeds, but not sign them: the Mac feed and every package must carry the

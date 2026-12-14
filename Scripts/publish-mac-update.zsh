@@ -15,16 +15,18 @@
 #    update repository (gh CLI, signed in with write access to it). Without it,
 #    prints the files to upload by hand.
 #
-# Updates are hosted in a separate public repository, because Sparkle sends no
-# credentials and the source repository is private. HOLDFAST_UPDATE_REPO names
-# it (default TOOPRICEYY/holdfast-updates); the app's compiled-in SUFeedURL must
-# point at that repository's feed release, or the script refuses to publish.
+# Updates are hosted on GitHub Releases of the public source repository,
+# because Sparkle sends no credentials. HOLDFAST_UPDATE_REPO names it (default
+# TOOPRICEYY/Executive_Dysfunction); the app's compiled-in SUFeedURL must point
+# at that repository's feed release, or the script refuses to publish. No
+# release is marked "latest", and creating releases (and their tags) does not
+# match the CI workflow's triggers (pushes to main, pull requests).
 #
 # Docs/AutoUpdates.md describes the whole release flow.
 set -euo pipefail
 
 ROOT="${0:A:h:h}"
-REPO="${HOLDFAST_UPDATE_REPO:-TOOPRICEYY/holdfast-updates}"
+REPO="${HOLDFAST_UPDATE_REPO:-TOOPRICEYY/Executive_Dysfunction}"
 FEED_TAG="${HOLDFAST_UPDATE_FEED_TAG:-update-feed}"
 FEED_DIR="${HOLDFAST_MAC_FEED_DIR:-$ROOT/build/update-feed/mac}"
 DERIVED="${HOLDFAST_DERIVED_DATA:-$ROOT/build/mac-release/DerivedData}"
@@ -161,7 +163,7 @@ print "==> Uploading ${ZIP:t} to $RELEASE_TAG"
 if gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
   gh release upload "$RELEASE_TAG" "$ZIP" -R "$REPO" --clobber
 else
-  gh release create "$RELEASE_TAG" "$ZIP" -R "$REPO" --title "Holdfast for Mac $VERSION ($BUILD)" \
+  gh release create "$RELEASE_TAG" "$ZIP" -R "$REPO" --title "Holdfast for Mac $VERSION ($BUILD)" --latest=false \
     --notes "Developer ID signed and notarized. Installed copies update through Sparkle."
 fi
 print "==> Publishing $FEED_NAME to $FEED_TAG"

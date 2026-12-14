@@ -14,16 +14,18 @@
 # (e.g. --upload after a dry run, or after a failed upload); a different zip
 # under an existing build number, or an older build, is refused.
 #
-# Updates are hosted in a separate public repository, because WinSparkle sends
-# no credentials and the source repository is private. HOLDFAST_UPDATE_REPO
-# names it (default TOOPRICEYY/holdfast-updates). --upload needs the gh CLI,
+# Updates are hosted on GitHub Releases of the public source repository,
+# because WinSparkle sends no credentials. HOLDFAST_UPDATE_REPO names it
+# (default TOOPRICEYY/Executive_Dysfunction). No release is marked "latest",
+# and creating releases (and their tags) does not match the CI workflow's
+# triggers (pushes to main, pull requests). --upload needs the gh CLI,
 # signed in with write access to it. HoldfastUI.exe must embed this
 # repository's feed URL, or the script refuses to publish.
 # Docs/AutoUpdates.md describes the whole flow.
 set -euo pipefail
 
 ROOT="${0:A:h:h}"
-REPO="${HOLDFAST_UPDATE_REPO:-TOOPRICEYY/holdfast-updates}"
+REPO="${HOLDFAST_UPDATE_REPO:-TOOPRICEYY/Executive_Dysfunction}"
 FEED_TAG="${HOLDFAST_UPDATE_FEED_TAG:-update-feed}"
 # Must equal HOLDFAST_UPDATE_FEED_URL in Platform/Windows/ui/CMakeLists.txt;
 # checked below against the URL compiled into HoldfastUI.exe.
@@ -209,7 +211,7 @@ command -v gh >/dev/null || die "--upload needs the gh CLI"
 if gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
   gh release upload "$RELEASE_TAG" "${UPDATES[@]}" -R "$REPO" --clobber
 else
-  gh release create "$RELEASE_TAG" "${UPDATES[@]}" -R "$REPO" --title "Holdfast for Windows $VERSION ($BUILD)" \
+  gh release create "$RELEASE_TAG" "${UPDATES[@]}" -R "$REPO" --title "Holdfast for Windows $VERSION ($BUILD)" --latest=false \
     --notes "EdDSA-signed update packages. Installed copies update through WinSparkle."
 fi
 if ! gh release view "$FEED_TAG" -R "$REPO" >/dev/null 2>&1; then

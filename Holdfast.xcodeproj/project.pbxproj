@@ -2143,7 +2143,7 @@
 				CODE_SIGN_ENTITLEMENTS = Config/Mac.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				HOLDFAST_SPARKLE_FEED_URL = "https://github.com/TOOPRICEYY/holdfast-updates/releases/download/update-feed/appcast-mac.xml";
+				HOLDFAST_SPARKLE_FEED_URL = "https://github.com/TOOPRICEYY/Executive_Dysfunction/releases/download/update-feed/appcast-mac.xml";
 				HOLDFAST_SPARKLE_PUBLIC_ED_KEY = HOLDFAST_SPARKLE_PUBLIC_KEY_NOT_SET;
 				INFOPLIST_FILE = "Config/Mac-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "Holdfast Preferences";
@@ -2285,7 +2285,7 @@
 				CODE_SIGN_ENTITLEMENTS = Config/MacDevelopment.entitlements;
 				COMBINE_HIDPI_IMAGES = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				HOLDFAST_SPARKLE_FEED_URL = "https://github.com/TOOPRICEYY/holdfast-updates/releases/download/update-feed/appcast-mac.xml";
+				HOLDFAST_SPARKLE_FEED_URL = "https://github.com/TOOPRICEYY/Executive_Dysfunction/releases/download/update-feed/appcast-mac.xml";
 				HOLDFAST_SPARKLE_PUBLIC_ED_KEY = HOLDFAST_SPARKLE_PUBLIC_KEY_NOT_SET;
 				INFOPLIST_FILE = "Config/Mac-Info.plist";
 				INFOPLIST_KEY_CFBundleDisplayName = "Holdfast Preferences";
