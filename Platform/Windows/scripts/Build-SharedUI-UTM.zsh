@@ -15,7 +15,7 @@ guest="C:\\HoldfastUIBuild\\$(/bin/date -u +%Y%m%dT%H%M%SZ)-$$"
 if [[ ! -f "$root/SharedUI/dist/app.js" ]]; then
   print -u2 'Build the single SharedUI bundle first (npm ci && npm run build).'; exit 1
 fi
-(cd "$root" && /usr/bin/zip -qr "$staging/source.zip" SharedUI/dist \
+(cd "$root" && /usr/bin/zip -qr "$staging/source.zip" SharedUI/dist Config/SparklePublicEDKey.txt \
   Platform/Windows/CMakeLists.txt Platform/Windows/README.md Platform/Windows/core \
   Platform/Windows/include Platform/Windows/service Platform/Windows/tools \
   Platform/Windows/tests Platform/Windows/scripts Platform/Windows/assets Platform/Windows/ui)
