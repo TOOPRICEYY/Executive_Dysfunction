@@ -34,7 +34,7 @@ Windows locking reference: [Microsoft ExAcquirePushLockExclusive requirements](h
 - iOS unit suite: 140 passed; 10 TimeWindow tests and 28 Lockdown tests passed afterward, including two added DST cases and an allowance callback regression for DeviceActivity's whole-second boundary precision and a newer extension of the same pause.
 - iOS UI suite: all 8 tests passed. Captured tabs, editors, rejection feedback,
   scrolling, schedule painting, and diagnostics. The changed painter receives a
-  further focused screenshot check, which passed. [Before](Audit-2026-09-04/allowance-before.png) / [after](Audit-2026-09-04/allowance-after.png): all seven columns fit, headers align, the title is complete, and control text is darker.
+  further focused screenshot check, which passed. The before/after screenshots (since removed from the repository; in git history under `Docs/Audit-2026-09-04/`, last present at commit `98c5ec6`) showed all seven columns fit, headers align, the title is complete, and control text is darker.
 - `git diff --check` and deployment-script syntax check passed.
 - Signed Debug build 76 built successfully and was installed at `/Applications/Holdfast.app`. Both the source bundle and installed bundle passed `codesign --verify --deep --strict`. No app relaunch or live filter enable/disable was performed.
 

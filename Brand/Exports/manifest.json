@@ -2,7 +2,10 @@
   "brand": "Holdfast",
   "identityFamily": "Escaping Path Labyrinth",
   "source": {
-    "path": "../Concepts/labyrinth-blue-escape-final.png",
+    "path": null,
+    "historicalPath": "Brand/Concepts/labyrinth-blue-escape-final.png",
+    "tracked": false,
+    "retainedIn": "git history; last present at commit 98c5ec6",
     "pixelSize": 1254,
     "sha256": "03e9ab021bab0844ab829db1353f1e7217d037ae1a1c727f1c285a410ec411d8"
   },
@@ -13,9 +16,17 @@
     "alpha": false,
     "sha256": "1d58ac227359eab2be4f4c854427d628e9f5d6aa224e33b36b5a56b680e63cf7"
   },
+  "standardExports": {
+    "pattern": "Holdfast-Icon-{size}.png",
+    "pixelSizes": [16, 32, 64, 128, 256, 512]
+  },
   "adaptiveVariants": {
-    "directory": "Variants",
+    "platforms": ["iOS"],
     "generator": "../../Scripts/generate-holdfast-icon-variants.mjs",
+    "source": "Holdfast-AppIcon-1024.png",
+    "output": "../../Sources/App/Assets.xcassets/HoldfastIcon{Theme}{Highlight}.appiconset",
+    "primaryIconVariant": "HoldfastIconLightThemeDefault",
+    "trackedInBrand": false,
     "themes": ["Light", "Dark"],
     "highlights": [
       "ThemeDefault",
@@ -49,11 +60,15 @@
   "deployments": {
     "iOS": {
       "assetCatalog": "../../Sources/App/Assets.xcassets/AppIcon.appiconset",
-      "pixelSizes": [20, 29, 40, 58, 60, 76, 80, 87, 120, 152, 167, 180, 1024]
+      "pixelSizes": [20, 29, 40, 58, 60, 76, 80, 87, 120, 152, 167, 180, 1024],
+      "primaryIconSource": "adaptiveVariants.primaryIconVariant",
+      "alternateIcons": 13
     },
     "macOS": {
       "assetCatalog": "../../Sources/MacApp/Assets.xcassets/AppIcon.appiconset",
-      "pixelSizes": [16, 32, 64, 128, 256, 512, 1024]
+      "pixelSizes": [16, 32, 64, 128, 256, 512, 1024],
+      "primaryIconSource": "master",
+      "dynamicIcon": false
     },
     "Windows": {
       "icon": "../../Platform/Windows/assets/Holdfast.ico",

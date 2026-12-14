@@ -52,8 +52,9 @@ are suppressed for those groups. Session snapshots persist in the signed policy.
 Unauthorised updates cannot remove selected IDs or postpone a running session.
 Failed publication rolls back the UI's start/end mutation.
 
-Expiry uses the exact date in the provider's runtime decisions. The calendar,
-dashboard group rows, and group editor show the override and deadline. Web
+Expiry uses the exact date in the provider's runtime decisions. The dashboard's
+schedule lanes and group rows show the override and deadline (**Locked down ·
+until [time]**), and the group offers no temporary access while it lasts. Web
 enforcement must still be enabled and healthy; creating a session does not
 silently clear a safety latch or grant extension permission.
 
@@ -71,7 +72,7 @@ Overlapping sessions use different store names. Rebuilds preserve registered
 session monitors and reserve their capacity before normal schedules.
 
 Screen Time receives an outward-rounded 15-minute envelope. Exact intended
-times remain in the model/calendar; opening/foregrounding Holdfast reconciles
+times remain in the model; opening/foregrounding Holdfast reconciles
 the exact state. iOS callbacks may be delayed until device use. The setup and
 dashboard explain this approximation, as accepted by the user. A registration
 failure does not apply new lockdown shields. A missing monitor during recovery
@@ -94,8 +95,7 @@ Windows lockdown support is made by this change.
 ## Verification and manual checks
 
 Automated tests cover paused/disabled/unscheduled rules, target preservation,
-overlap/expiry, carry-forward protection, calendar clipping/merging across
-midnight, iOS snapshot encoding, monitor identity, coarse timing and UI entry.
+overlap/expiry, carry-forward protection, iOS snapshot encoding, monitor identity, coarse timing and UI entry.
 
 Before release, on a physical iPhone/iPad with Screen Time authorization:
 
@@ -111,7 +111,7 @@ Before release, on a physical iPhone/iPad with Screen Time authorization:
 
 On Mac, verify the same selected-site/unrelated-site matrix, existing browser
 connections and retry behavior, normal pause restoration after expiry, and
-status/calendar details. No live enforcement was toggled by automated tests.
+status and schedule-lane details. No live enforcement was toggled by automated tests.
 
 For cross-device release verification (physical devices, still required):
 

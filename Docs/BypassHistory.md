@@ -1,10 +1,16 @@
 # Bypass history and intention
 
-The Status/Dashboard panel counts successful temporary-access grants per Blocking Group. Extending an existing pause counts as another grant. It does not count blocked visits, edit unlocks, failed requests, or measured browsing time.
+The dashboard's **Bypasses** panel counts successful temporary-access grants per Blocking Group over the last 7, 30, or 90 days. Extending an existing pause counts as another grant. It does not count blocked visits, edit unlocks, failed requests, or measured browsing time.
 
-Each request offers **Conscious intervention** and **e-dulgance**. Neither is preselected. These are reflection labels only: they never change passage requirements, backoff, duration limits, or lockdown precedence. Old records without a label appear as **Unspecified**.
+## Reasons and reflections
 
-Click a group or “View all bypasses & configure…” to open the detailed view (a separate window on macOS, a sheet on iOS). Filter by calendar period/custom dates, group, app/block-page source, or intention. Sort groups by count, recency, or name; optionally hide zero-count groups. Preferences persist locally. Authorized minutes are not usage measurements and may overlap.
+In the app's temporary-access dialog, **Why now?** offers **I planned this** (stored as `consciousIntervention`) and **I'm giving in** (`eDulgance`). Neither is preselected. The dialog also asks what the time is for and when the person will stop. The answer must be at least four words and is stored up to 280 characters. The host enforces this again on submission (`ReflectionPrompt.swift`). The Mac block page asks for the same two reasons under their original labels, **Conscious intervention** and **e-dulgance**, but does not ask for a reflection.
+
+Reasons and reflections are for reflection only. They never change passage requirements, backoff, duration limits, or lockdown precedence. Records without a reason, including those from before reasons existed, appear as **Reason not recorded**.
+
+## Viewing history
+
+Click a group in the Bypasses panel, or **Bypass history** under it, to open the history dialog for that group (or all groups), starting at the panel's period. On a host without Retreats, the **History** page shows the same list inline. Filter by Blocking Group and by the last 7, 30, 90, or 365 days. Entries appear newest first, with their time span, reason, and reflection. Filters reset each time the dialog opens. Authorized minutes are not usage measurements and may overlap.
 
 ## Recording and coverage
 
@@ -26,6 +32,8 @@ sudo /bin/bash Scripts/update-block-page-helper.sh
 Reload an old block page before submitting a request: the new helper requires the intention field. Updating or restarting live enforcement is separate from the unit/simulator test workflow.
 
 ## Verification — build 92
+
+This records the build 92 checks of the native SwiftUI history views, which the shared interface has since replaced. The recording, retention, and import behavior above is unchanged.
 
 - macOS: 475 hostless tests passed, including history retention/deduplication, malformed optional metadata, browser-journal persistence, and light/dark layout captures. Full app, helper, and provider built.
 - iOS: 182 unit tests passed. The simulator UI test opens history, selects both intentions, verifies the selected value, and verifies persistence after closing/reopening the view.

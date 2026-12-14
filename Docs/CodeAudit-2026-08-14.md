@@ -66,6 +66,8 @@ enabled, disabled, restarted, or upgraded during automated verification.
 
 ## Files changed by this audit
 
+Historical list. The calendar-layout and timeline files and the Mac group editor were later removed (commit `7bad274`) once the shared interface replaced the native views.
+
 - `Sources/CloudShared/CloudPreferences.swift`
 - `Sources/CloudShared/BlockStatusCalendarLayout.swift`
 - `Sources/Shared/ActivityMonitorCapacityPlan.swift`
