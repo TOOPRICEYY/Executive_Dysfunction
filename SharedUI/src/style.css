@@ -205,14 +205,6 @@
     height: 44px;
     overflow: hidden;
   }
-  /* A menulist is as wide as its longest option on WebKitGTK (CI's phone
-     WebKit), and a fieldset cannot shrink below its content there, so one
-     long option ("Everything except the apps and websites below") made the
-     whole group editor scroll sideways at 390px. Taking the select's own
-     width out of the editor's layout lets it follow its column instead. */
-  .editor select {
-    contain: inline-size;
-  }
   input[type="checkbox"],
   input[type="radio"] {
     width: 18px;
