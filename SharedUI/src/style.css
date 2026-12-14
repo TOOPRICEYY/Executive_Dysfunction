@@ -1,4 +1,4 @@
-@layer base, components, responsive, parity;
+@layer base, components, parity, responsive;
 @layer base {
   :root {
     color-scheme: light;
@@ -129,6 +129,11 @@
   textarea {
     resize: vertical;
   }
+  /* WebKit lays a select's text out past its own box (7px on a 390px
+     phone), which made every dialog holding one scroll sideways. */
+  select {
+    overflow: hidden;
+  }
   h1,
   h2,
   h3,
@@ -247,12 +252,6 @@
     font:
       700 10px ui-monospace,
       monospace;
-  }
-  .app-toolbar button {
-    text-transform: uppercase;
-    font-size: 11px;
-    min-height: 28px;
-    padding: 5px 10px;
   }
   .theme-switch {
     padding: 0 20px 20px;
@@ -416,58 +415,8 @@
     background: var(--accent);
     color: black;
   }
-  .lane-axis,
-  .schedule-lane {
-    display: grid;
-    grid-template-columns: 170px minmax(0, 1fr);
-    gap: 12px;
-  }
-  .lane-axis > div {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    font-size: 10px;
-    color: var(--muted);
-    margin-bottom: 8px;
-  }
-  .schedule-lane {
-    width: 100%;
-    text-align: left;
-    border: 0;
-    border-top: 1px solid var(--line);
-    align-items: center;
-    padding: 10px 0;
-    background: transparent;
-  }
   .lane-name {
     min-width: 0;
-  }
-  .lane-name strong {
-    display: block;
-    font-size: 12px;
-    overflow-wrap: anywhere;
-  }
-  .lane-name small {
-    font-size: 10px;
-    margin-top: 3px;
-  }
-  .lane-track {
-    position: relative;
-    height: 24px;
-    background: var(--soft);
-    overflow: hidden;
-  }
-  .lane-window {
-    position: absolute;
-    top: 0;
-    height: 100%;
-    background: var(--accent);
-  }
-  .lane-now {
-    position: absolute;
-    height: 100%;
-    width: 2px;
-    top: 0;
-    background: var(--ink);
   }
   .period-control select {
     min-height: 32px;
@@ -589,6 +538,15 @@
     border-top: 1px solid var(--line);
     flex-wrap: wrap;
   }
+  .history-page {
+    display: grid;
+    gap: 16px;
+  }
+  .bypass-reflection {
+    margin-top: 4px;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
   .list-row p {
     font-size: 13px;
   }
@@ -662,6 +620,35 @@
   .dialog-heading h2 {
     font-size: 20px;
   }
+  .dialog-top {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+  }
+  .dialog-top > .dialog-heading {
+    position: static;
+  }
+  .dialog-notice {
+    padding: 12px 28px;
+    border-bottom: 1px solid var(--line);
+    background: var(--soft);
+    font-weight: 600;
+  }
+  .device-rules {
+    display: grid;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .device-rules li {
+    display: grid;
+    gap: 2px;
+  }
+  .device-rules small {
+    padding-left: 32px;
+    color: var(--muted);
+  }
   .dialog-content {
     padding: 28px;
     display: grid;
@@ -727,6 +714,14 @@
 }
 /* Parity with the native SwiftUI dashboard/editor (MacWorkspaceViews, IOSWorkspaceViews,
    ScheduleLanesView, PresetStartGrid, MacEditorLockCard). */
+@layer components {
+  /* Below parity on purpose: parity's sized buttons keep their sizes. */
+  @media (max-width: 500px) {
+    button {
+      min-height: 44px;
+    }
+  }
+}
 @layer parity {
   button.link,
   summary.link {
@@ -1523,6 +1518,10 @@
     -webkit-touch-callout: none;
     max-width: 640px;
   }
+  .painter-grid.is-disabled .cell {
+    cursor: not-allowed;
+    opacity: 0.6;
+  }
   .painter-grid > [role="row"] {
     display: contents;
   }
@@ -1842,8 +1841,10 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      min-height: 44px;
-      padding: max(0px, env(safe-area-inset-top)) 12px 0;
+      /* A full 44px bar below the status bar or Dynamic Island. */
+      min-height: calc(44px + env(safe-area-inset-top));
+      padding: env(safe-area-inset-top) max(12px, env(safe-area-inset-right))
+        0 max(12px, env(safe-area-inset-left));
       background: var(--bg);
       border-bottom: 1px solid var(--line);
     }
@@ -1857,7 +1858,11 @@
     }
     .plus-menu {
       position: absolute;
-      right: 8px;
+      top: env(safe-area-inset-top);
+      right: max(8px, env(safe-area-inset-right));
+      display: flex;
+      align-items: center;
+      height: 44px;
     }
     .plus-menu > button {
       min-height: 44px;
@@ -2006,7 +2011,9 @@
     }
     .compact .tab-bar nav {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      /* One column per tab, however many this host has. */
+      grid-auto-flow: column;
+      grid-auto-columns: minmax(0, 1fr);
       overflow: visible;
       gap: 0;
     }
@@ -2048,9 +2055,12 @@
   }
 }
 
+/* Last layer: these win over parity. Every rule here is either scoped to the
+   wide (non-compact) shell or sets something parity leaves alone, so the phone
+   layout parity draws is never undone by a width rule. */
 @layer responsive {
   @media (max-width: 900px) {
-    .app-shell {
+    .app-shell:not(.compact) {
       grid-template-columns: 1fr;
       display: block;
       height: auto;
@@ -2058,65 +2068,49 @@
     }
     .app-toolbar {
       flex-wrap: wrap;
-      padding: 10px 16px;
       gap: 8px;
     }
-    .app-toolbar .actions {
-      margin-left: auto;
-    }
-    .dashboard-columns {
+    .app-shell:not(.compact) .dashboard-columns:not(.single) {
       grid-template-columns: 1fr;
-      margin-top: 24px;
     }
     .theme-switch {
       display: none;
     }
     .sidebar {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 14px 0;
       height: auto;
       padding: 18px 24px 0;
       border-right: 0;
       border-bottom: 1px solid var(--line);
       position: static;
-      gap: 18px;
     }
-    .wordmark {
+    .sidebar > .wordmark {
+      grid-column: 1/-1;
       padding: 0;
       font-size: 25px;
       margin: 0;
       border: 0;
     }
-    nav {
+    .sidebar nav {
       display: flex;
       overflow-x: auto;
       gap: 6px;
     }
-    nav button {
+    .sidebar nav button {
+      flex-shrink: 0;
+      height: 44px;
+      padding: 0 12px;
+      gap: 8px;
       white-space: nowrap;
       font-size: 13px;
     }
-    nav button[aria-current] {
+    .sidebar nav button[aria-current] {
       border: 1px solid transparent;
     }
-    nav button {
-      flex-shrink: 0;
-      padding: 0 12px;
-      height: 44px;
-      gap: 8px;
-    }
-    nav button svg {
+    .sidebar nav button svg {
       width: 16px;
-    }
-    .sidebar nav[aria-label="Preferences"] {
-      border: 0;
-      margin-top: -18px;
-    }
-    .sidebar {
-      display: grid;
-      grid-template-columns: 1fr auto;
-      gap: 14px 0;
-    }
-    .sidebar > .wordmark {
-      grid-column: 1/-1;
     }
     .sidebar nav[aria-label="Main navigation"] {
       grid-column: 1;
@@ -2124,101 +2118,64 @@
     .sidebar nav[aria-label="Preferences"] {
       grid-column: 2;
       margin: 0;
+      border: 0;
     }
-    main {
+    .app-shell:not(.compact) main {
       padding: 28px 24px;
       overflow: visible;
     }
-    .page-heading {
+    .app-shell:not(.compact) .page-heading {
       margin-bottom: 24px;
     }
   }
   @media (max-width: 500px) {
-    h1 {
-      font-size: 28px;
-    }
-    button {
-      min-height: 44px;
-    }
-    .app-toolbar > span {
-      font-size: 9px;
-    }
-    .sidebar {
-      padding-inline: 12px;
-    }
-    nav button {
-      font-size: 10px;
-      padding-inline: 6px;
-      gap: 4px;
-    }
-    nav {
-      gap: 0;
-    }
-    nav button svg {
-      width: 14px;
-    }
     .panel-heading {
-      padding: 16px;
-      flex-wrap: wrap;
       gap: 8px;
-    }
-    .panel-heading h2 {
-      font-size: 18px;
-    }
-    .row-chevron {
-      display: none;
     }
     .dashboard-actions {
       flex-wrap: wrap;
     }
-    .lane-axis,
-    .schedule-lane {
-      grid-template-columns: 105px minmax(0, 1fr);
-      gap: 8px;
-    }
-    .schedule-days button {
-      min-width: 42px;
-      padding: 6px;
-    }
-    .sidebar {
-      padding-inline: 16px;
-    }
-    main {
-      padding: 26px 16px;
-    }
-    .panel {
+    .panel:not(.collapsible) {
       padding: 20px;
-    }
-    .page-heading {
-      align-items: flex-end;
-      gap: 12px;
-    }
-    .page-heading button {
-      max-width: 105px;
-      font-size: 12px;
-      padding: 8px;
     }
     .section-heading {
       flex-wrap: wrap;
       gap: 12px;
     }
+    /* Dialogs fill the phone screen, inside the notch, Dynamic Island, home
+       indicator and (in landscape) the side insets. A short confirmation
+       stays short: it is centred, not stretched to the full height. */
     dialog {
       width: 100%;
+      max-width: 100%;
       max-height: 100dvh;
-      height: 100dvh;
       margin: 0;
       border: 0;
-      padding-top: env(safe-area-inset-top);
+    }
+    dialog:not(.short) {
+      height: 100dvh;
+    }
+    dialog.short {
+      margin: auto 0;
     }
     .dialog-heading,
     .dialog-content,
     .dialog-actions {
-      padding: 18px;
+      padding: 18px max(18px, env(safe-area-inset-right)) 18px
+        max(18px, env(safe-area-inset-left));
+    }
+    dialog:not(.short) .dialog-heading {
+      padding-top: max(18px, calc(env(safe-area-inset-top) + 8px));
+    }
+    .discard-bar,
+    .dialog-notice {
+      padding: 12px max(16px, env(safe-area-inset-right)) 12px
+        max(16px, env(safe-area-inset-left));
     }
     .dialog-actions {
       padding-bottom: max(18px, env(safe-area-inset-bottom));
     }
-    fieldset {
+    fieldset:not(.editor fieldset) {
       padding: 16px;
     }
     .number-field {
@@ -2231,10 +2188,10 @@
     .time-row {
       flex-wrap: wrap;
     }
-    .time-row label {
+    .time-row label:not(.range-form label) {
       flex-basis: 40%;
     }
-    .weekdays {
+    .weekdays:not(.range-form .weekdays) {
       gap: 10px;
     }
     .list-row {

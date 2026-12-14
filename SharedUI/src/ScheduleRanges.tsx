@@ -33,7 +33,19 @@ export function ScheduleRanges({
 }) {
   const ranges = mergeRanges(slots);
   const [editing, setEditing] = useState<string | null>(null);
-  useEffect(() => onEditing(editing !== null), [editing]);
+  // The range being edited can disappear underneath its form: the painted
+  // grid rewrites every slot (new ids) and "Clear all" removes them. Its form
+  // goes with it, so Save is never held by a form that is no longer there.
+  const gone =
+    editing !== null && editing !== NEW && !ranges.some((r) => r.id === editing);
+  useEffect(() => {
+    if (gone) setEditing(null);
+  }, [gone]);
+  const open = editing !== null && !gone;
+  useEffect(() => onEditing(open), [open]);
+  // Collapsing "When" on a phone unmounts this list: an open form closes
+  // with it and must not keep blocking Save.
+  useEffect(() => () => onEditing(false), []);
   const what = mode === "allow" ? "allowed" : "blocked";
   return (
     <div className="ranges">

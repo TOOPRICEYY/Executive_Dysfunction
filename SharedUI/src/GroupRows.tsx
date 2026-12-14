@@ -6,15 +6,20 @@ import {
   LockKey,
   LockOpen,
 } from "@phosphor-icons/react";
+import type React from "react";
+import { useId } from "react";
 import type { Group, RetreatGroup } from "./contract.ts";
 import {
   accessOffer,
+  canExtendAccess,
   groupEnforced,
   groupNow,
   isBlockingState,
   lockChip,
+  retreatAccessOffer,
   shownNow,
   targetSummary,
+  type AccessOffer,
   type UnenforcedNote,
 } from "./presentation.ts";
 
@@ -61,51 +66,116 @@ export function GroupRow({
   group: g,
   note,
   busy,
+  websites = true,
   onEdit,
   access,
 }: {
   group: Group;
   note?: UnenforcedNote;
   busy?: boolean;
+  /** This host blocks websites; otherwise they are not counted. */
+  websites?: boolean;
   onEdit(): void;
   /** Absent: this host has no temporary access. */
   access?: AccessActions;
 }) {
   const offer = access ? accessOffer(g) : null;
   const row = (
-    <GroupRowButton group={g} note={note} onEdit={onEdit} pending={!!offer} />
+    <GroupRowButton
+      group={g}
+      note={note}
+      websites={websites}
+      onEdit={onEdit}
+      pending={!!offer}
+    />
   );
   if (!offer || !access) return row;
   return (
-    <div className="row-with-access" data-group-access={g.id}>
+    <AccessLine
+      id={g.id}
+      name={g.name}
+      offer={offer}
+      busy={busy}
+      row={row}
+      onRequest={access.onRequest}
+      onCancel={access.onCancel}
+      // More time while access is open, when the host still offers some.
+      extend={offer.kind === "open" && canExtendAccess(g.temporaryPolicy)}
+    />
+  );
+}
+/**
+ * The access line beside a row: the offer in a few words, which also
+ * describes each of its buttons for a screen reader.
+ */
+function AccessLine({
+  id,
+  name,
+  offer,
+  busy,
+  row,
+  onRequest,
+  onCancel,
+  extend = false,
+}: {
+  id: string;
+  name: string;
+  offer: AccessOffer;
+  busy?: boolean;
+  row: React.ReactNode;
+  onRequest(): void;
+  onCancel?: () => void;
+  extend?: boolean;
+}) {
+  const text = useId();
+  return (
+    <div className="row-with-access" data-group-access={id}>
       {row}
       <div
         className={`row-access access-${offer.kind}`}
         role={offer.kind === "request" ? undefined : "status"}
-        {...(offer.kind === "pending" ? { "data-group-pending": g.id } : {})}
+        {...(offer.kind === "pending" ? { "data-group-pending": id } : {})}
       >
-        <span>{offer.text}</span>
+        <span id={text}>{offer.text}</span>
         {offer.kind === "request" && (
           <button
             type="button"
             disabled={busy}
-            aria-label={`Temporary access for ${g.name}`}
-            onClick={access.onRequest}
+            aria-label={`Temporary access for ${name}`}
+            aria-describedby={text}
+            onClick={onRequest}
           >
             Temporary access…
           </button>
         )}
-        {offer.kind === "pending" && (
-          <button type="button" disabled={busy} onClick={access.onCancel}>
+        {offer.kind === "pending" && onCancel && (
+          <button
+            type="button"
+            disabled={busy}
+            aria-describedby={text}
+            onClick={onCancel}
+          >
             Cancel request
           </button>
         )}
-        {offer.kind === "open" && (
+        {offer.kind === "open" && extend && (
+          <button
+            type="button"
+            disabled={busy}
+            aria-label={`More temporary access for ${name}`}
+            aria-describedby={text}
+            onClick={onRequest}
+          >
+            Extend…
+          </button>
+        )}
+        {offer.kind === "open" && onCancel && (
           <button
             type="button"
             className="primary"
             disabled={busy}
-            onClick={access.onCancel}
+            aria-describedby={text}
+            onClick={onCancel}
           >
             Resume blocking
           </button>
@@ -117,11 +187,13 @@ export function GroupRow({
 function GroupRowButton({
   group: g,
   note,
+  websites,
   onEdit,
   pending,
 }: {
   group: Group;
   note?: UnenforcedNote;
+  websites: boolean;
   onEdit(): void;
   /** The access line below says what access is doing; the headline need not. */
   pending: boolean;
@@ -146,7 +218,7 @@ function GroupRowButton({
         {g.status === "unsupported" && (
           <span className="row-warning">{g.detail}</span>
         )}
-        <small>{targetSummary(g)}</small>
+        <small>{targetSummary(g, websites)}</small>
       </span>
       <LockChip
         kind={g.changePolicy.kind}
@@ -166,16 +238,23 @@ export function RetreatGroupRow({
   group: g,
   enforced,
   note,
+  busy,
   onOpen,
+  onAccess,
 }: {
   group: RetreatGroup;
   enforced: boolean;
   note?: UnenforcedNote;
+  busy?: boolean;
   onOpen(): void;
+  /** Opens the access dialog for this copy; absent without temporary access. */
+  onAccess?: () => void;
 }) {
   const now = shownNow(g.now, enforced, undefined, note);
   const blocking = isBlockingState(now.state);
-  return (
+  // The copy's own policy, as the host sends it, decides what is offered.
+  const offer = onAccess ? retreatAccessOffer(g) : null;
+  const row = (
     <button
       className={`object-row now-${now.state}${blocking && enforced ? " is-blocking" : ""}${blocking && !enforced ? " not-enforced" : ""}`}
       onClick={onOpen}
@@ -198,5 +277,16 @@ export function RetreatGroupRow({
         aria-hidden="true"
       />
     </button>
+  );
+  if (!offer || !onAccess) return row;
+  return (
+    <AccessLine
+      id={g.id}
+      name={g.name}
+      offer={offer}
+      busy={busy}
+      row={row}
+      onRequest={onAccess}
+    />
   );
 }

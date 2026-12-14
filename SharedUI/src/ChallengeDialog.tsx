@@ -185,8 +185,9 @@ export function ChallengeDialog({
           <p>{challenge.detail}</p>
           {over ? (
             <div role="alert" className="banner error" data-challenge-over>
+              {/* A failed request for a new passage says why, even after expiry. */}
               {expired
-                ? "This passage expired, so it can no longer be used."
+                ? `${error ? `${error} ` : ""}This passage expired, so it can no longer be used.`
                 : error || "This passage can no longer be used."}{" "}
               {onRequestNew
                 ? "Request a new passage to try again."
@@ -209,7 +210,8 @@ export function ChallengeDialog({
               </div>
             )
           )}
-          <Passage passage={challenge.passage} />
+          {/* A new passage starts on its first page, however short it is. */}
+          <Passage key={challenge.id} passage={challenge.passage} />
           <small>Confirmation passage: {length} words.</small>
           <label>
             Type the confirmation passage

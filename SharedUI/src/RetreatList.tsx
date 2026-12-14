@@ -1,5 +1,7 @@
 import type { Retreat, Snapshot } from "./contract.ts";
 import { SectionHeading } from "./components.tsx";
+import { unlockView } from "./controls.ts";
+import { when } from "./view-format.ts";
 import {
   changePolicyText,
   endMoment,
@@ -94,6 +96,14 @@ export function RetreatList({
                 <small>{r.groupNames.join(" · ") || "No groups"}</small>
                 <small>Lock: {changePolicyText(r.changePolicyLabel)}</small>
                 {r.detail && <small data-retreat-detail>{r.detail}</small>}
+                {/* An unlock in progress shows here, not only in its editor. */}
+                {r.state === "active" &&
+                  r.unlock &&
+                  r.unlock.phase !== "idle" && (
+                    <small className="row-unlock" data-retreat-unlock>
+                      {unlockView(r.unlock, when).title}
+                    </small>
+                  )}
               </span>
               {edit && (
                 <button

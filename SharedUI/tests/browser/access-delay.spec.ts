@@ -44,7 +44,7 @@ async function installHost(page: Page, waiting: boolean) {
         const c = request.command;
         host.sentCommands.push(c);
         if (c.type === "cancelTemporaryAccess") {
-          const g = state.groups.find((v: any) => v.id === c.groupID);
+          const g = state.groups.find((v: any) => v.id === c.groupID)!;
           delete g.accessOpensAt;
           g.now = { state: "blocking", headline: "Blocking now · always on" };
           state.revision = "after-cancel";
@@ -144,15 +144,21 @@ test("one step from the row: the access dialog says when access opens before the
   await expect(timing).toContainText(
     "Access opens 10 minutes after you finish the passage, then lasts 30 minutes.",
   );
-  // The two reasons, in plain words; the first stays the default.
-  await expect(dialog.getByRole("radio", { name: "I planned this" })).toBeChecked();
+  // The two reasons, in plain words; neither is chosen for the person
+  // (Docs/BypassHistory.md), so a reflection alone is not enough.
+  await expect(dialog.getByRole("radio", { name: "I planned this" })).not.toBeChecked();
   await expect(dialog.getByRole("radio", { name: "I'm giving in" })).not.toBeChecked();
   await expect(
     dialog.getByRole("button", { name: "Continue to passage" }),
   ).toBeDisabled();
+  await expect(dialog.locator("[data-reflection-count]")).toContainText("0 of 4");
   await dialog
     .getByLabel("What will you do with this time, and when will you stop?")
     .fill("read the one article then stop");
+  await expect(dialog.locator("[data-reflection-count]")).toContainText("6 words");
+  await expect(
+    dialog.getByRole("button", { name: "Continue to passage" }),
+  ).toBeDisabled();
   await dialog.getByRole("radio", { name: "I'm giving in" }).check();
   await dialog.getByRole("button", { name: "Continue to passage" }).click();
   const sent = await page.evaluate(() =>

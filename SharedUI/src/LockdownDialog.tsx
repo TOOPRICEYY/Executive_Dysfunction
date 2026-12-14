@@ -1,9 +1,9 @@
 import { useState } from "react";
 import type { LockdownLock, Snapshot } from "./contract.ts";
-import { Modal, NumberField } from "./components.tsx";
+import { CancelButton, Modal, NumberField } from "./components.tsx";
 import { lockdownLock, lockdownLockProblem } from "./controls.ts";
 import { when } from "./view-format.ts";
-import { policyName } from "./presentation.ts";
+import { policyName, targetSummary, websiteSupport } from "./presentation.ts";
 
 /** Hours offered for a new lockdown. The host re-validates the value. */
 export const lockdownHours = [1, 4, 12, 24, 72, 168];
@@ -16,6 +16,7 @@ export function LockdownDialog({
   snapshot,
   busy,
   error,
+  notice,
   onClose,
   onSubmit,
   onEnd,
@@ -23,6 +24,8 @@ export function LockdownDialog({
   snapshot: Snapshot;
   busy: boolean;
   error: string;
+  /** The host's latest message, which the page behind cannot show. */
+  notice?: string;
   onClose(): void;
   /** `lock` only when the host offers `lockdownOptions`. */
   onSubmit(
@@ -46,18 +49,26 @@ export function LockdownDialog({
     delayDays: 1,
   });
   const lockProblem = options ? lockdownLockProblem(lock) : "";
+  const problem = !snapshot.groups.length
+    ? "Create a Blocking Group first: a lockdown holds groups you already have."
+    : !selected.length
+      ? "Choose at least one group to lock down."
+      : lockProblem;
   const toggle = (id: string) =>
     setSelected((old) =>
       old.includes(id) ? old.filter((v) => v !== id) : [...old, id],
     );
-  const target = (count: number, noun: string) =>
-    count ? `${count} ${noun}${count === 1 ? "" : "s"}` : "";
   return (
-    <Modal title="Start a lockdown" onClose={onClose} busy={busy}>
+    <Modal
+      title="Start a lockdown"
+      onClose={onClose}
+      busy={busy}
+      notice={notice}
+    >
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (lockProblem) return;
+          if (problem) return;
           void onSubmit(
             selected,
             hours,
@@ -109,13 +120,7 @@ export function LockdownDialog({
           <fieldset>
             <legend>Which groups?</legend>
             {snapshot.groups.map((g) => {
-              const targets =
-                [
-                  target(g.domains.length, "website"),
-                  g.applicationSummary ?? target(g.applications.length, "app"),
-                ]
-                  .filter(Boolean)
-                  .join(" · ") || "No apps or websites on this device";
+              const targets = targetSummary(g, websiteSupport(snapshot));
               return (
                 <label className="check" key={g.id}>
                   <input
@@ -166,6 +171,7 @@ export function LockdownDialog({
                 </select>
               </label>
               <NumberField
+                free
                 label="Passage length (words)"
                 value={lock.words}
                 min={20}
@@ -174,6 +180,7 @@ export function LockdownDialog({
               />
               {lock.kind !== "passage" && (
                 <NumberField
+                  free
                   label="Extra delay before early exit (days)"
                   value={lock.delayDays}
                   min={0}
@@ -181,18 +188,18 @@ export function LockdownDialog({
                   onChange={(delayDays) => setLock({ ...lock, delayDays })}
                 />
               )}
-              {lockProblem && <small role="status">{lockProblem}</small>}
             </fieldset>
           )}
         </div>
         <div className="dialog-actions">
-          <button type="button" disabled={busy} onClick={onClose}>
-            Cancel
-          </button>
-          <button
-            className="primary"
-            disabled={busy || !selected.length || !!lockProblem}
-          >
+          {/* Beside the button it explains, so a disabled Start says why. */}
+          {problem && (
+            <p className="form-problem" role="status" data-lockdown-problem>
+              <span>{problem}</span>
+            </p>
+          )}
+          <CancelButton disabled={busy} />
+          <button className="primary" disabled={busy || !!problem}>
             Start lockdown
           </button>
         </div>

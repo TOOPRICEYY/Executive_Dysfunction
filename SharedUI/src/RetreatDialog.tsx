@@ -12,7 +12,7 @@ import {
   retreatProblem,
   type RetreatForm,
 } from "./retreat-form.ts";
-import { policyName } from "./presentation.ts";
+import { policyName, targetSummary, websiteSupport } from "./presentation.ts";
 
 /**
  * Creates a retreat, or changes a saved one. The host owns the rules: it
@@ -27,6 +27,7 @@ export function RetreatDialog({
   unlock,
   busy,
   error,
+  notice,
   onClose,
   onSubmit,
   onRequestUnlock,
@@ -42,6 +43,8 @@ export function RetreatDialog({
   unlock?: UnlockState;
   busy: boolean;
   error: string;
+  /** The host's latest message, which the page behind cannot show. */
+  notice?: string;
   onClose(): void;
   onSubmit(retreat: RetreatDraft): Promise<void>;
   onRequestUnlock?: () => void;
@@ -65,20 +68,9 @@ export function RetreatDialog({
     (Date.parse(fromLocalInput(form.start) ?? "") || 0) > Date.now();
   const details = (id: string) => {
     const g = snapshot.groups.find((v) => v.id === id);
-    if (!g) return "Kept from this retreat";
-    return (
-      [
-        g.domains.length
-          ? `${g.domains.length} website${g.domains.length === 1 ? "" : "s"}`
-          : "",
-        g.applicationSummary ??
-          (g.applications.length
-            ? `${g.applications.length} app${g.applications.length === 1 ? "" : "s"}`
-            : ""),
-      ]
-        .filter(Boolean)
-        .join(" · ") || "No apps or websites on this device"
-    );
+    return g
+      ? targetSummary(g, websiteSupport(snapshot))
+      : "Kept from this retreat";
   };
   return (
     <Modal
@@ -87,6 +79,7 @@ export function RetreatDialog({
       busy={busy}
       dirty={JSON.stringify(form) !== JSON.stringify(initial)}
       discard="Discard your changes to this retreat?"
+      notice={notice}
     >
       <form
         onSubmit={(e) => {
@@ -195,6 +188,7 @@ export function RetreatDialog({
             </label>
             {["delay", "checkpoints"].includes(form.changePolicy.kind) && (
               <NumberField
+                free
                 label="Unlock wait (days)"
                 value={form.changePolicy.delayDays}
                 min={0}
@@ -204,6 +198,7 @@ export function RetreatDialog({
             )}
             {!["none", "inherited"].includes(form.changePolicy.kind) && (
               <NumberField
+                free
                 label="Passage (words)"
                 value={form.changePolicy.words}
                 min={20}
@@ -232,9 +227,14 @@ export function RetreatDialog({
               </span>
             </label>
           )}
-          {problem && <small role="status">{problem}</small>}
         </div>
         <div className="dialog-actions">
+          {/* In the bar beside Save, so it is seen without scrolling. */}
+          {problem && (
+            <p className="form-problem" role="status" data-retreat-problem>
+              <span>{problem}</span>
+            </p>
+          )}
           <CancelButton disabled={busy} />
           <button className="primary" disabled={busy || !!problem}>
             {form.startNow && canStart

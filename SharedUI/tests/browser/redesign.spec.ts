@@ -155,9 +155,14 @@ test("the phone dashboard reads: now, then the groups with their action, then th
   // The device's controls are one tap away, and say its sync state.
   await page.getByRole("button", { name: "Screen Time", exact: true }).click();
   await expect(page.locator(".device-panel")).toContainText("iCloud ·");
-  await expect(
-    page.getByRole("button", { name: "Turn Screen Time off…" }),
-  ).toBeVisible();
+  // Holdfast never switches Screen Time off itself: no button that only
+  // answers with a note, but where iOS keeps that switch.
+  await expect(page.getByRole("button", { name: /Screen Time off/ })).toHaveCount(
+    0,
+  );
+  await expect(page.locator("[data-screen-time-off]")).toContainText(
+    "Settings › Screen Time",
+  );
   expect(await noHorizontalOverflow(page)).toBe(true);
 });
 
@@ -203,6 +208,7 @@ test("open temporary access resumes blocking in one tap, and the passage follows
   await dialog
     .getByLabel("What will you do with this time, and when will you stop?")
     .fill("check the class group chat");
+  await dialog.getByRole("radio", { name: "I planned this" }).check();
   await dialog.getByRole("button", { name: "Continue to passage" }).click();
   // The passage the person configured follows; nothing is skipped.
   const passage = page.getByRole("dialog", { name: "Temporary access" });
@@ -310,7 +316,10 @@ test("the restructured editor saves a full round trip with every section intact"
   );
   await expect(editor.getByText("com.example.reader")).toBeVisible();
   await expect(editor.getByRole("checkbox", { name: "News", exact: true })).toBeChecked();
-  await expect(editor.getByLabel("Daily limit (minutes)")).toHaveValue("45");
+  // A Mac does not enforce usage limits: none is offered, and the saved
+  // daily limit is kept unchanged (checked on save below).
+  await expect(editor.getByText("Daily limit", { exact: true })).toHaveCount(0);
+  await expect(editor.getByText(/Weekly limit/)).toHaveCount(0);
   await expect(editor.getByLabel("What unlocking takes")).toHaveValue(
     "checkpoints",
   );
@@ -508,6 +517,7 @@ test("at 390px no dialog scrolls sideways", async ({ page }) => {
   await page
     .getByLabel("What will you do with this time, and when will you stop?")
     .fill("one thing and then stop");
+  await page.getByRole("radio", { name: "I planned this" }).check();
   await page.getByRole("button", { name: "Continue to passage" }).click();
   await expect(page.getByLabel("Type the confirmation passage")).toBeVisible();
   await check("passage dialog");
@@ -552,7 +562,28 @@ test("a row's temporary-access button has room on every side", async ({
     expect(l.y + l.height - (b.y + b.height)).toBeGreaterThanOrEqual(10);
     expect(p.x + p.width - (b.x + b.width)).toBeGreaterThanOrEqual(10);
   }
-  await page.screenshot({
-    path: `/private/tmp/claude-501/-Users-gp-Documents-claude/41fbc4e2-d70f-48c9-80b2-ce7685cfd488/scratchpad/rowaccess-${isCompact(page) ? "phone" : "desktop"}.png`,
+});
+
+test("a daily limit is offered only where the host enforces it; a weekly one never is", async ({
+  page,
+}) => {
+  const state = richState();
+  state.capabilities.push("dailyLimit");
+  state.groups[0].budget = { dailyMinutes: 45, weeklyMinutes: 600 };
+  await host(page, state);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Edit News & opinion" }).click();
+  const editor = page.getByRole("dialog", { name: "Edit blocking group" });
+  await openAllSections(page);
+  await expect(editor.getByLabel("Daily limit (minutes)")).toHaveValue("45");
+  await expect(editor.getByText(/Weekly limit/)).toHaveCount(0);
+  await editor.getByLabel("Daily limit (minutes)").fill("30");
+  await editor.getByRole("button", { name: "Save group" }).click();
+  await expect(editor).toHaveCount(0);
+  const [save] = await sent(page, "saveGroup");
+  // The weekly value no host enforces yet survives the round trip unseen.
+  expect((save.group as Group).budget).toEqual({
+    dailyMinutes: 30,
+    weeklyMinutes: 600,
   });
 });

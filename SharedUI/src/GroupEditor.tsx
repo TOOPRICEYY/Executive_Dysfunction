@@ -1,13 +1,27 @@
 import type React from "react";
 import { useState } from "react";
-import { LockCard, lockState, Section } from "./EditorParts.tsx";
+import { Section } from "./EditorParts.tsx";
 import type { Group, Reply, Slot } from "./contract.ts";
 import { websiteCategories, type DomainCategory } from "./contract.ts";
-import { accessOffer, policyName, policyWarning } from "./presentation.ts";
-import { CancelButton, Modal, NumberField } from "./components.tsx";
+import {
+  accessOffer,
+  moment,
+  policyName,
+  policyWarning,
+  targetSummary,
+  unlockRequirement,
+} from "./presentation.ts";
+import {
+  CancelButton,
+  Modal,
+  NumberField,
+  UnlockCard,
+} from "./components.tsx";
 import {
   categoryLabels,
   groupEditorIssue,
+  groupUnlock,
+  lockTitle,
   temporaryMaximumRange,
   withGroupDetails,
   type EditorSection,
@@ -72,7 +86,9 @@ export function GroupEditor({
   onClassify,
   details = false,
   otherTargets = false,
+  dailyLimit = false,
   websiteSupport,
+  notice,
 }: {
   group: Group;
   /** Latest host state for this group (status, unlock), separate from the draft. */
@@ -89,8 +105,9 @@ export function GroupEditor({
   onDelete?: () => Promise<void>;
   onCancelUnlock?: () => void;
   /**
-   * Opens the access dialog. Offered here only while the group is not
-   * blocking (asking ahead of a block); a blocking group's row offers it.
+   * Opens the access dialog. Offered here while the group is not blocking
+   * (asking ahead of a block) or to extend open access; a blocking group's
+   * row offers the first request.
    */
   onAccess?: () => void;
   /** Classifies websites on the device; nothing is saved until the group is. */
@@ -99,7 +116,11 @@ export function GroupEditor({
   details?: boolean;
   /** The host takes Windows targets too (`otherTargets`). */
   otherTargets?: boolean;
+  /** The host enforces a daily usage limit (`dailyLimit`). */
+  dailyLimit?: boolean;
   websiteSupport: boolean;
+  /** The host's latest message, which the page behind this dialog cannot show. */
+  notice?: string;
 }) {
   const compact = useCompact();
   const [draft, setDraft] = useState(() =>
@@ -131,8 +152,9 @@ export function GroupEditor({
         message: "Finish the time range you are editing: Done or Cancel.",
       }
     : groupEditorIssue(draft, details);
+  // The host's live state only: the draft's own copy can be an unlock that
+  // has since closed, and must not keep the lock looking open.
   const current = live ?? group;
-  const lockGroup = { ...current, canEdit: current.canEdit || group.canEdit };
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [open, setOpen] = useState<Set<EditorSection>>(
     () => new Set(isNew ? ["what"] : []),
@@ -169,15 +191,14 @@ export function GroupEditor({
   const summaries: Record<EditorSection, string> = {
     what: [
       draft.enabled ? "" : "Off",
-      plural(domainList().length, "website"),
-      draft.applicationSummary ?? plural(draft.applications.length, "app"),
+      targetSummary({ ...draft, domains: domainList() }, websiteSupport),
     ]
       .filter(Boolean)
       .join(" · "),
     when: `${plural(ranges, draft.schedule.mode === "allow" ? "allowed range" : "range")} · blocks ${blockedHours} h a week`,
     lock: isNew
       ? policyName(draft.changePolicy.kind)
-      : `${lockState(lockGroup).title} · ${policyName(draft.changePolicy.kind)}`,
+      : `${lockTitle(current, moment)} · ${policyName(draft.changePolicy.kind)}`,
     access: t.allowed
       ? [
           `Up to ${minutesText(t.maximumMinutes)}`,
@@ -240,23 +261,22 @@ export function GroupEditor({
           </select>
         </label>
       )}
-      <label>
-        Website domains
-        <textarea
-          disabled={!websiteSupport}
-          rows={4}
-          value={domains}
-          onChange={(e) => setDomains(e.target.value)}
-          placeholder="example.com"
-          spellCheck={false}
-          autoCapitalize="none"
-        />
-        <small>
-          {websiteSupport
-            ? "One per line. Your device checks each one when you save."
-            : "This device cannot block websites yet. Applications below are blocked."}
-        </small>
-      </label>
+      {/* A host that cannot block websites gets no website field at all;
+          what a group already holds is kept and saved unchanged. */}
+      {websiteSupport && (
+        <label>
+          Website domains
+          <textarea
+            rows={4}
+            value={domains}
+            onChange={(e) => setDomains(e.target.value)}
+            placeholder="example.com"
+            spellCheck={false}
+            autoCapitalize="none"
+          />
+          <small>One per line. Your device checks each one when you save.</small>
+        </label>
+      )}
       {details && websiteSupport && (
         <fieldset className="category-grid">
           <legend>Website categories</legend>
@@ -420,6 +440,7 @@ export function GroupEditor({
           <SchedulePainter
             slots={draft.schedule.slots}
             mode={draft.schedule.mode}
+            disabled={readOnly}
             onChange={setSlots}
           />
           <details className="exact-times">
@@ -431,22 +452,19 @@ export function GroupEditor({
       <small>
         Times are this device’s local time. Lockdowns override allowed times.
       </small>
-      {details && (
+      {/* Only a limit the host enforces is offered. A weekly limit no host
+          enforces yet is not shown, and one already saved is kept as is. */}
+      {details && dailyLimit && (
         <fieldset className="limits">
-          <legend>Usage limits</legend>
+          <legend>Usage limit</legend>
           <small>
-            Outside its blocked times, this group can also block once a daily or
-            weekly amount of use is spent.
+            Outside its blocked times, this group can also block once a daily
+            amount of use is spent.
           </small>
-          {(
-            [
-              ["dailyMinutes", "Daily limit", 1440, 30],
-              ["weeklyMinutes", "Weekly limit", 10080, 300],
-            ] as const
-          ).map(([key, label, max, initial]) => {
-            const value = draft.budget?.[key] ?? null;
+          {(() => {
+            const value = draft.budget?.dailyMinutes ?? null;
             return (
-              <div key={key}>
+              <div>
                 <label className="check">
                   <input
                     type="checkbox"
@@ -455,28 +473,28 @@ export function GroupEditor({
                       patch({
                         budget: {
                           ...draft.budget,
-                          [key]: e.target.checked ? initial : null,
+                          dailyMinutes: e.target.checked ? 30 : null,
                         },
                       })
                     }
                   />
-                  {label}
+                  Daily limit
                 </label>
                 {value !== null && (
                   <NumberField
                     free
-                    label={`${label} (minutes)`}
+                    label="Daily limit (minutes)"
                     value={value}
                     min={1}
-                    max={max}
+                    max={1440}
                     onChange={(n) =>
-                      patch({ budget: { ...draft.budget, [key]: n } })
+                      patch({ budget: { ...draft.budget, dailyMinutes: n } })
                     }
                   />
                 )}
               </div>
             );
-          })}
+          })()}
         </fieldset>
       )}
     </fieldset>
@@ -485,12 +503,29 @@ export function GroupEditor({
   const lock = (
     <>
       {!isNew && (
-        <LockCard
-          group={lockGroup}
+        <UnlockCard
+          unlock={groupUnlock(current)}
+          title={lockTitle(current, moment)}
+          format={moment}
+          detail={
+            current.changePolicy.kind === "none"
+              ? unlockRequirement(current.changePolicy)
+              : groupUnlock(current).phase === "unlocked"
+                ? "You can loosen this group now. The lock comes back on its own."
+                : `Stricter changes save right away. ${unlockRequirement(current.changePolicy)}`
+          }
           busy={busy}
-          canSave={canSave}
-          onUnlock={onUnlock}
-          onCancelUnlock={onCancelUnlock}
+          onRequest={
+            canSave && current.changePolicy.kind !== "none"
+              ? onUnlock
+              : undefined
+          }
+          // Only an unlock the host is tracking can be abandoned or re-locked.
+          onCancel={
+            current.changePolicy.kind !== "none" && current.unlock
+              ? onCancelUnlock
+              : undefined
+          }
         />
       )}
       <fieldset disabled={readOnly}>
@@ -604,27 +639,37 @@ export function GroupEditor({
     </>
   );
 
+  // Temporary access from here: asking ahead of the next block, or more
+  // time while access is open, when the host still offers some.
+  const offer = accessOffer(current);
+  const offered = offeredDurations(current.temporaryPolicy);
+  const extend =
+    offer?.kind === "open" &&
+    !!current.temporaryPolicy.durations &&
+    offered.length > 0;
   const ahead =
     !isNew &&
     !!onAccess &&
     current.enabled &&
     current.temporaryPolicy.allowed &&
-    !accessOffer(current);
+    (!offer || extend);
   const access = (
     <>
       {ahead && (
         <div className="list-row access-ahead" data-access-ahead>
           <span>
-            {offeredDurations(current.temporaryPolicy).length
-              ? "Not blocking right now. You can still ask ahead of the next block."
-              : `No temporary access right now.${current.temporaryPolicy.unavailableReason ? ` ${current.temporaryPolicy.unavailableReason}` : ""}`}
+            {extend
+              ? "Temporary access is open. You can still ask for more time."
+              : offered.length
+                ? "Not blocking right now. You can still ask ahead of the next block."
+                : `No temporary access right now.${current.temporaryPolicy.unavailableReason ? ` ${current.temporaryPolicy.unavailableReason}` : ""}`}
           </span>
           <button
             type="button"
-            disabled={busy || !offeredDurations(current.temporaryPolicy).length}
+            disabled={busy || !offered.length}
             onClick={onAccess}
           >
-            Temporary access…
+            {extend ? "Extend…" : "Temporary access…"}
           </button>
         </div>
       )}
@@ -722,6 +767,7 @@ export function GroupEditor({
       wide
       dirty={dirty}
       discard="Discard your changes to this group?"
+      notice={notice}
     >
       <form
         className="editor"

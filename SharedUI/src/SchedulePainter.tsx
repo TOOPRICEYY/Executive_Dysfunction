@@ -1,18 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Slot } from "./contract.ts";
 import { days } from "./presentation.ts";
-import { cellKey, cellsFrom, ROWS, slotsFrom, STEP } from "./schedule.ts";
+import {
+  cellKey,
+  cellsFrom,
+  clockText,
+  ROWS,
+  slotsFrom,
+  STEP,
+} from "./schedule.ts";
 
 /** "9 AM" or "09", as this device writes the hour. */
 const hour = (m: number) =>
   new Date(2000, 0, 1, Math.floor(m / 60) % 24).toLocaleTimeString([], {
     hour: "numeric",
-  });
-/** "9:30 AM" or "09:30", for a cell's spoken name. */
-const clockLabel = (m: number) =>
-  new Date(2000, 0, 1, Math.floor(m / 60) % 24, m % 60).toLocaleTimeString([], {
-    hour: "numeric",
-    minute: "2-digit",
   });
 /** A finger held this long without moving starts painting. */
 const HOLD_MS = 400;
@@ -30,10 +31,13 @@ export function SchedulePainter({
   slots,
   mode,
   onChange,
+  disabled = false,
 }: {
   slots: Slot[];
   mode: "block" | "allow";
   onChange(slots: Slot[]): void;
+  /** Read-only (a save in flight, or a host that cannot save): nothing paints. */
+  disabled?: boolean;
 }) {
   const cells = useMemo(() => cellsFrom(slots), [slots]);
   const paint = useRef<{ value: boolean; cells: Set<string> } | null>(null);
@@ -54,12 +58,13 @@ export function SchedulePainter({
   const other = mode === "allow" ? "Blocked" : "Not blocked";
   const apply = (id: string | undefined) => {
     const p = paint.current;
-    if (!p || !id) return;
+    if (!p || !id || disabled) return;
     if (p.value) p.cells.add(id);
     else p.cells.delete(id);
     onChange(slotsFrom(p.cells));
   };
   const toggle = (id: string) => {
+    if (disabled) return;
     const next = new Set(cells);
     if (next.has(id)) next.delete(id);
     else next.add(id);
@@ -100,14 +105,16 @@ export function SchedulePainter({
       </div>
       <div
         ref={grid}
-        className="painter-grid"
+        className={`painter-grid${disabled ? " is-disabled" : ""}`}
         role="grid"
+        aria-disabled={disabled || undefined}
         aria-label={`Weekly schedule. Painted cells are ${meaning.toLowerCase()}.`}
         onContextMenu={(e) => e.preventDefault()}
         onPointerDown={(e) => {
           const id = (e.target as HTMLElement).dataset.cell;
           if (!id) return;
           setFocused(id);
+          if (disabled) return;
           if (e.pointerType === "mouse") {
             e.preventDefault();
             paint.current = {
@@ -214,6 +221,7 @@ export function SchedulePainter({
       <div className="actions">
         <button
           type="button"
+          disabled={disabled}
           onClick={() => {
             const next = new Set(cells);
             for (const d of days)
@@ -223,7 +231,12 @@ export function SchedulePainter({
         >
           Paint evenings
         </button>
-        <button type="button" className="danger" onClick={() => onChange([])}>
+        <button
+          type="button"
+          className="danger"
+          disabled={disabled}
+          onClick={() => onChange([])}
+        >
           Clear all
         </button>
       </div>
@@ -244,7 +257,7 @@ function Row({
       <span
         className="time-label"
         role="rowheader"
-        aria-label={clockLabel(r * STEP)}
+        aria-label={clockText(r * STEP)}
       >
         {r % 4 === 0 ? hour(r * STEP) : ""}
       </span>
@@ -258,7 +271,7 @@ function Row({
             role="gridcell"
             tabIndex={id === focused ? 0 : -1}
             aria-selected={cells.has(id)}
-            aria-label={`${d.name} ${clockLabel(r * STEP)}`}
+            aria-label={`${d.name} ${clockText(r * STEP)}`}
           />
         );
       })}
