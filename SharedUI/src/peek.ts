@@ -1,5 +1,9 @@
 import type { ActivePeek, Group, Peek, Snapshot } from "./contract.ts";
-import { peekIntervalHoursRange, peekMinutesRange } from "./contract.ts";
+import {
+  bonusPenaltyDaysRange,
+  peekIntervalHoursRange,
+  peekMinutesRange,
+} from "./contract.ts";
 import { byNow, groupNow, moment } from "./presentation.ts";
 import { dayPhrase, deviceWord } from "./hall-pass.ts";
 export { peekUntilText } from "./presentation.ts";
@@ -40,8 +44,95 @@ export function peekHoursText(hours: number): string {
   return `${hours} ${hours === 1 ? "hour" : "hours"}`;
 }
 /** "8 minutes per group, once every 8 hours. Peeking one group never uses another's." */
-export function peekRuleText(peek: Pick<Peek, "minutes" | "intervalHours">) {
-  return `Each group has its own peek: ${peekMinutesText(peek.minutes)}, once every ${peekHoursText(peek.intervalHours)}. Peeking one group never uses another's.`;
+export function peekRuleText(
+  peek: Pick<Peek, "minutes" | "intervalHours" | "effectiveMinutes">,
+) {
+  const now = effectivePeekMinutes(peek);
+  const set = now !== peek.minutes ? ` (${peek.minutes} set)` : "";
+  return `Each group has its own peek: ${peekMinutesText(now)}${set}, once every ${peekHoursText(peek.intervalHours)}. Peeking one group never uses another's.`;
+}
+/**
+ * How long a peek (regular or bonus) lasts now: the host's
+ * `effectiveMinutes` (the set length less bonus-peek costs), or the set
+ * length from a host without bonus peeks.
+ */
+export function effectivePeekMinutes(
+  peek: Pick<Peek, "minutes" | "effectiveMinutes">,
+): number {
+  return peek.effectiveMinutes ?? peek.minutes;
+}
+/** "8 min" when nothing is taken off; "6 min (8 set)" while bonus-peek costs are. */
+export function peekLengthText(
+  peek: Pick<Peek, "minutes" | "effectiveMinutes">,
+): string {
+  const now = effectivePeekMinutes(peek);
+  return now === peek.minutes
+    ? `${now} min`
+    : `${now} min (${peek.minutes} set)`;
+}
+/** One bonus-peek cost: "2 min back Fri 9:40 AM", "1 min back at 9:40 PM". */
+export function penaltyText(
+  p: { minutes: number; expiresAt: string },
+  now = new Date(),
+): string {
+  return `${p.minutes} min back ${moment(p.expiresAt, now, true)}`;
+}
+/** Every unexpired cost, soonest first: "2 min back Fri 9:40 AM, 1 min back Sat 8:00 AM", or null. */
+export function peekPenaltiesText(peek: Peek, now = new Date()): string | null {
+  const live = (peek.penalties ?? [])
+    .filter((p) => Date.parse(p.expiresAt) > now.getTime())
+    .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
+  return live.length ? live.map((p) => penaltyText(p, now)).join(", ") : null;
+}
+/** "6 min now (8 set) · 2 min back Fri 9:40 AM", or "8 min now" with no costs. */
+export function effectiveLengthText(peek: Peek, now = new Date()): string {
+  const back = peekPenaltiesText(peek, now);
+  const e = effectivePeekMinutes(peek);
+  const set = e !== peek.minutes ? ` (${peek.minutes} set)` : "";
+  return `${e} min now${set}${back ? ` · ${back}` : ""}`;
+}
+/** "1 day", "4 days". */
+export function peekDaysText(days: number): string {
+  return `${days} ${days === 1 ? "day" : "days"}`;
+}
+/** A row's bonus button name: "Bonus peek at Social for 8 minutes, costs 2 minutes". */
+export function bonusPeekRowLabel(
+  name: string,
+  minutes: number,
+  cost: number,
+): string {
+  return `Bonus peek at ${name} for ${peekMinutesText(minutes)}, costs ${peekMinutesText(cost)}`;
+}
+/**
+ * The confirm step's words: "Lasts 8 min. Costs 2 min: your peeks become
+ * 6 min until Fri 9:40 AM." The end is now plus the cost duration, for
+ * display only; the host records the real one.
+ */
+export function bonusPeekConfirmText(
+  offer: { minutes: number; cost: number },
+  penaltyDays: number,
+  now = new Date(),
+): string {
+  const until = new Date(now.getTime() + penaltyDays * 86_400_000);
+  const after = Math.max(1, offer.minutes - offer.cost);
+  return `Lasts ${offer.minutes} min. Costs ${offer.cost} min: your peeks become ${after} min until ${moment(until.toISOString(), now)}.`;
+}
+/** A row's line beside its bonus button: "Next peek at 9:40 PM · bonus costs 2 min". */
+export function bonusPeekHint(g: Group, now = new Date()): string {
+  const cost = g.bonusPeek?.cost ?? 1;
+  return g.peekAvailableAt && Date.parse(g.peekAvailableAt) > now.getTime()
+    ? `Next peek ${moment(g.peekAvailableAt, now, true)} · bonus costs ${cost} min`
+    : `Bonus peek costs ${cost} min`;
+}
+/** "Bonus peek cost changes to 2 days on Sat 3:10 PM", or null with nothing waiting. */
+export function bonusDaysPendingText(
+  peek: Peek,
+  now = new Date(),
+): string | null {
+  const p = peek.pendingBonusPenaltyDays;
+  return p
+    ? `Bonus peek cost changes to ${peekDaysText(p.value)} ${dayPhrase(p.effectiveAt, now)}`
+    : null;
 }
 /** A row's button name: "Peek at Social for 8 minutes". */
 export function peekRowLabel(name: string, minutes: number): string {
@@ -83,7 +174,7 @@ export function groupPeekState(
     const left = peekMinutesLeft(running.endsAt, now);
     return {
       kind: "running",
-      text: `Peeking · ${left ? `${left} min left` : "ending now"}`,
+      text: `${running.bonus ? "Bonus peek" : "Peeking"} · ${left ? `${left} min left` : "ending now"}`,
     };
   }
   if (g.peekEligible?.ok) return { kind: "available", text: "Peek available" };
@@ -144,12 +235,15 @@ export function activePeekText(
     groups.find((g) => g.id === id)?.name ?? "A group";
   if (running.length === 1) {
     const left = peekMinutesLeft(running[0].endsAt, now);
-    return `Peek · ${name(running[0].groupID)} · ${left ? `${left} min left` : "ending now"}`;
+    return `${running[0].bonus ? "Bonus peek" : "Peek"} · ${name(running[0].groupID)} · ${left ? `${left} min left` : "ending now"}`;
   }
   // Longest left first, so the one with most time leads.
   const parts = [...running]
     .reverse()
-    .map((a) => `${name(a.groupID)} ${peekMinutesLeft(a.endsAt, now)} min`);
+    .map(
+      (a) =>
+        `${name(a.groupID)} ${peekMinutesLeft(a.endsAt, now)} min${a.bonus ? " (bonus)" : ""}`,
+    );
   return `Peeks · ${parts.join(", ")}`;
 }
 /** The banner's second line: when they end. */
@@ -173,3 +267,4 @@ const range = ([min, max]: number[]) =>
   Array.from({ length: max - min + 1 }, (_, i) => min + i);
 export const peekMinuteChoices = range(peekMinutesRange);
 export const peekHourChoices = range(peekIntervalHoursRange);
+export const bonusPenaltyDayChoices = range(bonusPenaltyDaysRange);

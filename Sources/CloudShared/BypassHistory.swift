@@ -61,6 +61,9 @@ struct BypassEvent: Codable, Equatable, Identifiable, Sendable {
     /// When access actually opened or opens, after the group's wait. Nil
     /// means at `grantedAt`. `grantedAt` stays the grant (passage) instant.
     var opensAt: Date? = nil
+    /// A bonus peek (source `.peek`): the minutes it took off every peek.
+    /// Optional, so older builds still read the history.
+    var bonusCostMinutes: Int? = nil
 
     /// When the access this event bought starts.
     var startedAt: Date { max(grantedAt, opensAt ?? grantedAt) }

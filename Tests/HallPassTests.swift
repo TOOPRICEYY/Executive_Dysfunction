@@ -489,3 +489,238 @@ final class HallPassTests: XCTestCase {
         XCTAssertFalse(try untouched.merging(into: off).modificationPolicy.effectiveAllowsHallPasses, "Absent: unchanged")
     }
 }
+
+/// Bonus peeks: their cost, the effective length, and the synced costs.
+final class BonusPeekTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_790_000_000)
+    private let day: TimeInterval = 86_400
+    private let device = UUID()
+
+    private final class FakeCloud: LockdownCloudTransport {
+        var stored: [String: Any] = [:]
+        var values: [String: Any] { stored }
+        func set(_ data: Data, forKey key: String) { stored[key] = data }
+        func remove(_ key: String) { stored[key] = nil }
+        func synchronize() {}
+    }
+
+    private func penalty(_ minutes: Int, started: Date? = nil, days: Double = 4, id: UUID = UUID()) -> PeekPenalty {
+        let start = started ?? now
+        return PeekPenalty(id: id, startedAt: start, minutes: minutes, expiresAt: start.addingTimeInterval(days * day), deviceID: device)
+    }
+
+    // MARK: Cost
+
+    func testCostIsCeilingOfAFifthAndRefusedBelowOneMinute() {
+        let table: [(Int, Int?)] = [(8, 2), (6, 2), (5, 1), (4, 1), (3, 1), (2, 1), (1, nil), (30, 6)]
+        for (minutes, cost) in table {
+            if let cost {
+                XCTAssertEqual(Peek.bonusCost(minutes: minutes), cost, "\(minutes)")
+                XCTAssertEqual(Peek.lengthAfterBonus(minutes: minutes), minutes - cost, "\(minutes)")
+            } else {
+                XCTAssertNil(Peek.lengthAfterBonus(minutes: minutes), "\(minutes) would go under a minute")
+            }
+        }
+    }
+
+    func testEffectiveLengthSubtractsCostsAndNeverGoesUnderOneMinute() {
+        XCTAssertEqual(Peek.effectiveMinutes(configured: 8, penaltyMinutes: 0), 8)
+        XCTAssertEqual(Peek.effectiveMinutes(configured: 8, penaltyMinutes: 2), 6)
+        XCTAssertEqual(Peek.effectiveMinutes(configured: 8, penaltyMinutes: 50), 1)
+        XCTAssertEqual(Peek.effectiveMinutes(configured: 8, penaltyMinutes: -5), 8, "A negative cost never lengthens")
+    }
+
+    func testCostsStackAndEachComesBackAtItsOwnExpiry() {
+        var ledger = PeekPenaltyLedger()
+        ledger.insert(penalty(2), now: now)                                   // 8 -> 6
+        ledger.insert(penalty(2, started: now.addingTimeInterval(day)), now: now)  // 6 -> 4
+        XCTAssertEqual(ledger.totalMinutes(at: now.addingTimeInterval(day)), 4)
+        XCTAssertEqual(Peek.effectiveMinutes(configured: 8, penaltyMinutes: ledger.totalMinutes(at: now.addingTimeInterval(day))), 4)
+        XCTAssertEqual(ledger.totalMinutes(at: now.addingTimeInterval(4 * day - 1)), 4)
+        XCTAssertEqual(ledger.totalMinutes(at: now.addingTimeInterval(4 * day)), 2, "The first comes back at exactly four days")
+        XCTAssertEqual(ledger.totalMinutes(at: now.addingTimeInterval(5 * day)), 0)
+        XCTAssertEqual(ledger.unexpired(at: now.addingTimeInterval(day)).map(\.expiresAt),
+                       [now.addingTimeInterval(4 * day), now.addingTimeInterval(5 * day)], "Soonest first")
+    }
+
+    // MARK: Offer and validation
+
+    func testOfferedOnlyWhenTheRegularPeekIsUsedAndOtherwiseEligible() {
+        let later = now.addingTimeInterval(3_600)
+        XCTAssertEqual(Peek.bonusVerdict(otherwise: .eligible, regularAvailableAt: nil, minutes: 8),
+                       .init(ok: false, reason: "Your regular peek is available."))
+        XCTAssertEqual(Peek.bonusVerdict(otherwise: .eligible, regularAvailableAt: later, minutes: 8), .eligible)
+        XCTAssertEqual(Peek.bonusVerdict(otherwise: .eligible, regularAvailableAt: later, minutes: 1),
+                       .init(ok: false, reason: "Peeks are already at 1 minute."))
+        let held = HallPassEligibility.Verdict(ok: false, reason: "Held by a lockdown.")
+        XCTAssertEqual(Peek.bonusVerdict(otherwise: held, regularAvailableAt: later, minutes: 8), held)
+    }
+
+    func testBonusPeekLastsTheEffectiveLengthAddsItsCostAndLeavesTheRegularTimerAlone() throws {
+        let storage = InMemoryKeyValueLedger()
+        let ledger = LocalPassLedger(storage: storage, kind: .peek)
+        let social = UUID()
+        let candidates = [HallPassRequest.Candidate(id: social, name: "Social", verdict: .eligible)]
+        let regular = try Peek.validate(groupID: social, terms: .standard, uses: [], active: [], candidates: candidates, startedAt: now)
+        ledger.start(regular)
+        let usesBefore = ledger.peekUses()
+        let at = now.addingTimeInterval(20 * 60)
+        let terms = PeekTerms(minutes: 8, intervalHours: 8, bonusPenaltyDays: 4)
+        let bonus = try Peek.validateBonus(groupID: social, terms: terms, penaltyMinutes: 0, active: ledger.activePasses(),
+                                           candidates: candidates, startedAt: at, deviceID: device)
+        XCTAssertTrue(bonus.pass.bonus)
+        XCTAssertEqual(bonus.pass.kind, .peek)
+        XCTAssertEqual(bonus.pass.boundedEnd, at.addingTimeInterval(8 * 60))
+        XCTAssertEqual(bonus.penalty, PeekPenalty(id: bonus.pass.id, startedAt: at, minutes: 2,
+                                                  expiresAt: at.addingTimeInterval(4 * day), deviceID: device))
+        ledger.start(bonus.pass)
+        XCTAssertEqual(ledger.peekUses(), usesBefore, "No peek use recorded")
+        XCTAssertEqual(Peek.availableAt(for: social, uses: ledger.peekUses(), intervalHours: 8, now: at),
+                       now.addingTimeInterval(8 * 3_600), "Regular peek still comes back on its own schedule")
+        XCTAssertTrue(try XCTUnwrap(ledger.active(id: bonus.pass.id)).bonus, "Survives storage")
+    }
+
+    func testBonusRefusedWhenItWouldGoUnderAMinuteOrAPeekIsRunning() throws {
+        let social = UUID()
+        let candidates = [HallPassRequest.Candidate(id: social, name: "Social", verdict: .eligible)]
+        XCTAssertThrowsError(try Peek.validateBonus(groupID: social, terms: PeekTerms(minutes: 8, intervalHours: 8), penaltyMinutes: 7,
+                                                    active: [], candidates: candidates, startedAt: now, deviceID: device)) {
+            XCTAssertEqual(($0 as? HallPassRequest.Refusal)?.message, "Peeks are already at 1 minute.")
+        }
+        let running = LocalPass(kind: .peek, ruleIDs: [social], startedAt: now, endsAt: now.addingTimeInterval(300))
+        XCTAssertThrowsError(try Peek.validateBonus(groupID: social, terms: .standard, penaltyMinutes: 0, active: [running],
+                                                    candidates: candidates, startedAt: now.addingTimeInterval(60), deviceID: device))
+        let refused = [HallPassRequest.Candidate(id: social, name: "Social", verdict: .init(ok: false, reason: "Your regular peek is available."))]
+        XCTAssertThrowsError(try Peek.validateBonus(groupID: social, terms: .standard, penaltyMinutes: 0, active: [],
+                                                    candidates: refused, startedAt: now, deviceID: device)) {
+            XCTAssertEqual(($0 as? HallPassRequest.Refusal)?.message, "Social: Your regular peek is available.")
+        }
+        // Configured 30: lasts 30, costs 6.
+        let big = try Peek.validateBonus(groupID: social, terms: PeekTerms(minutes: 30, intervalHours: 8), penaltyMinutes: 0,
+                                         active: [], candidates: candidates, startedAt: now, deviceID: device)
+        XCTAssertEqual(big.penalty.minutes, 6)
+        XCTAssertEqual(big.pass.boundedEnd, now.addingTimeInterval(30 * 60))
+    }
+
+    func testRegularPeeksAlsoUseTheEffectiveLength() throws {
+        let social = UUID()
+        let pass = try Peek.validate(groupID: social, terms: .standard, uses: [], active: [],
+                                     candidates: [.init(id: social, name: "Social", verdict: .eligible)],
+                                     startedAt: now, penaltyMinutes: 3)
+        XCTAssertEqual(pass.boundedEnd, now.addingTimeInterval(5 * 60))
+        XCTAssertFalse(pass.bonus)
+    }
+
+    // MARK: Days setting
+
+    func testShorterCostDurationWaitsSevenDaysLongerAppliesAtOnce() throws {
+        let start = CloudPeekSettings.standard
+        XCTAssertEqual(start.effective(at: now).bonusPenaltyDays, 4)
+        let longer = start.setting(PeekTerms(minutes: 8, intervalHours: 8, bonusPenaltyDays: 10), at: now)
+        XCTAssertEqual(longer.effective(at: now).bonusPenaltyDays, 10)
+        XCTAssertNil(longer.waiting(at: now))
+        let shorter = longer.setting(PeekTerms(minutes: 8, intervalHours: 8, bonusPenaltyDays: 2), at: now)
+        XCTAssertEqual(shorter.effective(at: now).bonusPenaltyDays, 10)
+        XCTAssertEqual(shorter.waiting(at: now)?.value.bonusPenaltyDays, 2)
+        XCTAssertEqual(shorter.effective(at: now.addingTimeInterval(7 * day - 1)).bonusPenaltyDays, 10)
+        XCTAssertEqual(shorter.effective(at: now.addingTimeInterval(7 * day)).bonusPenaltyDays, 2)
+        XCTAssertEqual(PeekTerms(minutes: 8, intervalHours: 8, bonusPenaltyDays: 99).bonusPenaltyDays, 14, "Clamped")
+        // An older document without the field decodes to the default, and a
+        // device that knew a longer value holds it for seven days.
+        let old = try JSONDecoder().decode(PeekTerms.self, from: Data(#"{"minutes":8,"intervalHours":8}"#.utf8))
+        XCTAssertEqual(old.bonusPenaltyDays, 4)
+        let resolved = CloudPeekSettings.resolve(incoming: CloudPeekSettings(current: old), lastKnown: longer, at: now)
+        XCTAssertEqual(resolved?.effective(at: now).bonusPenaltyDays, 10)
+        // Existing costs keep their recorded expiry whatever the setting does.
+        var costs = PeekPenaltyLedger()
+        costs.insert(penalty(2, days: 10), now: now)
+        XCTAssertEqual(costs.unexpired(at: now).first?.expiresAt, now.addingTimeInterval(10 * day))
+    }
+
+    // MARK: Sync
+
+    func testMergeIsAUnionByIDIdempotentAndNeverLowersARecord() {
+        let a = penalty(2), b = penalty(1, started: now.addingTimeInterval(60))
+        var left = PeekPenaltyLedger(records: [a], now: now)
+        let right = PeekPenaltyLedger(records: [b], now: now)
+        left.merge(right, now: now)
+        XCTAssertEqual(Set(left.records.keys), [a.id, b.id])
+        let again = left
+        left.merge(right, now: now)
+        left.merge(again, now: now)
+        XCTAssertEqual(left, again, "Idempotent")
+        var edited = a
+        edited.minutes = 1
+        edited.expiresAt = now.addingTimeInterval(60)
+        left.insert(edited, now: now)
+        XCTAssertEqual(left.records[a.id]?.minutes, 2, "A lowered copy never lowers it")
+        XCTAssertEqual(left.records[a.id]?.expiresAt, a.expiresAt)
+    }
+
+    func testCorruptRecordsAreClampedNotDropped() {
+        var huge = penalty(500, days: 365)
+        huge.startedAt = now.addingTimeInterval(30 * day)
+        huge.expiresAt = now.addingTimeInterval(400 * day)
+        var zero = penalty(0)
+        zero.minutes = -3
+        let ledger = PeekPenaltyLedger(records: [huge, zero], now: now)
+        let clampedHuge = ledger.records[huge.id]!
+        XCTAssertEqual(clampedHuge.minutes, 30)
+        XCTAssertEqual(clampedHuge.startedAt, now.addingTimeInterval(PeekPenalty.futureSkew))
+        XCTAssertEqual(clampedHuge.expiresAt, now.addingTimeInterval(PeekPenalty.futureSkew + 14 * day))
+        XCTAssertEqual(ledger.records[zero.id]?.minutes, 1, "Never under a minute")
+        XCTAssertEqual(Peek.effectiveMinutes(configured: 30, penaltyMinutes: ledger.totalMinutes(at: now)), 1)
+    }
+
+    func testStoreUnionsCloudAndLocalCopyAndPrunesOnlyAfterExpiry() throws {
+        let cloud = FakeCloud()
+        let local = InMemoryKeyValueLedger()
+        let store = ICloudPeekPenaltyStore(ledger: local, cloud: cloud)
+        let mine = penalty(2)
+        store.record(mine, at: now)
+        let key = ICloudPeekPenaltyStore.recordPrefix + mine.id.uuidString
+        XCTAssertNotNil(cloud.stored[key], "Published")
+        // Another device's cost arrives through iCloud.
+        let theirs = penalty(1, started: now.addingTimeInterval(60))
+        cloud.stored[ICloudPeekPenaltyStore.recordPrefix + theirs.id.uuidString] = try JSONEncoder().encode(theirs)
+        XCTAssertEqual(store.reconcile(at: now.addingTimeInterval(120)).totalMinutes(at: now.addingTimeInterval(120)), 3)
+        // Deleting a key from iCloud does not remove it: the local copy writes it back.
+        cloud.stored[key] = nil
+        XCTAssertEqual(store.reconcile(at: now.addingTimeInterval(180)).totalMinutes(at: now.addingTimeInterval(180)), 3)
+        XCTAssertNotNil(cloud.stored[key], "Written back")
+        // Editing the iCloud copy down is undone too.
+        var lowered = mine
+        lowered.minutes = 1
+        cloud.stored[key] = try JSONEncoder().encode(lowered)
+        store.reconcile(at: now.addingTimeInterval(240))
+        XCTAssertEqual(try JSONDecoder().decode(PeekPenalty.self, from: try XCTUnwrap(cloud.stored[key] as? Data)).minutes, 2)
+        // Wiping the local copy: iCloud brings it back.
+        local.removeObject(forKey: ICloudPeekPenaltyStore.localKey)
+        XCTAssertEqual(store.reconcile(at: now.addingTimeInterval(300)).totalMinutes(at: now.addingTimeInterval(300)), 3)
+        // Not pruned a second early (trusted time), gone after.
+        let justBefore = mine.expiresAt.addingTimeInterval(-1)
+        XCTAssertNotNil(store.reconcile(at: justBefore).records[mine.id])
+        XCTAssertNotNil(cloud.stored[key])
+        let after = theirs.expiresAt
+        XCTAssertTrue(store.reconcile(at: after).records.isEmpty)
+        XCTAssertNil(cloud.stored[key], "Expired keys removed")
+    }
+
+    func testWithdrawTakesBackACostWhosePeekNeverStarted() {
+        let cloud = FakeCloud()
+        let store = ICloudPeekPenaltyStore(ledger: InMemoryKeyValueLedger(), cloud: cloud)
+        let cost = penalty(2)
+        store.record(cost, at: now, publish: false)
+        XCTAssertTrue(cloud.stored.isEmpty, "Not published before the peek starts")
+        store.withdraw(cost.id, at: now)
+        XCTAssertTrue(store.reconcile(at: now).records.isEmpty)
+    }
+
+    func testHistoryRecordsTheCostOnlyForABonusPeek() {
+        let id = UUID()
+        var pass = LocalPass(kind: .peek, ruleIDs: [id], startedAt: now, endsAt: now.addingTimeInterval(480), bonus: true)
+        XCTAssertEqual(BypassEvent.hallPass(pass, names: [id: "Social"], bonusCostMinutes: 2).first?.bonusCostMinutes, 2)
+        pass.bonus = false
+        XCTAssertNil(BypassEvent.hallPass(pass, names: [id: "Social"], bonusCostMinutes: 2).first?.bonusCostMinutes)
+    }
+}

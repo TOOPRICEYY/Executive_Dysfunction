@@ -36,6 +36,11 @@ final class AppModel: ObservableObject {
     private let temporaryAccessCloudStore = ICloudTemporaryAccessStore(
         ledger: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard
     )
+    /// Bonus peek costs: synced through iCloud, with the app group (out of
+    /// the person's reach) holding the protected local copy.
+    let peekPenaltyStore = ICloudPeekPenaltyStore(
+        ledger: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard
+    )
 
     var activeTimedLockdowns: [TimedLockdownSession] { timedLockdowns.filter { $0.isActive(at: Date()) } }
     var lockdownExpirations: [UUID: Date] { TimedLockdownSession.expirations(timedLockdowns, at: Date()) }
@@ -1813,7 +1818,7 @@ extension AppModel {
     /// Records the use, lifts the shields and schedules the end monitor.
     /// Undone (use refunded) if Screen Time will not schedule its end.
     @discardableResult
-    func startLocalPass(_ source: LocalPass) -> Bool {
+    func startLocalPass(_ source: LocalPass, bonusCostMinutes: Int? = nil) -> Bool {
         if let problem = localPassStorageProblem {
             errorMessage = problem
             return false
@@ -1841,7 +1846,7 @@ extension AppModel {
             return false
         }
         let names = Dictionary(rules.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-        BypassHistoryStore.record(BypassEvent.hallPass(pass, names: names),
+        BypassHistoryStore.record(BypassEvent.hallPass(pass, names: names, bonusCostMinutes: bonusCostMinutes),
                                   defaults: SharedConfiguration.bypassHistoryDefaults, at: Date())
         objectWillChange.send()
         return true
@@ -1856,6 +1861,29 @@ extension AppModel {
         }
         synchronize()
         objectWillChange.send()
+        return true
+    }
+
+    /// Every unexpired bonus peek cost, unioned with iCloud and the local
+    /// copy, judged by trusted time.
+    func peekPenalties() -> [PeekPenalty] {
+        let now = CloudTrustedTime.now()
+        return peekPenaltyStore.reconcile(at: now).unexpired(at: now)
+    }
+
+    var peekPenaltyDeviceID: UUID { peekPenaltyStore.deviceID }
+
+    /// Records the cost locally, starts the bonus peek like any peek, then
+    /// publishes the cost. A peek that cannot start takes its cost back.
+    @discardableResult
+    func startBonusPeek(_ pass: LocalPass, penalty: PeekPenalty) -> Bool {
+        let now = CloudTrustedTime.now()
+        peekPenaltyStore.record(penalty, at: now, publish: false)
+        guard startLocalPass(pass, bonusCostMinutes: penalty.minutes) else {
+            peekPenaltyStore.withdraw(penalty.id, at: now)
+            return false
+        }
+        peekPenaltyStore.reconcile(at: now)
         return true
     }
 

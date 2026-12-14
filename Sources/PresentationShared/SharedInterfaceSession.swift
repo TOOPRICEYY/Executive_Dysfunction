@@ -502,7 +502,8 @@ final class SharedInterfaceSession: ObservableObject {
         let coverage = coverageHolders(liveRules: liveRules, baselineIDs: baselineIDs, now: now)
         let overlapGroups = accessOverlapGroups(liveRules: liveRules, baselineIDs: baselineIDs,
                                                 blockingConfirmed: blockingConfirmed, now: now)
-        let localVerdicts = localPassVerdicts(now: now)
+        let peekPenalties = model.peekPenalties()
+        let localVerdicts = localPassVerdicts(now: now, penalties: peekPenalties)
         let groups: [[String: Any]] = try model.baseline.blockingGroups.map { original in
             let group = original.owningTargets(from: model.activityGroups, containerPolicy: model.baseline.modificationPolicy)
             var value = try object(SharedInterfaceGroup(group))
@@ -593,9 +594,13 @@ final class SharedInterfaceSession: ObservableObject {
                 value["hallPassEligible"] = verdictObject(verdict.hallPass)
                 value["peekEligible"] = verdictObject(verdict.peek)
                 if let at = verdict.peekAvailableAt { value["peekAvailableAt"] = iso(at) }
+                var bonus = verdictObject(verdict.bonus)
+                bonus["minutes"] = verdict.peekMinutes
+                bonus["cost"] = Peek.bonusCost(minutes: verdict.peekMinutes)
+                value["bonusPeek"] = bonus
             }
             if onDevice, case .paused = state, let local = localPassUntil(group.id, now: now) {
-                let label = "\(local.kind.title) until \(Self.shortTime(local.until))"
+                let label = "\(local.bonus ? "Bonus peek" : local.kind.title) until \(Self.shortTime(local.until))"
                 value[local.kind == .hallPass ? "hallPassUntil" : "peekUntil"] = iso(local.until)
                 value["detail"] = "\(label). Paused on this \(Self.deviceName) only; your other devices keep blocking."
                 value["now"] = ["state": "paused", "headline": label, "changesAt": iso(local.until)] as [String: Any]
@@ -685,13 +690,17 @@ final class SharedInterfaceSession: ObservableObject {
                 if let explanation = event.reflection { value["explanation"] = explanation }
             case .peek:
                 value["reason"] = "peek"
+                if let cost = event.bonusCostMinutes {
+                    value["reason"] = "bonusPeek"
+                    value["bonusCostMinutes"] = min(Peek.minutesRange.upperBound, max(1, cost))
+                }
             default: break
             }
             return value
         }
         var capabilities = ["editGroups", "temporaryAccess", "pickApplications", "retreats", "lockdown", "diagnostics", "enforcementControl",
             "appearance", "presets", "lockdownForm", "diagnosticsReport", "retreatForm", "groupDetails", "cancelUnlock", "retreatChanges",
-            "recreateRetreat", "diagnosticsExport", "syncNow", "deviceRules", "hallPass", "peek"]
+            "recreateRetreat", "diagnosticsExport", "syncNow", "deviceRules", "hallPass", "peek", "bonusPeek"]
         #if os(macOS)
         capabilities += ["lockdownPolicy", "debugTrace", "otherTargets"]
         #else
@@ -705,7 +714,7 @@ final class SharedInterfaceSession: ObservableObject {
             "summary": ["headline": summary.headline, "next": summary.nextLine(now: now) ?? NSNull()] as [String: Any],
             "retreatGroups": retreatGroups, "schedule": ["days": scheduleDays(now: now)], "presets": presets]
         result["hallPass"] = hallPassObject(now: now)
-        result["peek"] = peekObject(now: now, verdicts: localVerdicts)
+        result["peek"] = peekObject(now: now, verdicts: localVerdicts, penalties: peekPenalties)
         let selection = model.deviceRules
         result["deviceRules"] = [
             "deviceName": Self.deviceName,
@@ -1365,11 +1374,11 @@ final class SharedInterfaceSession: ObservableObject {
     /// The hall pass or peek pausing this group on this device now, if any:
     /// never a group held by a lockdown, left off this device, or whose
     /// enforced policy turned them off (the enforcers check the same).
-    private func localPassUntil(_ id: UUID, now: Date) -> (kind: LocalPassKind, until: Date)? {
+    private func localPassUntil(_ id: UUID, now: Date) -> (kind: LocalPassKind, until: Date, bonus: Bool)? {
         guard model.deviceRules.enforces(id), (model.lockdownExpirations[id] ?? .distantPast) <= now,
               model.allowsLocalPasses(for: id) else { return nil }
         return model.runningLocalPasses.filter { $0.ruleIDs.contains(id) }
-            .map { ($0.kind, $0.boundedEnd) }.max { $0.1 < $1.1 }
+            .map { ($0.kind, $0.boundedEnd, $0.bonus) }.max { $0.1 < $1.1 }
     }
     private func runningRetreatName(holding id: UUID) -> String? {
         model.retreats.first { retreat in
@@ -1385,17 +1394,21 @@ final class SharedInterfaceSession: ObservableObject {
         #endif
     }
     typealias LocalPassVerdicts = [UUID: (name: String, hallPass: HallPassEligibility.Verdict,
-                                          peek: HallPassEligibility.Verdict, peekAvailableAt: Date?)]
-    /// Each Blocking Group's hall-pass and peek verdict. The snapshot shows
-    /// these and the commands check against these, so they never disagree.
-    /// A peek's verdict includes the group's own peek: one per group per
-    /// interval, so peeking one group never uses another's.
-    private func localPassVerdicts(now: Date) -> LocalPassVerdicts {
+                                          peek: HallPassEligibility.Verdict, peekAvailableAt: Date?,
+                                          bonus: HallPassEligibility.Verdict, peekMinutes: Int)]
+    /// Each Blocking Group's hall-pass, peek and bonus-peek verdict. The
+    /// snapshot shows these and the commands check against these, so they
+    /// never disagree. A peek's verdict includes the group's own peek: one per
+    /// group per interval, so peeking one group never uses another's. A bonus
+    /// peek needs everything a peek does except that its own peek is used.
+    private func localPassVerdicts(now: Date, penalties: [PeekPenalty]) -> LocalPassVerdicts {
         let trusted = CloudTrustedTime.now()
         let hallPass = model.runningLocalPass(.hallPass)
         let peeks = model.runningLocalPasses(.peek)
         let uses = model.localPassLedger(.peek).peekUses()
-        let interval = model.peekSettings.effective(at: trusted).intervalHours
+        let terms = model.peekSettings.effective(at: trusted)
+        let minutes = Peek.effectiveMinutes(configured: terms.minutes,
+                                            penaltyMinutes: penalties.reduce(0) { $0 + $1.minutes })
         let storageProblem = model.localPassStorageProblem
         var result: LocalPassVerdicts = [:]
         for group in model.baseline.blockingGroups {
@@ -1403,24 +1416,29 @@ final class SharedInterfaceSession: ObservableObject {
                 isOnDevice: model.deviceRules.enforces(group.id), isEnabled: group.isEnabled,
                 lockdownUntil: model.lockdownExpirations[group.id], retreatName: runningRetreatName(holding: group.id),
                 allowsHallPasses: model.allowsLocalPasses(for: group.id), deviceName: Self.deviceName, now: now)
-            let availableAt = Peek.availableAt(for: group.id, uses: uses, intervalHours: interval, now: trusted)
-            var peek = hall
+            let availableAt = Peek.availableAt(for: group.id, uses: uses, intervalHours: terms.intervalHours, now: trusted)
+            // Everything but the group's own interval.
+            var otherwise = hall
             if hall.ok {
                 let running = peeks.first { $0.ruleIDs.contains(group.id) }
                 if hallPass?.ruleIDs.contains(group.id) == true {
-                    peek = .init(ok: false, reason: "Already paused by the hall pass.")
+                    otherwise = .init(ok: false, reason: "Already paused by the hall pass.")
                 } else if let running {
-                    peek = .init(ok: false, reason: "A peek is running until \(Self.shortTime(running.boundedEnd)).")
+                    otherwise = .init(ok: false, reason: "A \(running.bonus ? "bonus peek" : "peek") is running until \(Self.shortTime(running.boundedEnd)).")
                 } else if !enforcementOn || !groupState(group, now: now).isBlocking {
-                    peek = .init(ok: false, reason: "Not blocking right now.")
-                } else if let reason = Peek.unavailableReason(for: group.id, availableAt: availableAt, active: peeks,
-                                                             now: trusted, format: Self.shortTime) {
-                    peek = .init(ok: false, reason: reason)
+                    otherwise = .init(ok: false, reason: "Not blocking right now.")
                 } else if let storageProblem {
-                    peek = .init(ok: false, reason: storageProblem)
+                    otherwise = .init(ok: false, reason: storageProblem)
                 }
             }
-            result[group.id] = (group.name, hall, peek, model.deviceRules.enforces(group.id) ? availableAt : nil)
+            var peek = otherwise
+            if otherwise.ok, let reason = Peek.unavailableReason(for: group.id, availableAt: availableAt, active: peeks,
+                                                               now: trusted, format: Self.shortTime) {
+                peek = .init(ok: false, reason: reason)
+            }
+            let bonus = Peek.bonusVerdict(otherwise: otherwise, regularAvailableAt: availableAt, minutes: minutes)
+            result[group.id] = (group.name, hall, peek, model.deviceRules.enforces(group.id) ? availableAt : nil,
+                                bonus, minutes)
         }
         return result
     }
@@ -1449,26 +1467,40 @@ final class SharedInterfaceSession: ObservableObject {
     /// This device's peeks: the settings, how many groups can peek now, when
     /// the next group's peek comes back, and every running peek (one group
     /// each).
-    private func peekObject(now: Date, verdicts: LocalPassVerdicts) -> [String: Any] {
+    private func peekObject(now: Date, verdicts: LocalPassVerdicts, penalties: [PeekPenalty]) -> [String: Any] {
         let trusted = CloudTrustedTime.now()
         let settings = model.peekSettings
         let terms = settings.effective(at: trusted)
+        let effective = Peek.effectiveMinutes(configured: terms.minutes,
+                                              penaltyMinutes: penalties.reduce(0) { $0 + $1.minutes })
         var value: [String: Any] = ["minutes": terms.minutes, "intervalHours": terms.intervalHours,
+                                    "effectiveMinutes": effective, "bonusPenaltyDays": terms.bonusPenaltyDays,
                                     "availableCount": verdicts.values.filter { $0.peek.ok }.count]
+        if !penalties.isEmpty {
+            value["penalties"] = penalties.map { ["minutes": $0.minutes, "expiresAt": iso($0.expiresAt)] as [String: Any] }
+        }
         let comingBack = verdicts.values.filter { $0.hallPass.ok }.compactMap { $0.peekAvailableAt }
         if let next = comingBack.min() { value["nextAvailableAt"] = iso(next) }
         if let reason = model.localPassStorageProblem { value["unavailableReason"] = reason }
         if let waiting = settings.waiting(at: trusted) {
-            value["pending"] = ["minutes": waiting.value.minutes, "intervalHours": waiting.value.intervalHours,
-                                "effectiveAt": iso(waiting.effectiveAt)] as [String: Any]
+            if waiting.value.minutes != terms.minutes || waiting.value.intervalHours != terms.intervalHours {
+                value["pending"] = ["minutes": waiting.value.minutes, "intervalHours": waiting.value.intervalHours,
+                                    "effectiveAt": iso(waiting.effectiveAt)] as [String: Any]
+            }
+            if waiting.value.bonusPenaltyDays != terms.bonusPenaltyDays {
+                value["pendingBonusPenaltyDays"] = ["value": waiting.value.bonusPenaltyDays,
+                                                    "effectiveAt": iso(waiting.effectiveAt)] as [String: Any]
+            }
         }
         let running = model.runningLocalPasses(.peek).flatMap { pass in
             pass.ruleIDs.map { (groupID: $0, pass: pass) }
         }.sorted { $0.pass.boundedEnd < $1.pass.boundedEnd }
         if !running.isEmpty {
             value["activePeeks"] = running.map {
-                ["groupID": $0.groupID.uuidString, "startedAt": iso($0.pass.startedAt),
-                 "endsAt": iso($0.pass.boundedEnd)] as [String: Any]
+                var entry: [String: Any] = ["groupID": $0.groupID.uuidString, "startedAt": iso($0.pass.startedAt),
+                                            "endsAt": iso($0.pass.boundedEnd)]
+                if $0.pass.bonus { entry["bonus"] = true }
+                return entry
             }
         }
         return value
@@ -1494,7 +1526,7 @@ final class SharedInterfaceSession: ObservableObject {
             guard let minutes = c["minutes"] as? Int, let reason = c["reason"] as? String else {
                 throw SharedInterfaceError("Choose how long, and explain what you are doing and why.")
             }
-            let verdicts = localPassVerdicts(now: now)
+            let verdicts = localPassVerdicts(now: now, penalties: model.peekPenalties())
             let ledger = model.localPassLedger(.hallPass)
             let pass: LocalPass
             do {
@@ -1524,29 +1556,61 @@ final class SharedInterfaceSession: ObservableObject {
             message = "The change was cancelled."
         case "usePeek":
             if let problem = model.localPassStorageProblem { throw SharedInterfaceError(problem) }
-            let verdicts = localPassVerdicts(now: now)
+            let penalties = model.peekPenalties()
+            let verdicts = localPassVerdicts(now: now, penalties: penalties)
             let pass: LocalPass
             do {
-                // One group per peek, from that group's own allowance.
+                // One group per peek, from that group's own allowance, as
+                // long as bonus peek costs leave it.
                 pass = try Peek.validate(
                     groupID: try Peek.requestedGroupID(c), terms: model.peekSettings.effective(at: trusted),
                     uses: model.localPassLedger(.peek).peekUses(), active: model.runningLocalPasses(.peek),
                     candidates: verdicts.map { .init(id: $0.key, name: $0.value.name, verdict: $0.value.peek) },
-                    startedAt: trusted, format: Self.shortTime)
+                    startedAt: trusted, penaltyMinutes: penalties.reduce(0) { $0 + $1.minutes }, format: Self.shortTime)
             } catch let refusal as HallPassRequest.Refusal { throw SharedInterfaceError(refusal.message) }
             model.errorMessage = nil
             try ensure(model.startLocalPass(pass))
             let names = pass.ruleIDs.compactMap { verdicts[$0]?.name }
             message = "Peek: \(HallPass.joinedNames(names)) open on this \(Self.deviceName) until \(Self.shortTime(pass.boundedEnd))."
+        case "useBonusPeek":
+            if let problem = model.localPassStorageProblem { throw SharedInterfaceError(problem) }
+            let penalties = model.peekPenalties()
+            let verdicts = localPassVerdicts(now: now, penalties: penalties)
+            let terms = model.peekSettings.effective(at: trusted)
+            let started: (pass: LocalPass, penalty: PeekPenalty)
+            do {
+                started = try Peek.validateBonus(
+                    groupID: try Peek.requestedGroupID(c), terms: terms,
+                    penaltyMinutes: penalties.reduce(0) { $0 + $1.minutes }, active: model.runningLocalPasses(.peek),
+                    candidates: verdicts.map { .init(id: $0.key, name: $0.value.name, verdict: $0.value.bonus) },
+                    startedAt: trusted, deviceID: model.peekPenaltyDeviceID)
+            } catch let refusal as HallPassRequest.Refusal { throw SharedInterfaceError(refusal.message) }
+            model.errorMessage = nil
+            try ensure(model.startBonusPeek(started.pass, penalty: started.penalty))
+            let names = started.pass.ruleIDs.compactMap { verdicts[$0]?.name }
+            let after = Peek.effectiveMinutes(configured: terms.minutes,
+                penaltyMinutes: penalties.reduce(0) { $0 + $1.minutes } + started.penalty.minutes)
+            message = "Bonus peek: \(HallPass.joinedNames(names)) open on this \(Self.deviceName) until \(Self.shortTime(started.pass.boundedEnd)). Peeks are \(after) min until \(Self.shortTime(started.penalty.expiresAt))."
         case "setPeekSettings":
             guard let minutes = c["minutes"] as? Int, Peek.minutesRange.contains(minutes),
                   let hours = c["intervalHours"] as? Int, Peek.intervalHoursRange.contains(hours) else {
                 throw SharedInterfaceError("Choose a peek of 1 to 30 minutes, every 1 to 24 hours.")
             }
-            let next = model.peekSettings.setting(PeekTerms(minutes: minutes, intervalHours: hours), at: trusted)
+            let requestedDays: Int
+            if let raw = c["bonusPenaltyDays"] {
+                guard let days = raw as? Int, Peek.bonusPenaltyDaysRange.contains(days) else {
+                    throw SharedInterfaceError("Choose a bonus peek cost lasting 1 to 14 days.")
+                }
+                requestedDays = days
+            } else {
+                // Absent: keep what is asked for now (a waiting value, else the one in force).
+                requestedDays = (model.peekSettings.waiting(at: trusted)?.value ?? model.peekSettings.effective(at: trusted)).bonusPenaltyDays
+            }
+            let next = model.peekSettings.setting(PeekTerms(minutes: minutes, intervalHours: hours,
+                                                            bonusPenaltyDays: requestedDays), at: trusted)
             try ensure(model.updateLocalPassSettings { $0.peeks = next })
-            message = next.pending.map { "Changes to \($0.value.minutes) min every \($0.value.intervalHours) h on \(Self.shortTime($0.effectiveAt))." }
-                ?? "Peeks: \(minutes) min every \(hours) h."
+            message = next.pending.map { "Changes to \($0.value.minutes) min every \($0.value.intervalHours) h, bonus peek cost \($0.value.bonusPenaltyDays) days, on \(Self.shortTime($0.effectiveAt))." }
+                ?? "Peeks: \(minutes) min every \(hours) h; a bonus peek's cost lasts \(requestedDays) days."
         case "cancelPeekChange":
             let next = model.peekSettings.cancellingPending(at: trusted)
             try ensure(model.updateLocalPassSettings { $0.peeks = next })

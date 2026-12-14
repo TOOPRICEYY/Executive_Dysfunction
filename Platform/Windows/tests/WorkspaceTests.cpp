@@ -754,6 +754,197 @@ void PeekTests() {
         Check(PeekOf(f.w, t + 600 + week).at("minutes") == 15, "longer peek applies after seven days");
     }
 }
+Json UseBonus(Workspace& w, const std::string& groupID, int64_t now) { return Run(w, {{"type", "useBonusPeek"}, {"groupID", groupID}}, now); }
+Json SetPeekDays(Workspace& w, int minutes, int hours, const Json& days, int64_t now) {
+    return Run(w, {{"type", "setPeekSettings"}, {"minutes", minutes}, {"intervalHours", hours}, {"bonusPenaltyDays", days}}, now);
+}
+Json BonusOf(const Workspace& w, int64_t now, size_t index = 0) { return SnapAt(w, now, index).at("bonusPeek"); }
+// One enforced group whose regular peek was used a minute before `now`, with the given saved state.
+Json UsedPeekDocument(int64_t now, int minutes) {
+    Json saved = Workspace::Empty(); saved["enabled"] = true; saved["groups"].push_back(Group());
+    saved["peekMinutes"] = minutes; saved["peekUses"] = {{"test", now - 60}};
+    return saved;
+}
+Json Penalty(const std::string& id, const Json& startedAt, const Json& minutes, const Json& expiresAt) {
+    return {{"id", id}, {"startedAt", startedAt}, {"minutes", minutes}, {"expiresAt", expiresAt}};
+}
+void BonusPeekTests() {
+    const int64_t t = 20000000, hour = 3600, day = 86400, week = 7 * 86400;
+    // The cost is ceil(L/5) of the effective length L, and a bonus peek lasts exactly L minutes; refused when nothing would be left.
+    for (const auto& [length, cost] : std::vector<std::pair<int, int>>{{8, 2}, {6, 2}, {5, 1}, {4, 1}, {3, 1}, {2, 1}, {30, 6}}) {
+        Json disk; Workspace w(UsedPeekDocument(t, length), [&](const Json& value){ disk = value; });
+        Check(BonusOf(w, t) == Json{{"ok", true}, {"minutes", length}, {"cost", cost}}, "bonus peek offered with its length and cost");
+        UseBonus(w, "test", t);
+        Check(disk.at("peekPenalties").size() == 1 && disk.at("peekPenalties")[0].at("minutes") == cost
+            && disk.at("peekPenalties")[0].at("expiresAt") == t + 4 * day && disk.at("peekPenalties")[0].at("startedAt") == t, "cost recorded for four days");
+        Check(PeekOf(w, t).at("effectiveMinutes") == length - cost && PeekOf(w, t).at("minutes") == length, "peeks shortened by the cost; the setting stays");
+        Check(!Blocked(w, t + length * 60 - 1) && Blocked(w, t + length * 60), "a bonus peek lasts exactly its length");
+    }
+    {
+        Json disk; Workspace w(UsedPeekDocument(t, 1), [&](const Json& value){ disk = value; });
+        Check(BonusOf(w, t) == Json{{"ok", false}, {"reason", "Peeks are already at 1 minute."}, {"minutes", 1}, {"cost", 1}}, "no bonus peek at one minute");
+        Check(RejectsWith([&]{ UseBonus(w, "test", t); }, "Test apps: Peeks are already at 1 minute."), "a one-minute bonus peek refused");
+        Check(disk.is_null(), "refused bonus peek stores nothing");
+    }
+    // Offered only once the regular peek is used, and never while a peek runs; it never moves the regular peek's timer.
+    {
+        Fixture f(0, t);
+        const auto s = f.w.Snapshot(t, 2, 600);
+        bool advertised = false; for (const auto& c : s.at("capabilities")) advertised = advertised || c == "bonusPeek";
+        const auto& p = s.at("peek");
+        Check(advertised && p.at("effectiveMinutes") == 8 && p.at("bonusPenaltyDays") == 4 && !p.contains("penalties") && !p.contains("pendingBonusPenaltyDays"),
+            "bonus peek defaults reported");
+        Check(BonusOf(f.w, t) == Json{{"ok", false}, {"reason", "Your regular peek is available."}, {"minutes", 8}, {"cost", 2}}, "no bonus while the regular peek is available");
+        Check(RejectsWith([&]{ UseBonus(f.w, "test", t); }, "Test apps: Your regular peek is available."), "bonus refused while the regular peek is available");
+        Check(RejectsWith([&]{ Run(f.w, {{"type", "useBonusPeek"}}, t); }, "Choose a blocking group") && RejectsWith([&]{ UseBonus(f.w, "missing", t); }, "no longer exists"),
+            "bonus peek needs an existing group");
+        UsePeek(f.w, "test", t);
+        Check(BonusOf(f.w, t + 60).at("reason") == "A peek is running until " + ISOTime(t + 480) + "." && RejectsWith([&]{ UseBonus(f.w, "test", t + 60); }, "A peek is running"),
+            "no bonus during the regular peek");
+        Check(BonusOf(f.w, t + 480).at("ok") == true && PeekReason(f.w, t + 480, 0) == "Next peek at " + ISOTime(t + 8 * hour) + ".", "bonus offered once the regular peek is used");
+        const auto reply = UseBonus(f.w, "test", t + 600);
+        Check(reply.at("message").get<std::string>() == "Bonus peek: Test apps open on this device until " + ISOTime(t + 600 + 480) + ". Peeks are 6 minutes now; these 2 minutes come back at "
+            + ISOTime(t + 600 + 4 * day) + ".", "bonus peek reply");
+        const auto& rp = reply.at("snapshot").at("peek");
+        Check(rp.at("activePeeks") == Json::array({{{"groupID", "test"}, {"startedAt", ISOTime(t + 600)}, {"endsAt", ISOTime(t + 1080)}, {"bonus", true}}})
+            && rp.at("penalties") == Json::array({{{"minutes", 2}, {"expiresAt", ISOTime(t + 600 + 4 * day)}}}) && rp.at("effectiveMinutes") == 6 && rp.at("minutes") == 8,
+            "running bonus peek and its cost reported");
+        const auto g = Snap(f.w, t + 700);
+        Check(g.at("status") == "suspended" && g.at("now").at("headline").get<std::string>() == "Bonus peek until " + ISOTime(t + 1080)
+            && g.at("peekUntil").get<std::string>() == ISOTime(t + 1080) && g.at("bonusPeek").at("reason").get<std::string>().find("A peek is running") == 0,
+            "group paused by the bonus peek");
+        Check(RejectsWith([&]{ UseBonus(f.w, "test", t + 700); }, "A peek is running") && RejectsWith([&]{ UsePeek(f.w, "test", t + 700); }, "A peek is running"),
+            "a bonus peek cannot be extended");
+        Check(f.disk.at("peekUses") == Json{{"test", t}} && g.at("peekAvailableAt").get<std::string>() == ISOTime(t + 8 * hour), "the regular peek's timer is untouched");
+        const auto& history = f.disk.at("history");
+        Check(history.size() == 2 && history[1].at("reason") == "bonusPeek" && history[1].at("bonusCostMinutes") == 2
+            && history[1].at("endsAt").get<std::string>() == ISOTime(t + 1080), "bonus peek recorded in history with its cost");
+        // The regular peek comes back on its own schedule and lasts the effective length.
+        Check(SnapAt(f.w, t + 8 * hour, 0).at("peekEligible").at("ok") == true && BonusOf(f.w, t + 8 * hour).at("reason") == "Your regular peek is available.",
+            "regular peek back at its interval");
+        UsePeek(f.w, "test", t + 8 * hour);
+        Check(!Blocked(f.w, t + 8 * hour + 359) && Blocked(f.w, t + 8 * hour + 360) && f.disk.at("peekActives").back().at("minutes") == 6,
+            "a regular peek lasts the effective length");
+    }
+    // Costs stack, each comes back at its own expiry, and expired ones are pruned.
+    {
+        Json disk; Workspace w(UsedPeekDocument(t, 8), [&](const Json& value){ disk = value; });
+        UseBonus(w, "test", t);
+        Check(BonusOf(w, t + 480) == Json{{"ok", true}, {"minutes", 6}, {"cost", 2}}, "the next bonus peek is shorter and costs its own share");
+        const int64_t second = t + 2 * hour;
+        UseBonus(w, "test", second);
+        Check(!Blocked(w, second + 359) && Blocked(w, second + 360), "the second bonus peek lasts the effective length");
+        auto p = PeekOf(w, second);
+        Check(p.at("effectiveMinutes") == 4 && p.at("penalties") == Json::array({{{"minutes", 2}, {"expiresAt", ISOTime(t + 4 * day)}},
+            {{"minutes", 2}, {"expiresAt", ISOTime(second + 4 * day)}}}), "costs stack, soonest first");
+        Check(PeekOf(w, t + 4 * day - 1).at("effectiveMinutes") == 4 && PeekOf(w, t + 4 * day).at("effectiveMinutes") == 6
+            && PeekOf(w, t + 4 * day).at("penalties").size() == 1, "the first cost comes back at its expiry");
+        Run(w, {{"type", "setEnforcement"}, {"enabled", true}}, t + 4 * day);
+        Check(disk.at("peekPenalties").size() == 1 && disk.at("peekPenalties")[0].at("expiresAt") == second + 4 * day, "only expired costs are pruned");
+        Check(PeekOf(w, second + 4 * day - 1).at("effectiveMinutes") == 6, "the second cost counts until its own expiry");
+        p = PeekOf(w, second + 4 * day);
+        Check(p.at("effectiveMinutes") == 8 && !p.contains("penalties"), "every cost back after expiry");
+        Run(w, {{"type", "setEnforcement"}, {"enabled", true}}, second + 4 * day);
+        Check(!disk.contains("peekPenalties"), "no costs stored once all expired");
+    }
+    // The effective length never drops below one minute.
+    {
+        Json saved = UsedPeekDocument(t, 8); saved["peekUses"] = Json::object();
+        saved["peekPenalties"] = Json::array({Penalty("a", t, 5, t + day), Penalty("b", t, 5, t + day)});
+        Json disk; Workspace w(saved, [&](const Json& value){ disk = value; });
+        Check(PeekOf(w, t).at("effectiveMinutes") == 1, "effective length floors at one minute");
+        UsePeek(w, "test", t);
+        Check(!Blocked(w, t + 59) && Blocked(w, t + 60), "a regular peek at the floor lasts one minute");
+        Check(BonusOf(w, t + 60).at("reason") == "Peeks are already at 1 minute.", "no bonus peek at the floor");
+    }
+    // Corrupt saved costs are clamped, never refused or dropped early, so editing one can never loosen peeks.
+    {
+        const auto effective = [&](const Json& penalty) {
+            Json saved = UsedPeekDocument(t, 8); saved["peekPenalties"] = Json::array({penalty});
+            Workspace w(saved, [](auto&){}); return PeekOf(w, t).at("effectiveMinutes").get<int>();
+        };
+        Check(effective(Penalty("a", t, 1000, t + day)) == 1, "a cost over 30 minutes counts as 30");
+        Check(effective(Penalty("a", t, 0, t + day)) == 7 && effective(Penalty("a", t, -5, t + day)) == 7, "a cost under 1 minute counts as 1");
+        Check(effective(Penalty("a", t, Json(UINT64_MAX), t + day)) == 1, "a huge cost counts as 30");
+        Json saved = UsedPeekDocument(t, 8);
+        saved["peekPenalties"] = Json::array({Penalty("long", t, 2, t + 365 * day), Penalty("future", t + 10 * day, 1, t + 30 * day),
+            Penalty("old", t - 2 * day, 3, t - day), Penalty("forever", Json(UINT64_MAX), 1, Json(UINT64_MAX))});
+        Json disk; Workspace w(saved, [&](const Json& value){ disk = value; });
+        const auto p = PeekOf(w, t);
+        Check(p.at("effectiveMinutes") == 4 && p.at("penalties") == Json::array({{{"minutes", 2}, {"expiresAt", ISOTime(t + 14 * day)}},
+            {{"minutes", 1}, {"expiresAt", ISOTime(t + 300 + 14 * day)}}, {{"minutes", 1}, {"expiresAt", ISOTime(t + 300 + 14 * day)}}}),
+            "costs lasting over 14 days, or starting far ahead, are clamped; expired ones ignored");
+        Run(w, {{"type", "setEnforcement"}, {"enabled", true}}, t);
+        Check(disk.at("peekPenalties").size() == 3 && disk.at("peekPenalties")[1].at("startedAt") == t + 300 && disk.at("peekPenalties")[1].at("expiresAt") == t + 300 + 14 * day,
+            "clamped costs saved on commit; the expired one pruned");
+        Workspace restored(disk, [](auto&){});
+        Check(PeekOf(restored, t + 14 * day).at("effectiveMinutes") == 6 && PeekOf(restored, t + 300 + 14 * day - 1).at("effectiveMinutes") == 6 && PeekOf(restored, t + 300 + 14 * day).at("effectiveMinutes") == 8,
+            "a clamped cost still expires");
+        auto damaged = [&](const char* key, const Json& value) {
+            Json doc = disk; doc[key] = value;
+            Reject([&]{ Workspace broken(doc, [](auto&){}); }, "damaged bonus peek state refused");
+        };
+        Json many = Json::array(); for (int i = 0; i < 257; ++i) many.push_back(Penalty("p" + std::to_string(i), t, 1, t + day));
+        damaged("peekPenalties", Json::object()); damaged("peekPenalties", many); damaged("peekPenalties", Json::array({Penalty("", t, 1, t + day)}));
+        damaged("peekPenalties", Json::array({Penalty("a", t, "2", t + day)})); damaged("peekPenalties", Json::array({Penalty("a", t, 1.5, t + day)}));
+        damaged("peekPenalties", Json::array({Json{{"id", "a"}, {"startedAt", t}, {"minutes", 1}}}));
+        damaged("peekBonusPenaltyDays", 0); damaged("peekBonusPenaltyDays", 15);
+        damaged("peekPending", Json{{"minutes", 8}, {"intervalHours", 8}, {"bonusPenaltyDays", 15}, {"effectiveAt", t}});
+        damaged("peekActives", Json::array({Json{{"groupID", "test"}, {"startedAt", t}, {"endsAt", t + 60}, {"bonus", "yes"}}}));
+    }
+    // A saved bonus peek never outlasts its own length.
+    {
+        Json saved = UsedPeekDocument(t, 8);
+        saved["peekActives"] = Json::array({{{"groupID", "test"}, {"startedAt", t}, {"endsAt", t + day}, {"minutes", 6}, {"bonus", true}}});
+        Workspace w(saved, [](auto&){});
+        Check(!Blocked(w, t + 359) && Blocked(w, t + 360) && PeekOf(w, t).at("activePeeks")[0].at("bonus") == true, "a bonus peek is bounded at its length");
+    }
+    // The cost duration: longer applies at once, shorter waits 7 days, costs already taken keep their expiry.
+    {
+        Fixture f(0, t); UsePeek(f.w, "test", t);
+        for (const Json& bad : {Json(0), Json(15), Json(2.5), Json("4")})
+            Check(RejectsWith([&]{ SetPeekDays(f.w, 8, 8, bad, t); }, "1 to 14 days"), "invalid cost duration refused");
+        UseBonus(f.w, "test", t + 600);
+        SetPeekDays(f.w, 8, 8, 10, t + 700);
+        auto p = PeekOf(f.w, t + 700);
+        Check(f.disk.at("peekBonusPenaltyDays") == 10 && p.at("bonusPenaltyDays") == 10 && !f.disk.contains("peekPending") && !p.contains("pendingBonusPenaltyDays"),
+            "a longer cost duration applies at once");
+        Check(p.at("penalties")[0].at("expiresAt").get<std::string>() == ISOTime(t + 600 + 4 * day), "a cost already taken keeps its expiry");
+        const auto reply = SetPeekDays(f.w, 8, 8, 2, t + 800);
+        Check(Mentions(reply.at("message"), "apply at " + ISOTime(t + 800 + week)), "shorter cost duration reply names its date");
+        p = PeekOf(f.w, t + 800);
+        Check(p.at("bonusPenaltyDays") == 10 && p.at("pendingBonusPenaltyDays") == Json{{"value", 2}, {"effectiveAt", ISOTime(t + 800 + week)}} && !p.contains("pending"),
+            "a shorter cost duration waits seven days; only it is shown waiting");
+        const auto revision = f.disk.at("revision");
+        SetPeek(f.w, 8, 8, t + 900);
+        Check(f.disk.at("revision") == revision && f.disk.at("peekPending").at("bonusPenaltyDays") == 2, "absent cost duration keeps the waiting one");
+        // A bonus peek taken while the shorter value waits costs for the duration in force.
+        UseBonus(f.w, "test", t + 2 * hour);
+        Check(f.disk.at("peekPenalties").back().at("expiresAt") == t + 2 * hour + 10 * day, "a new cost lasts the duration in force");
+        Check(PeekOf(f.w, t + 800 + week - 1).at("bonusPenaltyDays") == 10 && PeekOf(f.w, t + 800 + week).at("bonusPenaltyDays") == 2
+            && !PeekOf(f.w, t + 800 + week).contains("pendingBonusPenaltyDays"), "the shorter duration in force after seven days");
+        Check(PeekOf(f.w, t + 800 + week).at("penalties").back().at("expiresAt").get<std::string>() == ISOTime(t + 2 * hour + 10 * day), "earlier costs keep their expiry when it shortens");
+        Run(f.w, {{"type", "setEnforcement"}, {"enabled", true}}, t + 800 + week);
+        Check(f.disk.at("peekBonusPenaltyDays") == 2 && !f.disk.contains("peekPending"), "the shorter duration saved on the next commit");
+        SetPeekDays(f.w, 8, 8, 1, t + 800 + week);
+        Check(PeekOf(f.w, t + 800 + week).contains("pendingBonusPenaltyDays"), "another shorter duration waiting");
+        Run(f.w, {{"type", "cancelPeekChange"}}, t + 900 + week);
+        Check(!f.disk.contains("peekPending") && PeekOf(f.w, t + 900 + 2 * week).at("bonusPenaltyDays") == 2, "cancel drops a waiting cost duration");
+    }
+    // Mixed requests: the tightening parts apply at once, the rest waits.
+    {
+        Fixture f(0, t);
+        SetPeekDays(f.w, 15, 12, 6, t);
+        auto p = PeekOf(f.w, t);
+        Check(p.at("minutes") == 8 && p.at("intervalHours") == 12 && p.at("bonusPenaltyDays") == 6 && p.at("pending").at("minutes") == 15
+            && !p.contains("pendingBonusPenaltyDays"), "longer interval and cost duration now, longer peek pending");
+        SetPeekDays(f.w, 5, 12, 2, t + 60);
+        p = PeekOf(f.w, t + 60);
+        Check(p.at("minutes") == 5 && p.at("bonusPenaltyDays") == 6 && !p.contains("pending") && p.at("pendingBonusPenaltyDays").at("value") == 2,
+            "shorter peek now, shorter cost duration pending; pending shown only for what differs");
+        Check(PeekOf(f.w, t + 60 + week).at("bonusPenaltyDays") == 2 && PeekOf(f.w, t + 60 + week).at("minutes") == 5, "the waiting part applies after seven days");
+    }
+}
 int main() {
     try {
         int64_t now = 1000000; Json disk = Workspace::Empty(); bool failSave = false;
@@ -824,6 +1015,7 @@ int main() {
         LongDurationTests();
         HallPassTests();
         PeekTests();
+        BonusPeekTests();
         std::cout << checks << " workspace checks passed\n";
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

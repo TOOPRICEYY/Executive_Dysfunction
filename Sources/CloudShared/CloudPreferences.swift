@@ -1622,7 +1622,7 @@ enum CloudAppDefaultRetention {
 // that file on its own, without hall passes.
 extension BypassEvent {
     /// One event per group a hall pass or peek pauses; a hall pass's share its explanation.
-    static func hallPass(_ pass: LocalPass, names: [UUID: String]) -> [BypassEvent] {
+    static func hallPass(_ pass: LocalPass, names: [UUID: String], bonusCostMinutes: Int? = nil) -> [BypassEvent] {
         let minutes = max(1, min(HallPass.maximumMinutes,
                                  Int((pass.boundedEnd.timeIntervalSince(pass.startedAt) / 60).rounded())))
         return pass.ruleIDs.map { id in
@@ -1637,7 +1637,8 @@ extension BypassEvent {
             return BypassEvent(id: eventID, groupID: id, groupName: names[id] ?? "Blocking Group",
                                grantedAt: pass.startedAt, expiresAt: pass.boundedEnd, grantedMinutes: minutes,
                                source: pass.kind == .peek ? .peek : .hallPass,
-                               reflection: pass.kind == .peek ? nil : pass.reason)
+                               reflection: pass.kind == .peek ? nil : pass.reason,
+                               bonusCostMinutes: pass.kind == .peek && pass.bonus ? bonusCostMinutes : nil)
         }
     }
 }

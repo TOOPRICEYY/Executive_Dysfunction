@@ -170,3 +170,120 @@ private struct UbiquitousTemporaryAccessTransport: LockdownCloudTransport {
     func remove(_ key: String) { store.removeObject(forKey: key) }
     func synchronize() { store.synchronize() }
 }
+
+/// Replicates bonus peek costs between a person's Apple devices.
+///
+/// Append-only like the temporary-access spend: one iCloud key per cost, so
+/// devices never overwrite each other, and a protected local copy (the
+/// Keychain-backed `MacLockLedger` on the Mac, the app group on the iPhone)
+/// that is unioned with iCloud on every reconcile and written back. Deleting
+/// or editing a key in iCloud, or the local copy, cannot remove or shrink a
+/// cost another copy still holds; a key is removed only once its cost has
+/// expired by the caller's trusted (earlier) clock.
+final class ICloudPeekPenaltyStore {
+    static let recordPrefix = "holdfast.peek-penalty.v1."
+    static let localKey = "peek-penalties.local.v1"
+    private static let deviceKey = "peek-penalties.device-id.v1"
+
+    private let cloud: any LockdownCloudTransport
+    private let ledger: any KeyValueLedger
+    private(set) var pendingMessage: String?
+
+    init(ledger: any KeyValueLedger, cloud: (any LockdownCloudTransport)? = nil) {
+        self.ledger = ledger
+        self.cloud = cloud ?? UbiquitousTemporaryAccessTransport()
+    }
+
+    /// An opaque identity for this installation's costs.
+    lazy var deviceID: UUID = {
+        if let data = ledger.data(forKey: Self.deviceKey),
+           let stored = try? JSONDecoder().decode(UUID.self, from: data) {
+            return stored
+        }
+        let minted = UUID()
+        ledger.set(try? JSONEncoder().encode(minted), forKey: Self.deviceKey)
+        return minted
+    }()
+
+    /// The protected local copy only.
+    func local(at now: Date) -> PeekPenaltyLedger {
+        let records = ledger.data(forKey: Self.localKey)
+            .flatMap { try? JSONDecoder().decode([PeekPenalty].self, from: $0) } ?? []
+        return PeekPenaltyLedger(records: records, now: now)
+    }
+
+    /// The costs iCloud holds now.
+    func remote(at now: Date) -> PeekPenaltyLedger {
+        var result = PeekPenaltyLedger()
+        for (key, value) in cloud.values where key.hasPrefix(Self.recordPrefix) {
+            guard let data = value as? Data,
+                  let record = try? JSONDecoder().decode(PeekPenalty.self, from: data),
+                  key == Self.recordPrefix + record.id.uuidString
+            else { continue }
+            result.insert(record, now: now)
+        }
+        return result
+    }
+
+    /// Unions iCloud and the local copy, keeps the union locally, and writes
+    /// back to iCloud anything it lacks. `now` is the trusted (earlier) clock.
+    @discardableResult
+    func reconcile(at now: Date) -> PeekPenaltyLedger {
+        cloud.synchronize()
+        var merged = local(at: now)
+        merged.merge(remote(at: now), now: now)
+        merged.prune(now: now)
+        persist(merged)
+        flush(merged, at: now)
+        return merged
+    }
+
+    /// Adds a cost to the local copy, and to iCloud when `publish`.
+    @discardableResult
+    func record(_ penalty: PeekPenalty, at now: Date, publish: Bool = true) -> PeekPenaltyLedger {
+        var merged = local(at: now)
+        merged.insert(penalty, now: now)
+        merged.prune(now: now)
+        persist(merged)
+        if publish { return reconcile(at: now) }
+        return merged
+    }
+
+    /// Takes back a cost whose bonus peek never started (Screen Time or the
+    /// filter refused it). Only the starting code calls this, at once.
+    func withdraw(_ id: UUID, at now: Date) {
+        var merged = local(at: now)
+        merged.records.removeValue(forKey: id)
+        persist(merged)
+        cloud.remove(Self.recordPrefix + id.uuidString)
+    }
+
+    private func persist(_ merged: PeekPenaltyLedger) {
+        ledger.set(try? JSONEncoder().encode(Array(merged.records.values)), forKey: Self.localKey)
+    }
+
+    private func flush(_ merged: PeekPenaltyLedger, at now: Date) {
+        pendingMessage = nil
+        let existing = cloud.values
+        // Remove only keys whose cost has expired (after clamping).
+        for (key, value) in existing where key.hasPrefix(Self.recordPrefix) {
+            guard let data = value as? Data,
+                  let record = try? JSONDecoder().decode(PeekPenalty.self, from: data)
+            else { continue }
+            if !record.clamped(now: now).isUnexpired(at: now) { cloud.remove(key) }
+        }
+        var payload: [String: Data] = [:]
+        for record in merged.records.values {
+            if let data = try? JSONEncoder().encode(record) { payload[Self.recordPrefix + record.id.uuidString] = data }
+        }
+        let newKeys = payload.keys.filter { existing[$0] == nil }.count
+        guard existing.count + newKeys < 1_000 else {
+            pendingMessage = "iCloud storage is full. Bonus peek costs are kept here; other devices may not have them yet."
+            return
+        }
+        for (key, data) in payload where (existing[key] as? Data) != data {
+            cloud.set(data, forKey: key)
+        }
+        cloud.synchronize()
+    }
+}

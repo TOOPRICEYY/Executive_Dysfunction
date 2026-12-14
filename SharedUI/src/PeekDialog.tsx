@@ -1,7 +1,12 @@
-import type { Snapshot } from "./contract.ts";
+import { useState } from "react";
+import type { Group, Snapshot } from "./contract.ts";
 import { CancelButton, Modal } from "./components.tsx";
 import { useNow } from "./hooks.ts";
 import {
+  bonusPeekConfirmText,
+  bonusPeekRowLabel,
+  effectiveLengthText,
+  effectivePeekMinutes,
   groupPeekState,
   peekChooserGroups,
   peekHeaderText,
@@ -10,11 +15,115 @@ import {
   runningPeeks,
 } from "./peek.ts";
 
+/** The cost duration to show before the host's own (4 days by default). */
+const penaltyDays = (snapshot: Snapshot) =>
+  snapshot.peek?.bonusPenaltyDays ?? 4;
+
+/**
+ * A bonus peek's confirm step: what it lasts and what it costs, then Take or
+ * Back. Shown before `useBonusPeek` is ever sent, since it has a cost.
+ */
+function BonusPeekConfirm({
+  group,
+  snapshot,
+  busy,
+  onConfirm,
+  onBack,
+  back = "Back",
+}: {
+  group: Group;
+  snapshot: Snapshot;
+  busy: boolean;
+  onConfirm(): void;
+  onBack?: () => void;
+  back?: string;
+}) {
+  const now = useNow(15_000);
+  const offer = group.bonusPeek!;
+  return (
+    <div className="bonus-peek-confirm" data-bonus-confirm={group.id}>
+      <p data-bonus-confirm-text>
+        {bonusPeekConfirmText(offer, penaltyDays(snapshot), now)}
+      </p>
+      <div className="bonus-peek-actions">
+        {onBack ? (
+          <button type="button" disabled={busy} onClick={onBack}>
+            {back}
+          </button>
+        ) : (
+          <CancelButton disabled={busy}>{back}</CancelButton>
+        )}
+        <button
+          type="button"
+          className="primary"
+          disabled={busy || !offer.ok}
+          onClick={onConfirm}
+        >
+          Take bonus peek
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** A row's bonus peek: its confirm step in a small dialog. */
+export function BonusPeekDialog({
+  snapshot,
+  groupID,
+  busy,
+  error,
+  onClose,
+  onConfirm,
+}: {
+  snapshot: Snapshot;
+  groupID: string;
+  busy: boolean;
+  error: string;
+  onClose(): void;
+  onConfirm(groupID: string): Promise<void>;
+}) {
+  const group = snapshot.groups.find((g) => g.id === groupID);
+  return (
+    <Modal title="Bonus peek" onClose={onClose} busy={busy}>
+      <div className="dialog-content peek-dialog">
+        {error && (
+          <div className="banner error" role="alert">
+            {error}
+          </div>
+        )}
+        {group?.bonusPeek?.ok ? (
+          <>
+            <p className="peek-chooser-summary">{group.name}</p>
+            <BonusPeekConfirm
+              group={group}
+              snapshot={snapshot}
+              busy={busy}
+              back="Cancel"
+              onConfirm={() => void onConfirm(group.id)}
+            />
+          </>
+        ) : (
+          <>
+            <p className="quiet-note" data-bonus-unavailable>
+              {group?.bonusPeek?.reason ??
+                "A bonus peek is not available for this group now."}
+            </p>
+            <div className="dialog-actions">
+              <CancelButton disabled={busy}>Done</CancelButton>
+            </div>
+          </>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
 /**
  * The peek chooser: every Blocking Group on this device with its own peek's
  * state (available, running, when it comes back, or why not), and a one-tap
  * Peek for each group the host says yes to. A peek covers exactly one group;
- * no passage, no reason, no wait; it ends on its own.
+ * no passage, no reason, no wait; it ends on its own. A group whose regular
+ * peek is used may offer a bonus peek, which confirms its cost first.
  */
 export function PeekDialog({
   snapshot,
@@ -22,17 +131,22 @@ export function PeekDialog({
   error,
   onClose,
   onPeek,
+  onBonus,
 }: {
   snapshot: Snapshot;
   busy: boolean;
   error: string;
   onClose(): void;
   onPeek(groupID: string): Promise<void>;
+  /** With `bonusPeek`: `useBonusPeek`, after the confirm step. */
+  onBonus?: (groupID: string) => Promise<void>;
 }) {
   const now = useNow(15_000);
+  const [confirming, setConfirming] = useState<string | null>(null);
   const peek = snapshot.peek!;
   const groups = peekChooserGroups(snapshot.groups);
   const running = runningPeeks(peek, now);
+  const minutes = effectivePeekMinutes(peek);
   return (
     <Modal title="Peeks" onClose={onClose} busy={busy}>
       <div className="dialog-content peek-dialog">
@@ -44,6 +158,13 @@ export function PeekDialog({
         <p className="quiet-note" data-peek-rule>
           {peekRuleText(peek)}
         </p>
+        {peek.effectiveMinutes !== undefined &&
+          (peek.effectiveMinutes !== peek.minutes ||
+            peek.penalties?.length) && (
+            <p className="quiet-note" data-peek-effective>
+              {effectiveLengthText(peek, now)}
+            </p>
+          )}
         <p className="peek-chooser-summary" data-peek-chooser-summary>
           {peekHeaderText(peek, now)}
         </p>
@@ -58,10 +179,18 @@ export function PeekDialog({
           <ul className="peek-chooser" aria-label="Blocking Groups">
             {groups.map((g) => {
               const state = groupPeekState(g, running, now);
+              const bonus =
+                onBonus &&
+                g.bonusPeek?.ok &&
+                state.kind !== "available" &&
+                state.kind !== "running"
+                  ? g.bonusPeek
+                  : undefined;
+              const open = bonus && confirming === g.id;
               return (
                 <li
                   key={g.id}
-                  className={`peek-chooser-row is-${state.kind}`}
+                  className={`peek-chooser-row is-${state.kind}${open ? " is-confirming" : ""}`}
                   data-peek-group={g.id}
                   data-peek-state={state.kind}
                 >
@@ -74,11 +203,35 @@ export function PeekDialog({
                       type="button"
                       className="peek-button"
                       disabled={busy}
-                      aria-label={peekRowLabel(g.name, peek.minutes)}
+                      aria-label={peekRowLabel(g.name, minutes)}
                       onClick={() => void onPeek(g.id)}
                     >
                       Peek
                     </button>
+                  )}
+                  {bonus && !open && (
+                    <button
+                      type="button"
+                      className="peek-button bonus-peek-button"
+                      disabled={busy}
+                      aria-label={bonusPeekRowLabel(
+                        g.name,
+                        bonus.minutes,
+                        bonus.cost,
+                      )}
+                      onClick={() => setConfirming(g.id)}
+                    >
+                      Bonus peek
+                    </button>
+                  )}
+                  {open && onBonus && (
+                    <BonusPeekConfirm
+                      group={g}
+                      snapshot={snapshot}
+                      busy={busy}
+                      onBack={() => setConfirming(null)}
+                      onConfirm={() => void onBonus(g.id)}
+                    />
                   )}
                 </li>
               );

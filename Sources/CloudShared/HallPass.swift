@@ -87,9 +87,12 @@ struct LocalPass: Codable, Equatable, Sendable {
     /// (at the start, or a threshold reached during the pass), so its end
     /// restores them. Unused on the Mac.
     var restoreUsageRuleIDs: [UUID] = []
+    /// A bonus peek: taken while the group's regular peek was used, it
+    /// records no peek use and adds a synced `PeekPenalty` instead.
+    var bonus: Bool = false
 
     init(id: UUID = UUID(), kind: LocalPassKind = .hallPass, ruleIDs: [UUID], startedAt: Date, endsAt: Date,
-         reason: String = "", restoreUsageRuleIDs: [UUID] = []) {
+         reason: String = "", restoreUsageRuleIDs: [UUID] = [], bonus: Bool = false) {
         self.id = id
         self.kind = kind
         self.ruleIDs = ruleIDs
@@ -97,9 +100,10 @@ struct LocalPass: Codable, Equatable, Sendable {
         self.endsAt = endsAt
         self.reason = reason
         self.restoreUsageRuleIDs = restoreUsageRuleIDs
+        self.bonus = bonus
     }
 
-    private enum CodingKeys: String, CodingKey { case id, kind, ruleIDs, startedAt, endsAt, reason, restoreUsageRuleIDs }
+    private enum CodingKeys: String, CodingKey { case id, kind, ruleIDs, startedAt, endsAt, reason, restoreUsageRuleIDs, bonus }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -110,6 +114,7 @@ struct LocalPass: Codable, Equatable, Sendable {
         endsAt = try values.decode(Date.self, forKey: .endsAt)
         reason = try values.decodeIfPresent(String.self, forKey: .reason) ?? ""
         restoreUsageRuleIDs = try values.decodeIfPresent([UUID].self, forKey: .restoreUsageRuleIDs) ?? []
+        bonus = (try? values.decodeIfPresent(Bool.self, forKey: .bonus)) ?? false
     }
 
     /// The end every caller uses: never longer after the start than the kind
@@ -176,22 +181,30 @@ struct HallPassCount: DelayedLooseningValue {
     }
 }
 
-/// Peek length and the time between peeks: shorter peeks and longer gaps are tighter.
+/// Peek length, the time between peeks and how long a bonus peek's cost
+/// lasts: shorter peeks, longer gaps and longer-lasting costs are tighter.
 struct PeekTerms: DelayedLooseningValue {
     var minutes: Int
     var intervalHours: Int
-    init(minutes: Int, intervalHours: Int) {
+    var bonusPenaltyDays: Int
+    init(minutes: Int, intervalHours: Int, bonusPenaltyDays: Int = Peek.defaultBonusPenaltyDays) {
         self.minutes = Peek.clamp(minutes, Peek.minutesRange)
         self.intervalHours = Peek.clamp(intervalHours, Peek.intervalHoursRange)
+        self.bonusPenaltyDays = Peek.clamp(bonusPenaltyDays, Peek.bonusPenaltyDaysRange)
     }
+    /// A document from a build before bonus peeks has no days: the default.
+    /// A device that knew a longer value keeps it for seven days through
+    /// `DelayedLooseningSetting.resolve`, as with any arriving loosening.
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.init(minutes: try values.decodeIfPresent(Int.self, forKey: .minutes) ?? Peek.defaultMinutes,
-                  intervalHours: try values.decodeIfPresent(Int.self, forKey: .intervalHours) ?? Peek.defaultIntervalHours)
+                  intervalHours: try values.decodeIfPresent(Int.self, forKey: .intervalHours) ?? Peek.defaultIntervalHours,
+                  bonusPenaltyDays: (try? values.decodeIfPresent(Int.self, forKey: .bonusPenaltyDays)) ?? Peek.defaultBonusPenaltyDays)
     }
-    private enum CodingKeys: String, CodingKey { case minutes, intervalHours }
+    private enum CodingKeys: String, CodingKey { case minutes, intervalHours, bonusPenaltyDays }
     func tightened(toward requested: PeekTerms) -> PeekTerms {
-        PeekTerms(minutes: min(minutes, requested.minutes), intervalHours: max(intervalHours, requested.intervalHours))
+        PeekTerms(minutes: min(minutes, requested.minutes), intervalHours: max(intervalHours, requested.intervalHours),
+                  bonusPenaltyDays: max(bonusPenaltyDays, requested.bonusPenaltyDays))
     }
     static let standard = PeekTerms(minutes: Peek.defaultMinutes, intervalHours: Peek.defaultIntervalHours)
 }
@@ -320,6 +333,8 @@ enum Peek {
     static let intervalHoursRange = 1...24
     static let defaultMinutes = 8
     static let defaultIntervalHours = 8
+    static let defaultBonusPenaltyDays = 4
+    static let bonusPenaltyDaysRange = 1...14
 
     static func clamp(_ value: Int, _ range: ClosedRange<Int>) -> Int {
         min(range.upperBound, max(range.lowerBound, value))
@@ -360,6 +375,7 @@ enum Peek {
         active: [LocalPass],
         candidates: [HallPassRequest.Candidate],
         startedAt: Date,
+        penaltyMinutes: Int = 0,
         format: (Date) -> String = { "\($0)" }
     ) throws -> LocalPass {
         try HallPassRequest.checkGroups([groupID], candidates: candidates, noun: "peek")
@@ -368,8 +384,66 @@ enum Peek {
             let name = candidates.first { $0.id == groupID }?.name
             throw HallPassRequest.Refusal(message: name.map { "\($0): \(refusal)" } ?? refusal)
         }
+        let minutes = effectiveMinutes(configured: terms.minutes, penaltyMinutes: penaltyMinutes)
         return LocalPass(kind: .peek, ruleIDs: [groupID], startedAt: startedAt,
-                         endsAt: startedAt.addingTimeInterval(TimeInterval(terms.minutes) * 60))
+                         endsAt: startedAt.addingTimeInterval(TimeInterval(minutes) * 60))
+    }
+
+    // MARK: Bonus peeks
+
+    /// The length every peek has now: the setting less every unexpired bonus
+    /// peek cost, never under one minute.
+    static func effectiveMinutes(configured: Int, penaltyMinutes: Int) -> Int {
+        max(minutesRange.lowerBound, clamp(configured, minutesRange) - max(0, penaltyMinutes))
+    }
+
+    /// What a bonus peek of `minutes` costs: ceil(minutes / 5).
+    static func bonusCost(minutes: Int) -> Int { (max(1, minutes) + 4) / 5 }
+
+    /// The length peeks would have after paying for a bonus peek now, or nil
+    /// when paying would take them under one minute.
+    static func lengthAfterBonus(minutes: Int) -> Int? {
+        let after = minutes - bonusCost(minutes: minutes)
+        return after >= minutesRange.lowerBound ? after : nil
+    }
+
+    /// Whether a group can take a bonus peek now. `otherwise` is its
+    /// regular-peek verdict judged without its own interval (eligible, not in
+    /// the hall pass, no peek running, blocking now); `regularAvailableAt` is
+    /// when its regular peek comes back (nil: available now).
+    static func bonusVerdict(otherwise: HallPassEligibility.Verdict, regularAvailableAt: Date?,
+                             minutes: Int) -> HallPassEligibility.Verdict {
+        guard otherwise.ok else { return otherwise }
+        guard regularAvailableAt != nil else { return .init(ok: false, reason: "Your regular peek is available.") }
+        guard lengthAfterBonus(minutes: minutes) != nil else { return .init(ok: false, reason: "Peeks are already at 1 minute.") }
+        return .eligible
+    }
+
+    /// The bonus peek to start on one group and the cost it adds, or why not.
+    /// `candidates` carry each group's bonus verdict.
+    static func validateBonus(
+        groupID: UUID,
+        terms: PeekTerms,
+        penaltyMinutes: Int,
+        active: [LocalPass],
+        candidates: [HallPassRequest.Candidate],
+        startedAt: Date,
+        deviceID: UUID
+    ) throws -> (pass: LocalPass, penalty: PeekPenalty) {
+        try HallPassRequest.checkGroups([groupID], candidates: candidates, noun: "bonus peek")
+        if active.contains(where: { $0.ruleIDs.contains(groupID) && $0.isActive(at: startedAt) }) {
+            throw HallPassRequest.Refusal(message: "A peek is already running on this group.")
+        }
+        let minutes = effectiveMinutes(configured: terms.minutes, penaltyMinutes: penaltyMinutes)
+        guard lengthAfterBonus(minutes: minutes) != nil else {
+            throw HallPassRequest.Refusal(message: "Peeks are already at 1 minute.")
+        }
+        let pass = LocalPass(kind: .peek, ruleIDs: [groupID], startedAt: startedAt,
+                             endsAt: startedAt.addingTimeInterval(TimeInterval(minutes) * 60), bonus: true)
+        let penalty = PeekPenalty(id: pass.id, startedAt: startedAt, minutes: bonusCost(minutes: minutes),
+                                  expiresAt: startedAt.addingTimeInterval(TimeInterval(terms.bonusPenaltyDays) * 86_400),
+                                  deviceID: deviceID)
+        return (pass, penalty)
     }
 
     /// The one group a `usePeek` names: `groupID`, or an older screen's
@@ -598,9 +672,12 @@ struct LocalPassLedger {
     /// Records the use (at the pass's start) and makes it a running one.
     func start(_ pass: LocalPass) {
         if kind == .peek {
-            var all = peekUses().filter { pass.startedAt < $0.startedAt.addingTimeInterval(Self.retention) }
-            all.append(PeekUse(startedAt: pass.startedAt, ruleIDs: pass.ruleIDs))
-            storage.set(try? JSONEncoder().encode(Self.compacted(all)), forKey: usesKey)
+            // A bonus peek leaves the group's regular peek timer alone.
+            if !pass.bonus {
+                var all = peekUses().filter { pass.startedAt < $0.startedAt.addingTimeInterval(Self.retention) }
+                all.append(PeekUse(startedAt: pass.startedAt, ruleIDs: pass.ruleIDs))
+                storage.set(try? JSONEncoder().encode(Self.compacted(all)), forKey: usesKey)
+            }
             // Finished peeks are dropped; the others keep running beside it.
             var running = activePasses().filter { $0.id != pass.id && pass.startedAt < $0.boundedEnd }
             running.append(pass)
@@ -697,3 +774,80 @@ struct LocalPassLedger {
 }
 
 typealias HallPassLedger = LocalPassLedger
+
+// MARK: - Bonus peek costs
+
+/// One bonus peek's cost: `minutes` off every peek until `expiresAt`. Synced
+/// between a person's Apple devices (append-only, see `PeekPenaltyLedger`);
+/// the id is the bonus peek's own.
+struct PeekPenalty: Codable, Equatable, Sendable {
+    var id: UUID
+    var startedAt: Date
+    var minutes: Int
+    var expiresAt: Date
+    var deviceID: UUID
+
+    static let maximumMinutes = Peek.minutesRange.upperBound
+    static let maximumLifetime: TimeInterval = TimeInterval(Peek.bonusPenaltyDaysRange.upperBound) * 86_400
+    static let futureSkew: TimeInterval = 5 * 60
+
+    /// Out-of-bounds values are clamped toward the stricter reading, never
+    /// dropped: a record anyone could edit must never loosen anything.
+    func clamped(now: Date) -> PeekPenalty {
+        var value = self
+        value.startedAt = min(startedAt, now.addingTimeInterval(Self.futureSkew))
+        value.minutes = min(Self.maximumMinutes, max(1, minutes))
+        value.expiresAt = min(expiresAt, value.startedAt.addingTimeInterval(Self.maximumLifetime))
+        return value
+    }
+
+    func isUnexpired(at now: Date) -> Bool { now < expiresAt }
+}
+
+/// Every known bonus peek cost, as a union by id. Merging never removes a
+/// record and never lowers one: the same id seen twice keeps the larger
+/// minutes and the later expiry. Records go only once expired by the
+/// caller's conservative (earlier) clock.
+struct PeekPenaltyLedger: Codable, Equatable, Sendable {
+    static let maximumRecords = 256
+
+    var records: [UUID: PeekPenalty] = [:]
+
+    init(records: [PeekPenalty] = [], now: Date = Date()) {
+        for record in records { insert(record, now: now) }
+    }
+
+    mutating func insert(_ incoming: PeekPenalty, now: Date) {
+        let record = incoming.clamped(now: now)
+        guard let existing = records[record.id] else { records[record.id] = record; return }
+        var merged = existing
+        merged.minutes = max(existing.minutes, record.minutes)
+        merged.startedAt = max(existing.startedAt, record.startedAt)
+        merged.expiresAt = max(existing.expiresAt, record.expiresAt)
+        records[record.id] = merged
+    }
+
+    mutating func merge(_ other: PeekPenaltyLedger, now: Date) {
+        for record in other.records.values { insert(record, now: now) }
+    }
+
+    /// Drops what has expired by `now`. Past the record bound, the soonest to
+    /// expire go first (each still counts in full until then on a device that
+    /// kept it); a person cannot reach the bound by bonus peeks alone, since
+    /// they stop once peeks are at one minute.
+    mutating func prune(now: Date) {
+        records = records.filter { $0.value.isUnexpired(at: now) }
+        if records.count > Self.maximumRecords {
+            let kept = records.values.sorted { $0.expiresAt > $1.expiresAt }.prefix(Self.maximumRecords)
+            records = Dictionary(uniqueKeysWithValues: kept.map { ($0.id, $0) })
+        }
+    }
+
+    /// The unexpired costs, soonest expiry first.
+    func unexpired(at now: Date) -> [PeekPenalty] {
+        records.values.filter { $0.isUnexpired(at: now) }
+            .sorted { ($0.expiresAt, $0.id.uuidString) < ($1.expiresAt, $1.id.uuidString) }
+    }
+
+    func totalMinutes(at now: Date) -> Int { unexpired(at: now).reduce(0) { $0 + $1.minutes } }
+}

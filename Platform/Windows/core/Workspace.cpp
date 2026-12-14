@@ -348,6 +348,12 @@ Json HallPassSnapshot(const Json& doc, int64_t now) {
 // group each). Saved data from before per-group peeks may hold `peekLastStartedAt` (unix seconds),
 // still read as a start that counts against every group's peek until 24 hours have passed, and
 // `peekActive` ({groupIDs, startedAt, endsAt, minutes?}), turned into one entry per group on load.
+// Bonus peeks: once a group's regular peek is used, a bonus peek of the effective length L may be taken
+// on it; it does not touch `peekUses` but records a cost of ceil(L/5) minutes in `peekPenalties`
+// ([{id, startedAt, minutes, expiresAt}]) that shortens every peek until it expires,
+// `peekBonusPenaltyDays` (absent: 4, 1-14) days after it was taken. Apple devices share these costs
+// through iCloud; Windows has no iCloud, so here they are device-local. `peekPending` may also hold
+// `bonusPenaltyDays`. A running bonus peek is a `peekActives` entry with `"bonus": true`.
 constexpr int kPeekDefaultMinutes = 8;
 constexpr int kPeekDefaultIntervalHours = 8;
 constexpr int kPeekMaximumMinutes = 30;
@@ -355,7 +361,13 @@ constexpr int kPeekMaximumIntervalHours = 24;
 constexpr int64_t kPeekLongestInterval = static_cast<int64_t>(kPeekMaximumIntervalHours) * 3600;
 // At most one use and one running peek per group, and at most 256 groups.
 constexpr size_t kPeekRecordsLimit = 256;
-struct PeekSettings { int minutes; int intervalHours; };
+constexpr int kPeekDefaultBonusPenaltyDays = 4;
+constexpr int kPeekMaximumBonusPenaltyDays = 14;
+// Costs are bounded by count too; far fewer can be unexpired at once, as each shortens the next.
+constexpr size_t kPeekPenaltiesLimit = 256;
+// A saved cost's start may lie at most this far ahead of the host's clock.
+constexpr int64_t kPeekPenaltyClockSkew = 300;
+struct PeekSettings { int minutes; int intervalHours; int bonusPenaltyDays; };
 bool PeekGroupID(const Json& value) { return value.is_string() && !value.get<std::string>().empty() && value.get<std::string>().size() <= 80; }
 void ValidatePeekState(const Json& doc) {
     Require(!doc.contains("peekMinutes") || Integer(doc.at("peekMinutes"), 1, kPeekMaximumMinutes), "Invalid saved peek setting.");
@@ -364,7 +376,20 @@ void ValidatePeekState(const Json& doc) {
         const auto& pending = doc.at("peekPending");
         Require(pending.is_object() && pending.contains("minutes") && Integer(pending.at("minutes"), 1, kPeekMaximumMinutes)
             && pending.contains("intervalHours") && Integer(pending.at("intervalHours"), 1, kPeekMaximumIntervalHours)
-            && pending.contains("effectiveAt") && pending.at("effectiveAt").is_number_integer(), "Invalid saved peek setting.");
+            && pending.contains("effectiveAt") && pending.at("effectiveAt").is_number_integer()
+            && (!pending.contains("bonusPenaltyDays") || Integer(pending.at("bonusPenaltyDays"), 1, kPeekMaximumBonusPenaltyDays)), "Invalid saved peek setting.");
+    }
+    Require(!doc.contains("peekBonusPenaltyDays") || Integer(doc.at("peekBonusPenaltyDays"), 1, kPeekMaximumBonusPenaltyDays), "Invalid saved peek setting.");
+    // Bonus peek costs: the shape must be right; out-of-range numbers are clamped where they are read
+    // (PeekPenalties), never refused or dropped, so editing one can never loosen peeks.
+    if (doc.contains("peekPenalties")) {
+        const auto& penalties = doc.at("peekPenalties");
+        Require(penalties.is_array() && penalties.size() <= kPeekPenaltiesLimit, "Invalid saved bonus peek cost.");
+        for (const auto& penalty : penalties)
+            Require(penalty.is_object() && penalty.contains("id") && PeekGroupID(penalty.at("id"))
+                && penalty.contains("startedAt") && penalty.at("startedAt").is_number_integer()
+                && penalty.contains("minutes") && penalty.at("minutes").is_number_integer()
+                && penalty.contains("expiresAt") && penalty.at("expiresAt").is_number_integer(), "Invalid saved bonus peek cost.");
     }
     if (doc.contains("peekUses")) {
         const auto& uses = doc.at("peekUses");
@@ -381,7 +406,8 @@ void ValidatePeekState(const Json& doc) {
                 && seen.insert(active.at("groupID").get<std::string>()).second
                 && active.contains("startedAt") && active.at("startedAt").is_number_integer()
                 && active.contains("endsAt") && active.at("endsAt").is_number_integer()
-                && (!active.contains("minutes") || Integer(active.at("minutes"), 1, kPeekMaximumMinutes)), "Invalid saved peek.");
+                && (!active.contains("minutes") || Integer(active.at("minutes"), 1, kPeekMaximumMinutes))
+                && (!active.contains("bonus") || active.at("bonus").is_boolean()), "Invalid saved peek.");
         }
     }
     // Legacy, from before per-group peeks.
@@ -422,13 +448,41 @@ void MigratePeek(Json& doc) {
 }
 // The length and interval in force at `now`: a loosening applies whole once its 7 days have passed.
 PeekSettings PeekInForce(const Json& doc, int64_t now) {
+    const int days = doc.contains("peekBonusPenaltyDays") ? doc.at("peekBonusPenaltyDays").get<int>() : kPeekDefaultBonusPenaltyDays;
     if (doc.contains("peekPending")) {
         const auto& pending = doc.at("peekPending");
-        if (now >= pending.at("effectiveAt").get<int64_t>()) return {pending.at("minutes").get<int>(), pending.at("intervalHours").get<int>()};
+        if (now >= pending.at("effectiveAt").get<int64_t>())
+            return {pending.at("minutes").get<int>(), pending.at("intervalHours").get<int>(), pending.value("bonusPenaltyDays", days)};
     }
     return {doc.contains("peekMinutes") ? doc.at("peekMinutes").get<int>() : kPeekDefaultMinutes,
-        doc.contains("peekIntervalHours") ? doc.at("peekIntervalHours").get<int>() : kPeekDefaultIntervalHours};
+        doc.contains("peekIntervalHours") ? doc.at("peekIntervalHours").get<int>() : kPeekDefaultIntervalHours, days};
 }
+// A saved integer, with a value past int64 read as the largest int64 rather than wrapping.
+int64_t Saturated(const Json& value) {
+    if (value.is_number_unsigned() && value.get<uint64_t>() > static_cast<uint64_t>(INT64_MAX)) return INT64_MAX;
+    return value.get<int64_t>();
+}
+struct PeekPenalty { std::string id; int64_t startedAt; int minutes; int64_t expiresAt; };
+// The bonus peek costs still counting at `now`, soonest expiry first, each clamped so a hand-edited
+// record can never loosen peeks: 1-30 minutes, a start at most 5 minutes ahead, at most 14 days long.
+std::vector<PeekPenalty> PeekPenalties(const Json& doc, int64_t now) {
+    std::vector<PeekPenalty> result;
+    if (doc.contains("peekPenalties")) for (const auto& penalty : doc.at("peekPenalties")) {
+        const int64_t startedAt = std::min(Saturated(penalty.at("startedAt")), now + kPeekPenaltyClockSkew);
+        const int64_t minutes = std::clamp<int64_t>(Saturated(penalty.at("minutes")), 1, kPeekMaximumMinutes);
+        const int64_t expiresAt = std::min(Saturated(penalty.at("expiresAt")), startedAt + static_cast<int64_t>(kPeekMaximumBonusPenaltyDays) * 86400);
+        if (now < expiresAt) result.push_back({penalty.at("id").get<std::string>(), startedAt, static_cast<int>(minutes), expiresAt});
+    }
+    std::stable_sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.expiresAt < b.expiresAt; });
+    return result;
+}
+// The length a regular or bonus peek has now: the length in force less every unexpired cost, at least 1.
+int PeekEffectiveMinutes(const Json& doc, int64_t now) {
+    int64_t remaining = PeekInForce(doc, now).minutes;
+    for (const auto& penalty : PeekPenalties(doc, now)) remaining -= penalty.minutes;
+    return static_cast<int>(std::max<int64_t>(1, remaining));
+}
+int PeekBonusCost(int minutes) { return (minutes + 4) / 5; }
 // A peek never lasts more than its length when it started, and never more than 30 minutes.
 int64_t PeekStoredEnd(const Json& active) {
     const int64_t started = active.at("startedAt").get<int64_t>();
@@ -442,6 +496,13 @@ int64_t PeekEnd(const Json& doc, const std::string& id, int64_t now) {
     for (const auto& active : doc.at("peekActives"))
         if (active.at("groupID") == id && PeekRunning(active, now)) return PeekStoredEnd(active);
     return 0;
+}
+// Whether the peek running on this group at `now` is a bonus peek.
+bool PeekBonusRunning(const Json& doc, const std::string& id, int64_t now) {
+    if (!doc.contains("peekActives")) return false;
+    for (const auto& active : doc.at("peekActives"))
+        if (active.at("groupID") == id && PeekRunning(active, now)) return active.value("bonus", false);
+    return false;
 }
 // As with hall passes, a running peek stops a group blocking only while the group stays eligible.
 bool PeekCovers(const Json& doc, const Json& group, int64_t now) {
@@ -458,8 +519,8 @@ int64_t PeekAvailableAt(const Json& doc, const std::string& id, int64_t now) {
     return at;
 }
 // Whether a peek may pause this group now: hall-pass eligible, not already in the hall pass, blocking
-// right now, and this group's own peek not running or used within the interval.
-Json PeekEligible(const Json& doc, const Json& group, int64_t now, int weekday, int minute) {
+// right now, and this group's own peek not running or (unless `interval` is false) used within the interval.
+Json PeekEligible(const Json& doc, const Json& group, int64_t now, int weekday, int minute, bool interval = true) {
     auto result = HallPassEligible(group);
     if (!result.at("ok").get<bool>()) return result;
     if (HallPassCovers(doc, group, now)) return Eligibility("Already paused by the hall pass.");
@@ -469,10 +530,24 @@ Json PeekEligible(const Json& doc, const Json& group, int64_t now, int weekday, 
         const auto reason = "A peek is running until " + ISOTime(end) + ".";
         return Eligibility(reason.c_str());
     }
-    if (const int64_t availableAt = PeekAvailableAt(doc, id, now); availableAt != 0) {
+    if (const int64_t availableAt = PeekAvailableAt(doc, id, now); interval && availableAt != 0) {
         const auto reason = "Next peek at " + ISOTime(availableAt) + ".";
         return Eligibility(reason.c_str());
     }
+    return result;
+}
+// Whether a bonus peek may pause this group now: every regular-peek condition except the interval, the
+// regular peek itself used, a length left after its cost, and room to record the cost. Always carries
+// `minutes` (the effective length L) and `cost` (ceil(L/5)).
+Json BonusPeekEligible(const Json& doc, const Json& group, int64_t now, int weekday, int minute) {
+    auto result = PeekEligible(doc, group, now, weekday, minute, false);
+    if (result.at("ok").get<bool>()) {
+        if (PeekAvailableAt(doc, group.at("id").get<std::string>(), now) == 0) result = Eligibility("Your regular peek is available.");
+        else if (PeekEffectiveMinutes(doc, now) - PeekBonusCost(PeekEffectiveMinutes(doc, now)) < 1) result = Eligibility("Peeks are already at 1 minute.");
+        else if (doc.contains("peekPenalties") && doc.at("peekPenalties").size() >= kPeekPenaltiesLimit) result = Eligibility("Too many bonus peek costs are recorded.");
+    }
+    const int minutes = PeekEffectiveMinutes(doc, now);
+    result["minutes"] = minutes; result["cost"] = PeekBonusCost(minutes);
     return result;
 }
 // Why no group can be peeked on this device at all, in the host's words; empty otherwise.
@@ -485,9 +560,19 @@ std::string PeekUnavailable(const Json& doc) {
 void NormalizePeek(Json& doc, int64_t now) {
     if (doc.contains("peekPending") && now >= doc.at("peekPending").at("effectiveAt").get<int64_t>()) {
         const int minutes = doc.at("peekPending").at("minutes").get<int>(), hours = doc.at("peekPending").at("intervalHours").get<int>();
-        doc["peekMinutes"] = minutes; doc["peekIntervalHours"] = hours; doc.erase("peekPending");
+        doc["peekMinutes"] = minutes; doc["peekIntervalHours"] = hours;
+        if (doc.at("peekPending").contains("bonusPenaltyDays")) doc["peekBonusPenaltyDays"] = doc.at("peekPending").at("bonusPenaltyDays");
+        doc.erase("peekPending");
     }
     MigratePeek(doc);
+    // Costs are saved as clamped (so a start far ahead is fixed once, not re-clamped forever) and
+    // dropped only once expired.
+    if (doc.contains("peekPenalties")) {
+        Json kept = Json::array();
+        for (const auto& penalty : PeekPenalties(doc, now))
+            kept.push_back({{"id", penalty.id}, {"startedAt", penalty.startedAt}, {"minutes", penalty.minutes}, {"expiresAt", penalty.expiresAt}});
+        if (kept.empty()) doc.erase("peekPenalties"); else doc["peekPenalties"] = std::move(kept);
+    }
     if (doc.contains("peekLastStartedAt") && now >= doc.at("peekLastStartedAt").get<int64_t>() + kPeekLongestInterval) doc.erase("peekLastStartedAt");
     if (doc.contains("peekUses")) {
         Json kept = Json::object();
@@ -512,10 +597,18 @@ void NormalizePeek(Json& doc, int64_t now) {
 std::string PeekDescription(int minutes, int hours) {
     return Minutes(minutes) + " every " + std::to_string(hours) + (hours == 1 ? " hour" : " hours");
 }
+std::string PeekDescription(const PeekSettings& settings) {
+    return PeekDescription(settings.minutes, settings.intervalHours) + ", a bonus peek's cost lasting " + std::to_string(settings.bonusPenaltyDays)
+        + (settings.bonusPenaltyDays == 1 ? " day" : " days");
+}
 Json PeekSnapshot(const Json& doc, int64_t now, int weekday, int minute) {
     const auto settings = PeekInForce(doc, now);
     Json result = Json::object();
     result["minutes"] = settings.minutes; result["intervalHours"] = settings.intervalHours;
+    result["effectiveMinutes"] = PeekEffectiveMinutes(doc, now); result["bonusPenaltyDays"] = settings.bonusPenaltyDays;
+    Json penalties = Json::array();
+    for (const auto& penalty : PeekPenalties(doc, now)) penalties.push_back({{"minutes", penalty.minutes}, {"expiresAt", ISOTime(penalty.expiresAt)}});
+    if (!penalties.empty()) result["penalties"] = std::move(penalties);
     // How many groups can be peeked now, and when the next hall-pass-eligible group's own peek comes back.
     int availableCount = 0; int64_t nextAvailableAt = 0;
     Json activePeeks = Json::array();
@@ -534,15 +627,21 @@ Json PeekSnapshot(const Json& doc, int64_t now, int weekday, int minute) {
     if (doc.contains("peekPending")) {
         const auto& pending = doc.at("peekPending");
         const int64_t effectiveAt = pending.at("effectiveAt").get<int64_t>();
-        if (now < effectiveAt) result["pending"] = {{"minutes", pending.at("minutes")}, {"intervalHours", pending.at("intervalHours")}, {"effectiveAt", ISOTime(effectiveAt)}};
+        // Each waiting part is reported only when it differs from what is in force.
+        if (now < effectiveAt && (pending.at("minutes") != settings.minutes || pending.at("intervalHours") != settings.intervalHours))
+            result["pending"] = {{"minutes", pending.at("minutes")}, {"intervalHours", pending.at("intervalHours")}, {"effectiveAt", ISOTime(effectiveAt)}};
+        if (now < effectiveAt && pending.value("bonusPenaltyDays", settings.bonusPenaltyDays) != settings.bonusPenaltyDays)
+            result["pendingBonusPenaltyDays"] = {{"value", pending.at("bonusPenaltyDays")}, {"effectiveAt", ISOTime(effectiveAt)}};
     }
     // Every peek running now on a group that still exists, each with its own end.
     if (doc.contains("peekActives")) for (const auto& active : doc.at("peekActives")) {
         if (!PeekRunning(active, now)) continue;
         bool exists = false;
         for (const auto& group : doc.at("groups")) exists = exists || group.at("id") == active.at("groupID");
-        if (exists) activePeeks.push_back({{"groupID", active.at("groupID")}, {"startedAt", ISOTime(active.at("startedAt").get<int64_t>())},
-            {"endsAt", ISOTime(PeekStoredEnd(active))}});
+        if (!exists) continue;
+        Json entry{{"groupID", active.at("groupID")}, {"startedAt", ISOTime(active.at("startedAt").get<int64_t>())}, {"endsAt", ISOTime(PeekStoredEnd(active))}};
+        if (active.value("bonus", false)) entry["bonus"] = true;
+        activePeeks.push_back(std::move(entry));
     }
     if (!activePeeks.empty()) result["activePeeks"] = std::move(activePeeks);
     return result;
@@ -898,7 +997,8 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
             const auto groupName = group.at("name").get<std::string>();
             const Json eligible = PeekEligible(document_, group, now, weekday, minute);
             if (!eligible.at("ok").get<bool>()) throw std::runtime_error(groupName + ": " + eligible.at("reason").get<std::string>());
-            const int minutes = std::min(kPeekMaximumMinutes, PeekInForce(document_, now).minutes);
+            // As long as the effective length: the length in force less any unexpired bonus peek costs.
+            const int minutes = std::min(kPeekMaximumMinutes, PeekEffectiveMinutes(document_, now));
             const int64_t endsAt = now + static_cast<int64_t>(minutes) * 60;
             auto next = document_;
             if (!next.contains("peekUses")) next["peekUses"] = Json::object();
@@ -910,26 +1010,58 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
                 {"startedAt", ISOTime(now)}, {"endsAt", ISOTime(endsAt)}, {"reason", "peek"}});
             Commit(std::move(next), now);
             reply["message"] = "Peek: " + groupName + " open on this device until " + ISOTime(endsAt) + ".";
+        } else if (type == "useBonusPeek") {
+            // Once a group's regular peek is used: one more look at it, as long as a peek is now, paid for by
+            // shortening every peek by ceil(L/5) minutes for the cost duration. The regular peek's timer is untouched.
+            const auto unavailable = PeekUnavailable(document_);
+            if (!unavailable.empty()) throw std::runtime_error(unavailable);
+            Require(command.contains("groupID"), "Choose a blocking group to peek at.");
+            const auto groupID = Text(command.at("groupID"), 80);
+            const auto& group = Group(groupID);
+            const auto groupName = group.at("name").get<std::string>();
+            const Json eligible = BonusPeekEligible(document_, group, now, weekday, minute);
+            if (!eligible.at("ok").get<bool>()) throw std::runtime_error(groupName + ": " + eligible.at("reason").get<std::string>());
+            const int minutes = eligible.at("minutes").get<int>(), cost = eligible.at("cost").get<int>();
+            const int64_t endsAt = now + static_cast<int64_t>(minutes) * 60;
+            const int64_t expiresAt = now + static_cast<int64_t>(PeekInForce(document_, now).bonusPenaltyDays) * 86400;
+            auto next = document_;
+            if (!next.contains("peekActives")) next["peekActives"] = Json::array();
+            next["peekActives"].push_back({{"groupID", groupID}, {"startedAt", now}, {"endsAt", endsAt}, {"minutes", minutes}, {"bonus", true}});
+            if (!next.contains("peekPenalties")) next["peekPenalties"] = Json::array();
+            next["peekPenalties"].push_back({{"id", NewIdentifier()}, {"startedAt", now}, {"minutes", cost}, {"expiresAt", expiresAt}});
+            next["history"].push_back({{"id", NewIdentifier()}, {"groupID", groupID}, {"groupName", groupName},
+                {"startedAt", ISOTime(now)}, {"endsAt", ISOTime(endsAt)}, {"reason", "bonusPeek"}, {"bonusCostMinutes", cost}});
+            Commit(std::move(next), now);
+            reply["message"] = "Bonus peek: " + groupName + " open on this device until " + ISOTime(endsAt) + ". Peeks are "
+                + Minutes(PeekEffectiveMinutes(document_, now)) + " now; these " + Minutes(cost) + " come back at " + ISOTime(expiresAt) + ".";
         } else if (type == "setPeekSettings") {
             Require(Integer(command.at("minutes"), 1, kPeekMaximumMinutes) && Integer(command.at("intervalHours"), 1, kPeekMaximumIntervalHours),
                 "Choose a peek of 1 to 30 minutes, every 1 to 24 hours.");
+            Require(!command.contains("bonusPenaltyDays") || Integer(command.at("bonusPenaltyDays"), 1, kPeekMaximumBonusPenaltyDays),
+                "Choose a bonus peek cost lasting 1 to 14 days.");
             const int minutes = command.at("minutes").get<int>(), hours = command.at("intervalHours").get<int>();
             const auto current = PeekInForce(document_, now);
             auto next = document_; NormalizePeek(next, now);
-            // Tightening applies at once, each part on its own: a shorter peek, a longer interval.
-            const int tightMinutes = std::min(current.minutes, minutes), tightHours = std::max(current.intervalHours, hours);
-            next["peekMinutes"] = tightMinutes; next["peekIntervalHours"] = tightHours;
-            if (minutes <= current.minutes && hours >= current.intervalHours) {
+            // Absent: keep the cost duration currently requested, the waiting one if any, else the one in force.
+            const int days = command.contains("bonusPenaltyDays") ? command.at("bonusPenaltyDays").get<int>()
+                : next.contains("peekPending") ? next.at("peekPending").value("bonusPenaltyDays", current.bonusPenaltyDays) : current.bonusPenaltyDays;
+            // Tightening applies at once, each part on its own: a shorter peek, a longer interval, a longer-lasting cost.
+            const PeekSettings tight{std::min(current.minutes, minutes), std::max(current.intervalHours, hours), std::max(current.bonusPenaltyDays, days)};
+            next["peekMinutes"] = tight.minutes; next["peekIntervalHours"] = tight.intervalHours; next["peekBonusPenaltyDays"] = tight.bonusPenaltyDays;
+            const PeekSettings requested{minutes, hours, days};
+            if (minutes <= current.minutes && hours >= current.intervalHours && days >= current.bonusPenaltyDays) {
                 next.erase("peekPending");
-                reply["message"] = "Peek set to " + PeekDescription(minutes, hours) + ".";
-            } else if (next.contains("peekPending") && next.at("peekPending").at("minutes") == minutes && next.at("peekPending").at("intervalHours") == hours) {
+                reply["message"] = "Peek set to " + PeekDescription(requested) + ".";
+            } else if (next.contains("peekPending") && next.at("peekPending").at("minutes") == minutes && next.at("peekPending").at("intervalHours") == hours
+                && next.at("peekPending").value("bonusPenaltyDays", current.bonusPenaltyDays) == days) {
                 reply["message"] = "This peek change already applies at " + ISOTime(next.at("peekPending").at("effectiveAt").get<int64_t>()) + ".";
             } else {
-                // A longer or more frequent peek loosens, so the whole request waits 7 days; a newer one starts over.
+                // A longer or more frequent peek, or a shorter-lasting cost, loosens, so the whole request waits
+                // 7 days; a newer one starts over. Costs already taken keep their recorded expiry.
                 const int64_t effectiveAt = now + kHallPassWindow;
-                next["peekPending"] = {{"minutes", minutes}, {"intervalHours", hours}, {"effectiveAt", effectiveAt}};
-                reply["message"] = "Peeks of " + PeekDescription(minutes, hours) + " apply at " + ISOTime(effectiveAt) + ". Until then: "
-                    + PeekDescription(tightMinutes, tightHours) + ".";
+                next["peekPending"] = {{"minutes", minutes}, {"intervalHours", hours}, {"bonusPenaltyDays", days}, {"effectiveAt", effectiveAt}};
+                reply["message"] = "Peeks of " + PeekDescription(requested) + " apply at " + ISOTime(effectiveAt) + ". Until then: "
+                    + PeekDescription(tight) + ".";
             }
             if (next != document_) Commit(std::move(next), now);
         } else if (type == "cancelPeekChange") {
@@ -937,8 +1069,7 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
             if (!waiting) reply["message"] = "No peek change is waiting.";
             else {
                 auto next = document_; next.erase("peekPending"); Commit(std::move(next), now);
-                const auto settings = PeekInForce(document_, now);
-                reply["message"] = "Peek change cancelled. " + PeekDescription(settings.minutes, settings.intervalHours) + " still apply.";
+                reply["message"] = "Peek change cancelled. " + PeekDescription(PeekInForce(document_, now)) + " still apply.";
             }
         } else throw std::runtime_error("This Windows capability is not available. No change was made.");
     }
@@ -969,6 +1100,7 @@ Json Workspace::Snapshot(int64_t now, int weekday, int minute) const {
         const bool peek = PeekCovers(document_, g, now);
         const int64_t peekEnd = PeekEnd(document_, id, now), peekAvailableAt = PeekAvailableAt(document_, id, now);
         g["peekEligible"] = PeekEligible(document_, g, now, weekday, minute);
+        g["bonusPeek"] = BonusPeekEligible(document_, g, now, weekday, minute);
         if (peekAvailableAt != 0) g["peekAvailableAt"] = ISOTime(peekAvailableAt);
         g["temporaryPolicy"]["waitMinutes"] = WaitMinutes(g.at("temporaryPolicy"));
         g["temporaryPolicy"]["durations"] = Durations(document_, g, now);
@@ -985,7 +1117,8 @@ Json Workspace::Snapshot(int64_t now, int weekday, int minute) const {
         }
         if (peek) {
             g["peekUntil"] = ISOTime(peekEnd);
-            if (active && !hallPass) g["now"] = {{"state", "paused"}, {"changesAt", ISOTime(peekEnd)}, {"headline", "Peek until " + ISOTime(peekEnd)}};
+            const std::string kind = PeekBonusRunning(document_, id, now) ? "Bonus peek" : "Peek";
+            if (active && !hallPass) g["now"] = {{"state", "paused"}, {"changesAt", ISOTime(peekEnd)}, {"headline", kind + " until " + ISOTime(peekEnd)}};
         }
         if (pending) {
             g["accessOpensAt"] = ISOTime(opensAt);
@@ -999,7 +1132,7 @@ Json Workspace::Snapshot(int64_t now, int weekday, int minute) const {
         groups.push_back(std::move(g));
     }
     return {{"schema", 1}, {"platform", "windows"}, {"revision", std::to_string(document_.at("revision").get<uint64_t>())},
-        {"capabilities", {"editGroups", "temporaryAccess", "pickApplications", "enforcementControl", "hallPass", "peek"}},
+        {"capabilities", {"editGroups", "temporaryAccess", "pickApplications", "enforcementControl", "hallPass", "peek", "bonusPeek"}},
         {"enforcementEnabled", document_.at("enabled")},
         {"enforcement", {{"state", "unknown"}, {"title", "Waiting for filter acknowledgement"}, {"detail", "Application-network enforcement only. Website filtering and all-device sync are not available on Windows yet."}}},
         {"sync", {{"state", "unavailable"}, {"detail", "Stored securely on this Windows device. All-device lockdowns and retreats are unavailable until sync is connected."}}},

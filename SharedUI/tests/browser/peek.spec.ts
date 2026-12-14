@@ -63,6 +63,60 @@ async function host(page: Page, state: Snapshot) {
             .sort()[0];
           bump();
         }
+        if (c.type === "useBonusPeek") {
+          // A bonus peek: never touches the group's regular peek; its cost
+          // comes off every peek for the cost duration.
+          const now = Date.now();
+          const minutes = s.peek.effectiveMinutes;
+          const cost = Math.ceil(minutes / 5);
+          const endsAt = new Date(now + minutes * 60_000).toISOString();
+          s.peek.activePeeks = [
+            ...(s.peek.activePeeks ?? []),
+            {
+              groupID: c.groupID,
+              startedAt: new Date(now).toISOString(),
+              endsAt,
+              bonus: true,
+            },
+          ];
+          s.peek.penalties = [
+            ...(s.peek.penalties ?? []),
+            {
+              minutes: cost,
+              expiresAt: new Date(
+                now + s.peek.bonusPenaltyDays * 86_400_000,
+              ).toISOString(),
+            },
+          ];
+          s.peek.effectiveMinutes = Math.max(1, minutes - cost);
+          const next = s.peek.effectiveMinutes;
+          for (const g of s.groups) {
+            if (!g.bonusPeek) continue;
+            g.bonusPeek = {
+              ...g.bonusPeek,
+              minutes: next,
+              cost: Math.ceil(next / 5),
+            };
+            if (g.id === c.groupID) {
+              g.bonusPeek = { ...g.bonusPeek, ok: false, reason: "A peek is running." };
+              g.peekUntil = endsAt;
+              g.status = "suspended";
+              g.now = { state: "paused", changesAt: endsAt, headline: "Paused" };
+            }
+          }
+          bump();
+        }
+        if (c.type === "setPeekSettings" && c.bonusPenaltyDays !== undefined) {
+          if (c.bonusPenaltyDays < s.peek.bonusPenaltyDays)
+            s.peek.pendingBonusPenaltyDays = {
+              value: c.bonusPenaltyDays,
+              effectiveAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+            };
+          else {
+            s.peek.bonusPenaltyDays = c.bonusPenaltyDays;
+            delete s.peek.pendingBonusPenaltyDays;
+          }
+        }
         if (c.type === "setPeekSettings") {
           if (
             c.minutes > s.peek.minutes ||
@@ -82,6 +136,7 @@ async function host(page: Page, state: Snapshot) {
         }
         if (c.type === "cancelPeekChange") {
           delete s.peek.pending;
+          delete s.peek.pendingBonusPenaltyDays;
           bump();
         }
         if (c.type === "saveGroup") {
@@ -507,4 +562,269 @@ test("at 390px rows, header, chooser and banners fit without scrolling sideways"
   expect(await noHorizontalOverflow(page)).toBe(true);
   const banner = (await page.locator("[data-peek-active]").boundingBox())!;
   expect(banner.x + banner.width).toBeLessThanOrEqual(390);
+});
+
+// ---- Bonus peeks ----
+
+/**
+ * A host with bonus peeks: Social's regular peek is used (so it offers a
+ * bonus peek, 8 minutes for 2), News still has its regular one, Video is idle.
+ */
+function bonusState(): Snapshot {
+  const s = peekState();
+  s.capabilities = [...s.capabilities, "bonusPeek"];
+  s.peek = {
+    minutes: 8,
+    intervalHours: 8,
+    availableCount: 1,
+    nextAvailableAt: later(300),
+    effectiveMinutes: 8,
+    bonusPenaltyDays: 4,
+  };
+  for (const g of s.groups) {
+    if (g.id === "social") {
+      g.peekEligible = { ok: false, reason: "Next peek later" };
+      g.peekAvailableAt = later(300);
+      g.bonusPeek = { ok: true, minutes: 8, cost: 2 };
+    } else
+      g.bonusPeek = {
+        ok: false,
+        reason:
+          g.id === "news"
+            ? "Your regular peek is available."
+            : "Not blocking right now",
+        minutes: 8,
+        cost: 2,
+      };
+  }
+  return s;
+}
+const confirmText =
+  /^Lasts 8 min\. Costs 2 min: your peeks become 6 min until (Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{1,2}:\d{2}\s(AM|PM)\.$/;
+
+test("a row offers a bonus peek only when the host says so, and confirms its cost before sending", async ({
+  page,
+}) => {
+  await host(page, bonusState());
+  await page.goto("/");
+  const bonus = page.getByRole("button", {
+    name: "Bonus peek at Social feeds for 8 minutes, costs 2 minutes",
+  });
+  await expect(bonus).toHaveText("Bonus peek");
+  // News has its regular peek; Video none; neither offers a bonus one.
+  await expect(page.locator(".bonus-peek-button")).toHaveCount(1);
+  await expect(
+    page.getByRole("button", { name: "Peek at News & opinion for 8 minutes" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", {
+      name: "Peek at Social feeds for 8 minutes",
+      exact: true,
+    }),
+  ).toHaveCount(0);
+  // Not one tap: a confirm step first, and Cancel sends nothing.
+  await bonus.click();
+  const dialog = page.getByRole("dialog", { name: "Bonus peek" });
+  await expect(dialog.locator("[data-bonus-confirm-text]")).toHaveText(
+    confirmText,
+  );
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await sent(page, "useBonusPeek")).toEqual([]);
+  await bonus.click();
+  await dialog.getByRole("button", { name: "Take bonus peek" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await sent(page, "useBonusPeek")).toEqual([
+    { type: "useBonusPeek", revision: "preview-1", groupID: "social" },
+  ]);
+  expect(await sent(page, "usePeek")).toEqual([]);
+  await expect(page.locator("[data-peek-countdown]")).toHaveText(
+    "Bonus peek · Social feeds · 8 min left",
+  );
+  await expect(page.locator(".bonus-peek-button")).toHaveCount(0);
+  // The header shows the shorter length and when the minutes come back.
+  await expect(page.locator("[data-peek-terms]")).toHaveText(
+    "6 min (8 set) each · one per group every 8 h",
+  );
+  await expect(page.locator("[data-peek-penalties]")).toHaveText(
+    /^Bonus cost: 2 min back (Mon|Tue|Wed|Thu|Fri|Sat|Sun) /,
+  );
+  // A regular peek now lasts the shorter length.
+  await expect(
+    page.getByRole("button", { name: "Peek at News & opinion for 6 minutes" }),
+  ).toBeVisible();
+});
+
+test("the chooser offers a bonus peek for a group whose peek is used, with the same confirm step", async ({
+  page,
+}) => {
+  await host(page, bonusState());
+  await page.goto("/");
+  await page.locator("[data-peek-action]").getByRole("button").click();
+  const dialog = page.getByRole("dialog", { name: "Peeks" });
+  const social = dialog.locator('[data-peek-group="social"]');
+  await expect(social).toHaveAttribute("data-peek-state", "waiting");
+  await expect(
+    dialog.locator('[data-peek-group="news"] .bonus-peek-button'),
+  ).toHaveCount(0);
+  await social
+    .getByRole("button", {
+      name: "Bonus peek at Social feeds for 8 minutes, costs 2 minutes",
+    })
+    .click();
+  await expect(social.locator("[data-bonus-confirm-text]")).toHaveText(
+    confirmText,
+  );
+  expect(await noHorizontalOverflow(page)).toBe(true);
+  await social.getByRole("button", { name: "Back" }).click();
+  await expect(social.locator("[data-bonus-confirm]")).toHaveCount(0);
+  expect(await sent(page, "useBonusPeek")).toEqual([]);
+  await social.getByRole("button", { name: /^Bonus peek at Social feeds/ }).click();
+  await social.getByRole("button", { name: "Take bonus peek" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await sent(page, "useBonusPeek")).toEqual([
+    { type: "useBonusPeek", revision: "preview-1", groupID: "social" },
+  ]);
+});
+
+test("settings: the effective length, when costs come back, and how long a cost lasts", async ({
+  page,
+}) => {
+  const s = bonusState();
+  s.peek = {
+    ...s.peek!,
+    effectiveMinutes: 6,
+    penalties: [{ minutes: 2, expiresAt: later(3 * 1440) }],
+  };
+  await host(page, s);
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Settings", exact: true })
+    .first()
+    .click();
+  const section = page.locator("[data-peek-settings]");
+  await expect(section.locator("[data-peek-now]")).toContainText(
+    "6 min per group (8 set) every 8 h now",
+  );
+  await expect(section.locator("[data-peek-penalties]")).toHaveText(
+    /^Bonus peek cost: 2 min back (Mon|Tue|Wed|Thu|Fri|Sat|Sun) /,
+  );
+  const days = section.getByRole("combobox", { name: "Bonus peek cost lasts" });
+  await expect(days).toHaveValue("4");
+  expect(await days.locator("option").count()).toBe(14);
+  expect((await days.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  // Longer applies at once.
+  await days.selectOption("6");
+  expect(await sent(page, "setPeekSettings")).toEqual([
+    {
+      type: "setPeekSettings",
+      revision: "preview-1",
+      minutes: 8,
+      intervalHours: 8,
+      bonusPenaltyDays: 6,
+    },
+  ]);
+  await expect(days).toHaveValue("6");
+  await expect(section.locator("[data-peek-pending]")).toHaveCount(0);
+  // Shorter waits 7 days and shows with the existing Cancel.
+  await days.selectOption("2");
+  const pending = section.locator("[data-peek-pending]");
+  await expect(pending).toContainText(
+    /^Bonus peek cost changes to 2 days (on|at|tomorrow) /,
+  );
+  await expect(days).toHaveValue("2");
+  // Changing the length leaves the days out (kept as asked).
+  await section.getByRole("combobox", { name: "Peek length" }).selectOption("7");
+  expect((await sent(page, "setPeekSettings"))[2]).toEqual({
+    type: "setPeekSettings",
+    revision: expect.any(String),
+    minutes: 7,
+    intervalHours: 8,
+  });
+  await pending.getByRole("button", { name: "Cancel change" }).click();
+  await expect(pending).toHaveCount(0);
+  await expect(days).toHaveValue("6");
+  expect(await noHorizontalOverflow(page)).toBe(true);
+});
+
+test("history lists a bonus peek with its cost", async ({ page }) => {
+  const s = bonusState();
+  s.bypasses = [
+    {
+      id: "bp",
+      groupID: "social",
+      groupName: "Social feeds",
+      startedAt: later(-30),
+      endsAt: later(-22),
+      reason: "bonusPeek",
+      bonusCostMinutes: 2,
+    },
+  ];
+  await host(page, s);
+  await page.goto("/");
+  const toggle = page.getByRole("button", { name: /^Bypasses/ });
+  if ((await toggle.getAttribute("aria-expanded")) === "false")
+    await toggle.click();
+  await page.getByRole("button", { name: "Bypass history" }).click();
+  const row = page
+    .getByRole("dialog", { name: "Bypass history" })
+    .locator("article")
+    .first();
+  await expect(row.locator("[data-bypass-reason]")).toHaveText(
+    "Bonus peek · cost 2 min",
+  );
+});
+
+test("no bonus peek without the capability, even if a group carries one", async ({
+  page,
+}) => {
+  const s = bonusState();
+  s.capabilities = s.capabilities.filter((c) => c !== "bonusPeek");
+  delete s.peek!.effectiveMinutes;
+  delete s.peek!.bonusPenaltyDays;
+  await host(page, s);
+  await page.goto("/");
+  await expect(page.locator("[data-peek-action]")).toBeVisible();
+  await expect(page.locator(".bonus-peek-button")).toHaveCount(0);
+  await page.locator("[data-peek-action]").getByRole("button").click();
+  await expect(
+    page.getByRole("dialog", { name: "Peeks" }).locator(".bonus-peek-button"),
+  ).toHaveCount(0);
+});
+
+test("at 390px the bonus button, confirm steps and costs fit without scrolling sideways", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await host(page, bonusState());
+  await page.goto("/");
+  const row = page.locator('[data-group-access="social"]');
+  const bonus = row.getByRole("button", { name: /^Bonus peek at Social feeds/ });
+  await expect(bonus).toBeVisible();
+  expect(await noHorizontalOverflow(page)).toBe(true);
+  const rowBox = (await row.boundingBox())!;
+  const box = (await bonus.boundingBox())!;
+  expect(box.height).toBeGreaterThanOrEqual(44);
+  expect(box.x + box.width).toBeLessThanOrEqual(rowBox.x + rowBox.width);
+  await bonus.click();
+  const confirm = page.getByRole("dialog", { name: "Bonus peek" });
+  await expect(confirm.locator("[data-bonus-confirm-text]")).toHaveText(
+    confirmText,
+  );
+  for (const b of await confirm.getByRole("button").all())
+    if (await b.isVisible())
+      expect((await b.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  expect(await noHorizontalOverflow(page)).toBe(true);
+  await confirm.getByRole("button", { name: "Cancel" }).click();
+  await page.locator("[data-peek-action]").getByRole("button").click();
+  const dialog = page.getByRole("dialog", { name: "Peeks" });
+  await dialog.getByRole("button", { name: /^Bonus peek at Social feeds/ }).click();
+  await expect(dialog.locator("[data-bonus-confirm-text]")).toBeVisible();
+  expect(await noHorizontalOverflow(page)).toBe(true);
+  await dialog.getByRole("button", { name: "Take bonus peek" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator("[data-peek-penalties]")).toBeVisible();
+  expect(await noHorizontalOverflow(page)).toBe(true);
+  const header = (await page.locator("[data-peek-action]").boundingBox())!;
+  expect(header.x + header.width).toBeLessThanOrEqual(390);
 });

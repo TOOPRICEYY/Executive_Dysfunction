@@ -19,6 +19,17 @@ import {
 import {
   activePeekEndText,
   activePeekText,
+  bonusDaysPendingText,
+  bonusPeekConfirmText,
+  bonusPeekHint,
+  bonusPeekRowLabel,
+  bonusPenaltyDayChoices,
+  effectiveLengthText,
+  effectivePeekMinutes,
+  peekDaysText,
+  peekLengthText,
+  peekPenaltiesText,
+  penaltyText,
   groupPeekState,
   nextPeekText,
   peekChoices,
@@ -441,4 +452,347 @@ test("the preview host runs peeks: one per group, several at once, interval, del
   assert.equal(s.peek?.intervalHours, 12);
   assert.equal(s.peek?.pending, undefined);
   assert.ok(isSnapshot(s));
+});
+
+// ---- Bonus peeks ----
+
+test("bonus peek words: confirm, cost, row label and hint", () => {
+  const now = new Date(2026, 11, 14, 9, 40); // Monday
+  // Friday 9:40 AM, four days on.
+  assert.equal(
+    bonusPeekConfirmText({ minutes: 8, cost: 2 }, 4, now),
+    `Lasts 8 min. Costs 2 min: your peeks become 6 min until ${moment(new Date(2026, 11, 18, 9, 40).toISOString(), now)}.`,
+  );
+  assert.match(
+    bonusPeekConfirmText({ minutes: 8, cost: 2 }, 4, now),
+    /^Lasts 8 min\. Costs 2 min: your peeks become 6 min until Fri 9:40\sAM\.$/,
+  );
+  assert.equal(
+    bonusPeekConfirmText({ minutes: 5, cost: 1 }, 1, now),
+    `Lasts 5 min. Costs 1 min: your peeks become 4 min until ${moment(new Date(2026, 11, 15, 9, 40).toISOString(), now)}.`,
+  );
+  assert.match(bonusPeekConfirmText({ minutes: 30, cost: 6 }, 14, now), /become 24 min until Dec 28/);
+  assert.equal(
+    bonusPeekRowLabel("Social", 8, 2),
+    "Bonus peek at Social for 8 minutes, costs 2 minutes",
+  );
+  assert.equal(
+    bonusPeekRowLabel("Social", 2, 1),
+    "Bonus peek at Social for 2 minutes, costs 1 minute",
+  );
+  const back = new Date(2026, 11, 14, 17, 40).toISOString();
+  const g = {
+    ...previewSnapshot().groups[0],
+    peekAvailableAt: back,
+    bonusPeek: { ok: true, minutes: 8, cost: 2 },
+  };
+  assert.equal(
+    bonusPeekHint(g, now),
+    `Next peek ${moment(back, now, true)} · bonus costs 2 min`,
+  );
+  assert.equal(
+    bonusPeekHint({ ...g, peekAvailableAt: undefined }, now),
+    "Bonus peek costs 2 min",
+  );
+  assert.deepEqual(
+    [peekDaysText(1), peekDaysText(4), bonusPenaltyDayChoices.length],
+    ["1 day", "4 days", 14],
+  );
+});
+
+test("effective length and penalties: what is taken off and when it comes back", () => {
+  const now = new Date(2026, 11, 14, 9, 40);
+  const fri = new Date(2026, 11, 18, 9, 40).toISOString();
+  const tonight = new Date(2026, 11, 14, 21, 0).toISOString();
+  const gone = new Date(2026, 11, 14, 9, 0).toISOString();
+  assert.equal(penaltyText({ minutes: 2, expiresAt: fri }, now), `2 min back ${moment(fri, now, true)}`);
+  assert.match(penaltyText({ minutes: 2, expiresAt: fri }, now), /^2 min back Fri 9:40\sAM$/);
+  assert.match(penaltyText({ minutes: 1, expiresAt: tonight }, now), /^1 min back at 9:00\sPM$/);
+  // An older host: the set length, nothing taken off.
+  assert.equal(effectivePeekMinutes(peek()), 8);
+  assert.equal(peekLengthText(peek()), "8 min");
+  assert.equal(effectiveLengthText(peek(), now), "8 min now");
+  assert.equal(peekPenaltiesText(peek(), now), null);
+  const p = peek({
+    effectiveMinutes: 5,
+    bonusPenaltyDays: 4,
+    // Out of order and one expired: shown soonest first, expired dropped.
+    penalties: [
+      { minutes: 2, expiresAt: fri },
+      { minutes: 1, expiresAt: tonight },
+      { minutes: 3, expiresAt: gone },
+    ],
+  });
+  assert.equal(effectivePeekMinutes(p), 5);
+  assert.equal(peekLengthText(p), "5 min (8 set)");
+  assert.equal(
+    peekPenaltiesText(p, now),
+    `${penaltyText({ minutes: 1, expiresAt: tonight }, now)}, ${penaltyText({ minutes: 2, expiresAt: fri }, now)}`,
+  );
+  assert.equal(
+    effectiveLengthText(p, now),
+    `5 min now (8 set) · ${peekPenaltiesText(p, now)}`,
+  );
+  // Regular peeks last the effective length too.
+  assert.equal(
+    peekRuleText(p),
+    "Each group has its own peek: 5 minutes (8 set), once every 8 hours. Peeking one group never uses another's.",
+  );
+  const sat = new Date(2026, 11, 19, 15, 10).toISOString();
+  assert.equal(bonusDaysPendingText(p, now), null);
+  assert.equal(
+    bonusDaysPendingText(
+      { ...p, pendingBonusPenaltyDays: { value: 2, effectiveAt: sat } },
+      now,
+    ),
+    `Bonus peek cost changes to 2 days on ${moment(sat, now, true)}`,
+  );
+});
+
+test("running bonus peeks say so in the banner and the chooser", () => {
+  const now = new Date();
+  const groups = [
+    { id: "social", name: "Social" },
+    { id: "news", name: "News" },
+  ];
+  const bonus = {
+    groupID: "social",
+    startedAt: inMinutes(-2),
+    endsAt: inMinutes(6),
+    bonus: true,
+  };
+  assert.equal(
+    activePeekText(peek({ activePeeks: [bonus] }), groups, now),
+    "Bonus peek · Social · 6 min left",
+  );
+  assert.equal(
+    activePeekText(
+      peek({
+        activePeeks: [
+          bonus,
+          { groupID: "news", startedAt: inMinutes(-5), endsAt: inMinutes(3) },
+        ],
+      }),
+      groups,
+      now,
+    ),
+    "Peeks · Social 6 min (bonus), News 3 min",
+  );
+  const g = previewSnapshot().groups.find((x) => x.id === "social")!;
+  assert.equal(
+    groupPeekState(g, [bonus], now).text,
+    "Bonus peek · 6 min left",
+  );
+});
+
+test("the contract accepts bonus peek fields, and older hosts without them", () => {
+  const full = peek({
+    effectiveMinutes: 6,
+    bonusPenaltyDays: 4,
+    penalties: [{ minutes: 2, expiresAt: inMinutes(60) }],
+    pendingBonusPenaltyDays: { value: 2, effectiveAt: inMinutes(7 * 1440) },
+    activePeeks: [
+      {
+        groupID: "news",
+        startedAt: inMinutes(0),
+        endsAt: inMinutes(6),
+        bonus: true,
+      },
+    ],
+  });
+  assert.ok(isPeek(full));
+  assert.ok(isPeek(full, true));
+  // Without the capability the new fields may be absent...
+  assert.ok(isPeek(peek()));
+  // ...but with it, the length now and the cost duration must be sent.
+  assert.equal(isPeek(peek(), true), false);
+  assert.equal(isPeek(peek({ effectiveMinutes: 6 }), true), false);
+  assert.equal(isPeek(peek({ bonusPenaltyDays: 4 }), true), false);
+  assert.ok(isPeek(peek({ effectiveMinutes: 6, bonusPenaltyDays: 4 }), true));
+  for (const bad of [
+    peek({ effectiveMinutes: 0 }),
+    peek({ effectiveMinutes: 31 }),
+    peek({ effectiveMinutes: 2.5 }),
+    peek({ bonusPenaltyDays: 0 }),
+    peek({ bonusPenaltyDays: 15 }),
+    peek({ penalties: {} as unknown as [] }),
+    peek({ penalties: [{ minutes: 0, expiresAt: inMinutes(60) }] }),
+    peek({ penalties: [{ minutes: 31, expiresAt: inMinutes(60) }] }),
+    peek({ penalties: [{ minutes: 2, expiresAt: "Friday" }] }),
+    peek({ pendingBonusPenaltyDays: { value: 0, effectiveAt: inMinutes(1) } }),
+    peek({ pendingBonusPenaltyDays: { value: 3, effectiveAt: "soon" } }),
+    peek({
+      activePeeks: [
+        {
+          groupID: "news",
+          startedAt: inMinutes(0),
+          endsAt: inMinutes(6),
+          bonus: "yes" as unknown as boolean,
+        },
+      ],
+    }),
+  ])
+    assert.equal(isPeek(bad), false, JSON.stringify(bad));
+  // A snapshot: the capability decides whether the fields are required.
+  const s = withPeek(previewSnapshot());
+  assert.ok(isSnapshot(s));
+  s.capabilities = [...s.capabilities, "bonusPeek"];
+  assert.equal(isSnapshot(s), false);
+  s.peek = full;
+  assert.ok(isSnapshot(s));
+});
+
+test("group bonus offers and bonus-peek bypasses are validated", () => {
+  const s = withPeek(previewSnapshot());
+  s.capabilities = [...s.capabilities, "bonusPeek"];
+  s.peek = peek({ effectiveMinutes: 8, bonusPenaltyDays: 4 });
+  s.groups[0].peekEligible = { ok: false, reason: "Next peek later" };
+  s.groups[0].bonusPeek = { ok: true, minutes: 8, cost: 2 };
+  s.groups[1].peekEligible = { ok: true };
+  s.groups[1].bonusPeek = {
+    ok: false,
+    reason: "Your regular peek is available.",
+    minutes: 8,
+    cost: 2,
+  };
+  s.bypasses.push({
+    id: "bp",
+    groupID: "news",
+    groupName: "News & opinion",
+    startedAt: inMinutes(-3),
+    endsAt: inMinutes(5),
+    reason: "bonusPeek",
+    bonusCostMinutes: 2,
+  });
+  const read = readSnapshot(s);
+  assert.ok(read);
+  assert.deepEqual(read.dropped, []);
+  assert.equal(reasonLabels.bonusPeek, "Bonus peek");
+  for (const change of [
+    (g: any) => (g.bonusPeek = { ok: "yes", minutes: 8, cost: 2 }),
+    (g: any) => (g.bonusPeek = { ok: true, minutes: 0, cost: 1 }),
+    (g: any) => (g.bonusPeek = { ok: true, minutes: 8, cost: 7 }),
+    (g: any) => (g.bonusPeek = { ok: true, minutes: 8 }),
+    (g: any) => (g.bonusPeek = { ok: false, reason: 3, minutes: 8, cost: 2 }),
+    (g: any) => (g.bonusPeek = null),
+  ]) {
+    const t = withPeek(previewSnapshot());
+    change(t.groups[0]);
+    assert.deepEqual(readSnapshot(t)!.dropped, [t.groups[0].name]);
+  }
+  for (const cost of [0, 31, 1.5, "2"]) {
+    const t = withPeek(previewSnapshot());
+    t.bypasses = [
+      { ...s.bypasses.at(-1)!, bonusCostMinutes: cost as number },
+    ];
+    assert.equal(isSnapshot(t), false, String(cost));
+  }
+});
+
+test("the preview host runs bonus peeks: only once the regular one is used, with a cost that comes back", async () => {
+  const host = createPreviewAdapter();
+  let s = (await host.send({ type: "snapshot" })).snapshot!;
+  assert.ok(s.capabilities.includes("bonusPeek"));
+  assert.ok(isSnapshot(s));
+  assert.equal(s.peek?.effectiveMinutes, 8);
+  assert.equal(s.peek?.bonusPenaltyDays, 4);
+  assert.equal(s.peek?.penalties, undefined);
+  let news = s.groups.find((g) => g.id === "news")!;
+  // The regular peek is available, so no bonus one.
+  assert.deepEqual(news.bonusPeek, {
+    ok: false,
+    reason: "Your regular peek is available.",
+    minutes: 8,
+    cost: 2,
+  });
+  await assert.rejects(
+    host.send({ type: "useBonusPeek", revision: s.revision, groupID: "news" }),
+    /regular peek/,
+  );
+  s = (
+    await host.send({ type: "usePeek", revision: s.revision, groupID: "news" })
+  ).snapshot!;
+  // While its regular peek runs: no bonus either.
+  assert.equal(s.groups.find((g) => g.id === "news")!.bonusPeek?.ok, false);
+  // Nine minutes on the peek has ended and the regular one is used: now a
+  // bonus peek is offered. (The fixture reads the clock from Date.now.)
+  const realNow = Date.now;
+  let t = s;
+  const host2 = host;
+  try {
+    const later = realNow() + 9 * 60_000;
+    Date.now = () => later;
+    t = (await host2.send({ type: "snapshot" })).snapshot!;
+    news = t.groups.find((g) => g.id === "news")!;
+    assert.equal(news.peekEligible?.ok, false);
+    {
+      assert.deepEqual(news.bonusPeek, { ok: true, minutes: 8, cost: 2 });
+      t = (
+        await host2.send({
+          type: "useBonusPeek",
+          revision: t.revision,
+          groupID: "news",
+        })
+      ).snapshot!;
+      assert.ok(isSnapshot(t));
+      const running = t.peek?.activePeeks?.find((a) => a.groupID === "news");
+      assert.equal(running?.bonus, true);
+      assert.equal(t.peek?.effectiveMinutes, 6);
+      assert.equal(t.peek?.minutes, 8);
+      assert.equal(t.peek?.penalties?.length, 1);
+      assert.equal(t.peek?.penalties?.[0].minutes, 2);
+      assert.equal(
+        Date.parse(t.peek!.penalties![0].expiresAt),
+        later + 4 * 86_400_000,
+      );
+      const bypass = t.bypasses.at(-1)!;
+      assert.equal(bypass.reason, "bonusPeek");
+      assert.equal(bypass.bonusCostMinutes, 2);
+      // The regular peek's timer was not reset by the bonus one.
+      assert.equal(
+        t.groups.find((g) => g.id === "news")!.peekAvailableAt,
+        news.peekAvailableAt,
+      );
+    }
+    // A longer cost duration applies now; a shorter one waits and can be cancelled.
+    t = (
+      await host2.send({
+        type: "setPeekSettings",
+        revision: t.revision,
+        minutes: 8,
+        intervalHours: 8,
+        bonusPenaltyDays: 6,
+      })
+    ).snapshot!;
+    assert.equal(t.peek?.bonusPenaltyDays, 6);
+    assert.equal(t.peek?.pendingBonusPenaltyDays, undefined);
+    t = (
+      await host2.send({
+        type: "setPeekSettings",
+        revision: t.revision,
+        minutes: 8,
+        intervalHours: 8,
+        bonusPenaltyDays: 2,
+      })
+    ).snapshot!;
+    assert.equal(t.peek?.bonusPenaltyDays, 6);
+    assert.equal(t.peek?.pendingBonusPenaltyDays?.value, 2);
+    assert.equal(t.peek?.pending, undefined, "Only the days are waiting");
+    // Absent keeps it.
+    t = (
+      await host2.send({
+        type: "setPeekSettings",
+        revision: t.revision,
+        minutes: 7,
+        intervalHours: 8,
+      })
+    ).snapshot!;
+    assert.equal(t.peek?.pendingBonusPenaltyDays?.value, 2);
+    t = (await host2.send({ type: "cancelPeekChange", revision: t.revision }))
+      .snapshot!;
+    assert.equal(t.peek?.pendingBonusPenaltyDays, undefined);
+    assert.ok(isSnapshot(t));
+  } finally {
+    Date.now = realNow;
+  }
 });

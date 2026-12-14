@@ -2206,6 +2206,29 @@
     padding-inline: 16px;
     flex-shrink: 0;
   }
+  /* A bonus peek confirms its cost first: the step takes the row's full width. */
+  .peek-chooser-row.is-confirming {
+    flex-wrap: wrap;
+  }
+  .bonus-peek-confirm {
+    display: grid;
+    gap: 8px;
+    flex-basis: 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .bonus-peek-confirm p {
+    margin: 0;
+  }
+  .bonus-peek-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .bonus-peek-actions button {
+    min-height: 44px;
+  }
 }
 
 @layer responsive {

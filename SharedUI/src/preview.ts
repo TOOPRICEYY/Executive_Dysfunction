@@ -14,6 +14,7 @@ import {
   hallPassDurations,
   hallPassMinimumReason,
   hallPassReasonLength,
+  bonusPenaltyDaysRange,
   peekIntervalHoursRange,
   peekMinutesRange,
 } from "./contract.ts";
@@ -597,15 +598,26 @@ class PreviewHallPasses {
 /**
  * Fixture-only peeks for the in-memory preview: each group has its own, one
  * every 8 hours (from when that group's last one started) for 8 minutes; a
- * loosening waits 7 days. A real host owns all of this.
+ * loosening waits 7 days. Once a group's peek is used, a bonus peek costs
+ * ceil(length / 5) minutes off every peek for 4 days (the setting). A real
+ * host owns all of this.
  */
 class PreviewPeeks {
   minutes = 8;
   intervalHours = 8;
+  penaltyDays = 4;
   /** Each group's last peek start. */
   lastStart = new Map<string, number>();
   pending: { minutes: number; intervalHours: number; at: number } | null = null;
+  pendingDays: { value: number; at: number } | null = null;
+  /** Bonus-peek costs: minutes off every peek until `at`. */
+  penalties: { minutes: number; at: number }[] = [];
   active: ActivePeek[] = [];
+  /** The length a regular or bonus peek has now. */
+  private effective(): number {
+    const off = this.penalties.reduce((n, p) => n + p.minutes, 0);
+    return Math.max(1, this.minutes - off);
+  }
   private availableAt(groupID: string, now: number): number | null {
     const last = this.lastStart.get(groupID);
     if (last === undefined) return null;
@@ -620,11 +632,36 @@ class PreviewPeeks {
       this.intervalHours = this.pending.intervalHours;
       this.pending = null;
     }
+    if (this.pendingDays && this.pendingDays.at <= now) {
+      this.penaltyDays = this.pendingDays.value;
+      this.pendingDays = null;
+    }
+    this.penalties = this.penalties
+      .filter((p) => p.at > now)
+      .sort((a, b) => a.at - b.at);
     this.active = this.active.filter((a) => Date.parse(a.endsAt) > now);
     state.peek = {
       minutes: this.minutes,
       intervalHours: this.intervalHours,
       availableCount: 0,
+      effectiveMinutes: this.effective(),
+      bonusPenaltyDays: this.penaltyDays,
+      ...(this.penalties.length
+        ? {
+            penalties: this.penalties.map((p) => ({
+              minutes: p.minutes,
+              expiresAt: new Date(p.at).toISOString(),
+            })),
+          }
+        : {}),
+      ...(this.pendingDays
+        ? {
+            pendingBonusPenaltyDays: {
+              value: this.pendingDays.value,
+              effectiveAt: new Date(this.pendingDays.at).toISOString(),
+            },
+          }
+        : {}),
       ...(this.pending
         ? {
             pending: {
@@ -644,8 +681,9 @@ class PreviewPeeks {
       if (next !== null) g.peekAvailableAt = new Date(next).toISOString();
       else delete g.peekAvailableAt;
     }
-    if (!state.capabilities.includes("peek"))
-      state.capabilities = [...state.capabilities, "peek"];
+    for (const name of ["peek", "bonusPeek"] as const)
+      if (!state.capabilities.includes(name))
+        state.capabilities = [...state.capabilities, name];
   }
   /** Which groups can be peeked at, after `refresh` has said what blocks now. */
   judge(state: Snapshot) {
@@ -674,6 +712,22 @@ class PreviewPeeks {
                 ? { ok: false, reason: "Next peek later" }
                 : { ok: true };
       if (g.peekEligible.ok) count += 1;
+      // A bonus peek: the same rules, but only once the regular one is used.
+      const minutes = this.effective();
+      const cost = Math.ceil(minutes / 5);
+      const regularUsedOnly = g.peekEligible.reason === "Next peek later";
+      g.bonusPeek = {
+        ok: regularUsedOnly && minutes - cost >= 1,
+        minutes,
+        cost,
+        ...(g.peekEligible.ok
+          ? { reason: "Your regular peek is available." }
+          : !regularUsedOnly
+            ? { reason: g.peekEligible.reason }
+            : minutes - cost < 1
+              ? { reason: "Peeks are already at 1 minute." }
+              : {}),
+      };
     }
     state.peek!.availableCount = count;
     if (soonest !== null)
@@ -693,7 +747,7 @@ class PreviewPeeks {
             `${g.name}: ${g.peekEligible?.reason ?? "cannot be peeked at"}.`,
           );
         const startedAt = new Date(now).toISOString();
-        const endsAt = new Date(now + this.minutes * 60_000).toISOString();
+        const endsAt = new Date(now + this.effective() * 60_000).toISOString();
         this.active.push({ groupID: g.id, startedAt, endsAt });
         this.lastStart.set(g.id, now);
         state.bypasses.push({
@@ -706,8 +760,51 @@ class PreviewPeeks {
         });
         return `Peek at ${g.name} started in this preview. No device settings changed.`;
       }
+      case "useBonusPeek": {
+        const peek = state.peek!;
+        if (peek.unavailableReason) throw new Error(peek.unavailableReason);
+        const g = state.groups.find((x) => x.id === command.groupID);
+        if (!g) throw new Error("A chosen group no longer exists.");
+        if (!g.bonusPeek?.ok)
+          throw new Error(
+            `${g.name}: ${g.bonusPeek?.reason ?? "no bonus peek now"}.`,
+          );
+        const minutes = this.effective();
+        const cost = Math.ceil(minutes / 5);
+        const startedAt = new Date(now).toISOString();
+        const endsAt = new Date(now + minutes * 60_000).toISOString();
+        // It never uses or resets the group's regular peek.
+        this.active.push({ groupID: g.id, startedAt, endsAt, bonus: true });
+        const until = now + this.penaltyDays * DAY;
+        this.penalties.push({ minutes: cost, at: until });
+        state.bypasses.push({
+          id: crypto.randomUUID(),
+          groupID: g.id,
+          groupName: g.name,
+          startedAt,
+          endsAt,
+          reason: "bonusPeek",
+          bonusCostMinutes: cost,
+        });
+        return `Bonus peek at ${g.name} started in this preview. Peeks are ${this.effective()} min until ${moment(new Date(until).toISOString())}. No device settings changed.`;
+      }
       case "setPeekSettings": {
-        const { minutes, intervalHours } = command;
+        const { minutes, intervalHours, bonusPenaltyDays } = command;
+        if (bonusPenaltyDays !== undefined) {
+          const [minD, maxD] = bonusPenaltyDaysRange;
+          if (
+            !Number.isInteger(bonusPenaltyDays) ||
+            bonusPenaltyDays < minD ||
+            bonusPenaltyDays > maxD
+          )
+            throw new Error("Choose 1 to 14 days.");
+          // Longer applies now; shorter waits 7 days.
+          if (bonusPenaltyDays >= this.penaltyDays) {
+            this.penaltyDays = bonusPenaltyDays;
+            this.pendingDays = null;
+          } else
+            this.pendingDays = { value: bonusPenaltyDays, at: now + 7 * DAY };
+        }
         const [minM, maxM] = peekMinutesRange;
         const [minH, maxH] = peekIntervalHoursRange;
         if (
@@ -729,10 +826,13 @@ class PreviewPeeks {
           : null;
         return looser
           ? "Longer or more frequent peeks apply in 7 days."
-          : "Peek settings saved.";
+          : this.pendingDays
+            ? "A shorter bonus peek cost applies in 7 days."
+            : "Peek settings saved.";
       }
       case "cancelPeekChange":
         this.pending = null;
+        this.pendingDays = null;
         return "The change was cancelled.";
       default:
         throw new Error("Not a peek command.");
@@ -776,6 +876,7 @@ export function createPreviewAdapter(reference = false): Adapter {
       if (
         peeks &&
         (command.type === "usePeek" ||
+          command.type === "useBonusPeek" ||
           command.type === "setPeekSettings" ||
           command.type === "cancelPeekChange")
       ) {

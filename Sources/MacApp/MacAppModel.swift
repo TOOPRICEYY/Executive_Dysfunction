@@ -35,6 +35,9 @@ final class MacAppModel: ObservableObject {
     /// Spend replicates between devices even though a pause itself does not, so
     /// a session maximum is a budget for the person rather than one per machine.
     private let temporaryAccessCloudStore = ICloudTemporaryAccessStore(ledger: MacLockLedger.shared)
+    /// Bonus peek costs: synced through iCloud, with `MacLockLedger` (the
+    /// data-protection Keychain) holding the protected local copy.
+    let peekPenaltyStore = ICloudPeekPenaltyStore(ledger: MacLockLedger.shared)
     @Published private(set) var lockdownSyncStatus = "Lockdowns use all devices"
     private let desktopPolicyStore = DesktopPolicyFileStore()
     private let desktopRevisionKey = "desktop-enforcement-policy.revision"
@@ -2266,7 +2269,7 @@ extension MacAppModel {
     /// Records the use, publishes the pass to the filter and writes history.
     /// Undone if the policy cannot be published.
     @discardableResult
-    func startLocalPass(_ pass: LocalPass) -> Bool {
+    func startLocalPass(_ pass: LocalPass, bonusCostMinutes: Int? = nil) -> Bool {
         guard !uiPreviewMode else { return false }
         if let problem = localPassStorageProblem {
             errorMessage = problem
@@ -2280,7 +2283,8 @@ extension MacAppModel {
             return false
         }
         let names = Dictionary(rules.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-        BypassHistoryStore.record(BypassEvent.hallPass(pass, names: names), defaults: .standard, at: Date())
+        BypassHistoryStore.record(BypassEvent.hallPass(pass, names: names, bonusCostMinutes: bonusCostMinutes),
+                                  defaults: .standard, at: Date())
         DesktopDiagnosticTrace.record(component: "policy", event: pass.kind == .peek ? "peek_started" : "hall_pass_started",
                                       fields: ["group_count": pass.ruleIDs.count,
                                                "minutes": Int(pass.boundedEnd.timeIntervalSince(pass.startedAt) / 60)])
@@ -2307,6 +2311,32 @@ extension MacAppModel {
         guard running != publishedLocalPassIDs else { return }
         publishDesktopPolicy()
         objectWillChange.send()
+    }
+
+    /// Every unexpired bonus peek cost, unioned with iCloud and the
+    /// protected local copy, judged by trusted time.
+    func peekPenalties() -> [PeekPenalty] {
+        guard !uiPreviewMode, !MacLockLedger.shared.isUsingFallback else { return [] }
+        let now = CloudTrustedTime.now()
+        return peekPenaltyStore.reconcile(at: now).unexpired(at: now)
+    }
+
+    var peekPenaltyDeviceID: UUID { peekPenaltyStore.deviceID }
+
+    /// Records the cost locally, publishes the bonus peek to the filter like
+    /// any peek, then publishes the cost. A peek that cannot start takes its
+    /// cost back.
+    @discardableResult
+    func startBonusPeek(_ pass: LocalPass, penalty: PeekPenalty) -> Bool {
+        guard !uiPreviewMode else { return false }
+        let now = CloudTrustedTime.now()
+        peekPenaltyStore.record(penalty, at: now, publish: false)
+        guard startLocalPass(pass, bonusCostMinutes: penalty.minutes) else {
+            peekPenaltyStore.withdraw(penalty.id, at: now)
+            return false
+        }
+        peekPenaltyStore.reconcile(at: now)
+        return true
     }
 
     /// Changes the synced hall-pass or peek setting.

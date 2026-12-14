@@ -60,7 +60,17 @@ export type Capability =
    * `peekUntil` (and share `hallPassAllowed`); the host answers `usePeek`,
    * `setPeekSettings` and `cancelPeekChange`.
    */
-  | "peek";
+  | "peek"
+  /**
+   * With `peek`: bonus peeks. `peek` carries `effectiveMinutes`,
+   * `penalties`, `bonusPenaltyDays` and `pendingBonusPenaltyDays`; groups
+   * carry `bonusPeek`; running ones are marked `bonus`; history may say
+   * "bonusPeek" with `bonusCostMinutes`. The host answers `useBonusPeek` and
+   * `setPeekSettings.bonusPenaltyDays`. A bonus peek is offered only while a
+   * group's regular peek is used; it costs ceil(length / 5) minutes off every
+   * peek for `bonusPenaltyDays` days.
+   */
+  | "bonusPeek";
 /** Fewest characters (after trimming, counted as characters, not words) a hall-pass explanation needs. */
 export const hallPassMinimumReason = 20;
 /** The durations a hall pass may last, in minutes. Never longer than 8 hours. */
@@ -119,12 +129,22 @@ export interface HallPass {
 export const peekMinutesRange = [1, 30];
 /** Allowed time between peeks, in hours: [fewest, most]. */
 export const peekIntervalHoursRange = [1, 24];
+/** How long a bonus peek's cost lasts, in days: [fewest, most]. */
+export const bonusPenaltyDaysRange = [1, 14];
 /** A peek running on this device: exactly one group. */
 export interface ActivePeek {
   groupID: string;
   startedAt: string;
   /** Never more than 30 minutes after `startedAt`. */
   endsAt: string;
+  /** With `bonusPeek`: a bonus peek (it did not use the group's regular peek). */
+  bonus?: boolean;
+}
+/** With `bonusPeek`: minutes a bonus peek took off every peek, back at `expiresAt`. */
+export interface BonusPeekPenalty {
+  /** 1–30. */
+  minutes: number;
+  expiresAt: string;
 }
 /**
  * Peeks: each Blocking Group has its own, one short look per rolling interval
@@ -149,6 +169,18 @@ export interface Peek {
   pending?: { minutes: number; intervalHours: number; effectiveAt: string };
   /** This device's running peeks, one per group. They cannot be extended or ended early. */
   activePeeks?: ActivePeek[];
+  /**
+   * With `bonusPeek` (always sent then; older hosts omit it): the length a
+   * regular or bonus peek has now, 1–30: `minutes` less the unexpired
+   * penalties, never below 1.
+   */
+  effectiveMinutes?: number;
+  /** With `bonusPeek`: unexpired bonus-peek costs, soonest expiry first. Omitted when empty. */
+  penalties?: BonusPeekPenalty[];
+  /** With `bonusPeek` (always sent then): how long a bonus peek's cost lasts now, 1–14 days. */
+  bonusPenaltyDays?: number;
+  /** With `bonusPeek`: a shorter cost duration waiting 7 days. Cancelled by `cancelPeekChange`. */
+  pendingBonusPenaltyDays?: { value: number; effectiveAt: string };
 }
 /** A recovery step only the host can decide to offer, e.g. clearing a safety lock. */
 export interface EnforcementAction {
@@ -369,6 +401,13 @@ export interface Group {
   peekAvailableAt?: string;
   /** A peek on this device stops this group blocking until this instant. `status` is "suspended" and `now.state` "paused" meanwhile. */
   peekUntil?: string;
+  /**
+   * With `bonusPeek`, beside `peekEligible`: whether a bonus peek can be
+   * taken now (only while this group's regular peek is used), how long it
+   * lasts (`minutes`, the effective length) and what it costs (`cost`,
+   * ceil(minutes / 5), taken off every peek for the cost duration).
+   */
+  bonusPeek?: { ok: boolean; reason?: string; minutes: number; cost: number };
 }
 /**
  * Which synced groups this device enforces. Device-local: it never changes
@@ -454,10 +493,18 @@ export interface Bypass {
   groupName: string;
   startedAt: string;
   endsAt: string;
-  /** "hallPass": a hall pass on this device (see `explanation`). "peek": a peek (no explanation). */
-  reason: "conscious" | "edulgence" | "unspecified" | "hallPass" | "peek";
+  /** "hallPass": a hall pass on this device (see `explanation`). "peek": a peek (no explanation). "bonusPeek": a bonus peek (see `bonusCostMinutes`). */
+  reason:
+    | "conscious"
+    | "edulgence"
+    | "unspecified"
+    | "hallPass"
+    | "peek"
+    | "bonusPeek";
   /** With "hallPass": the typed explanation. */
   explanation?: string;
+  /** With "bonusPeek": the minutes it cost, 1–30. */
+  bonusCostMinutes?: number;
 }
 export interface Snapshot {
   schema: 1;
@@ -606,12 +653,19 @@ export type Command =
   | { type: "cancelHallPassChange"; revision: string }
   /** With `peek`. Opens one group at once on this device only, for the peek length, from that group's own peek; the host validates everything. */
   | { type: "usePeek"; revision: string; groupID: string }
-  /** Shorter or rarer applies at once; longer or more often applies 7 days later. */
+  /** With `bonusPeek`. Opens one group whose regular peek is used, for the effective length, at its cost; the host validates everything. */
+  | { type: "useBonusPeek"; revision: string; groupID: string }
+  /**
+   * Shorter or rarer applies at once; longer or more often applies 7 days
+   * later. With `bonusPeek`, `bonusPenaltyDays` (1–14): longer applies at
+   * once, shorter 7 days later; absent keeps what was last asked for.
+   */
   | {
       type: "setPeekSettings";
       revision: string;
       minutes: number;
       intervalHours: number;
+      bonusPenaltyDays?: number;
     }
   /** Drops a peek-settings loosening that has not applied yet. */
   | { type: "cancelPeekChange"; revision: string };
@@ -784,10 +838,16 @@ export function isSnapshot(value: unknown): value is Snapshot {
         typeof b.groupName === "string" &&
         isDate(b.startedAt) &&
         isDate(b.endsAt) &&
-        ["conscious", "edulgence", "unspecified", "hallPass", "peek"].includes(
-          b.reason,
-        ) &&
-        (b.explanation === undefined || typeof b.explanation === "string"),
+        [
+          "conscious",
+          "edulgence",
+          "unspecified",
+          "hallPass",
+          "peek",
+          "bonusPeek",
+        ].includes(b.reason) &&
+        (b.explanation === undefined || typeof b.explanation === "string") &&
+        (b.bonusCostMinutes === undefined || peekLength(b.bonusCostMinutes)),
     ) &&
     (s.enforcement.headline === undefined ||
       typeof s.enforcement.headline === "string") &&
@@ -825,7 +885,8 @@ export function isSnapshot(value: unknown): value is Snapshot {
     (s.protection === undefined || isProtection(s.protection)) &&
     (s.deviceRules === undefined || isDeviceRules(s.deviceRules)) &&
     (s.hallPass === undefined || isHallPass(s.hallPass)) &&
-    (s.peek === undefined || isPeek(s.peek)) &&
+    (s.peek === undefined ||
+      isPeek(s.peek, s.capabilities.includes("bonusPeek"))) &&
     (s.accessRequest === undefined ||
       (!!s.accessRequest &&
         typeof s.accessRequest.id === "string" &&
@@ -1016,11 +1077,35 @@ function isActivePeek(a: unknown): a is ActivePeek {
     isDate(v.startedAt) &&
     isDate(v.endsAt) &&
     Date.parse(v.endsAt) - Date.parse(v.startedAt) <=
-      peekMinutesRange[1] * 60_000
+      peekMinutesRange[1] * 60_000 &&
+    (v.bonus === undefined || typeof v.bonus === "boolean")
   );
 }
-/** An older host's single `active` peek (before peeks were per group) is ignored, not refused. */
-export function isPeek(p: unknown): p is Peek {
+const penaltyDays = (n: unknown) =>
+  integer(n, bonusPenaltyDaysRange[0], bonusPenaltyDaysRange[1]);
+function isPenalty(x: unknown): x is BonusPeekPenalty {
+  if (!x || typeof x !== "object") return false;
+  const v = x as BonusPeekPenalty;
+  return peekLength(v.minutes) && isDate(v.expiresAt);
+}
+/** A group's `bonusPeek`: ok, the effective length and its cost (ceil(length / 5), at most 6). */
+export function isBonusPeekOffer(x: unknown): x is Group["bonusPeek"] {
+  if (!x || typeof x !== "object") return false;
+  const v = x as NonNullable<Group["bonusPeek"]>;
+  return (
+    typeof v.ok === "boolean" &&
+    (v.reason === undefined || typeof v.reason === "string") &&
+    peekLength(v.minutes) &&
+    integer(v.cost, 1, 6)
+  );
+}
+/**
+ * An older host's single `active` peek (before peeks were per group) is
+ * ignored, not refused. `bonus` (the host has "bonusPeek") requires
+ * `effectiveMinutes` and `bonusPenaltyDays`; without it they are optional,
+ * so older hosts' snapshots still read, but checked when sent.
+ */
+export function isPeek(p: unknown, bonus = false): p is Peek {
   if (!p || typeof p !== "object") return false;
   const v = p as Peek;
   return (
@@ -1037,7 +1122,20 @@ export function isPeek(p: unknown): p is Peek {
         peekInterval(v.pending.intervalHours) &&
         isDate(v.pending.effectiveAt))) &&
     (v.activePeeks === undefined ||
-      (Array.isArray(v.activePeeks) && v.activePeeks.every(isActivePeek)))
+      (Array.isArray(v.activePeeks) && v.activePeeks.every(isActivePeek))) &&
+    (v.effectiveMinutes === undefined
+      ? !bonus
+      : peekLength(v.effectiveMinutes)) &&
+    (v.bonusPenaltyDays === undefined
+      ? !bonus
+      : penaltyDays(v.bonusPenaltyDays)) &&
+    (v.penalties === undefined ||
+      (Array.isArray(v.penalties) && v.penalties.every(isPenalty))) &&
+    (v.pendingBonusPenaltyDays === undefined ||
+      (!!v.pendingBonusPenaltyDays &&
+        typeof v.pendingBonusPenaltyDays === "object" &&
+        penaltyDays(v.pendingBonusPenaltyDays.value) &&
+        isDate(v.pendingBonusPenaltyDays.effectiveAt)))
   );
 }
 export function isHallPass(h: unknown): h is HallPass {
@@ -1164,6 +1262,7 @@ export function isGroup(g: unknown): g is Group {
           typeof v.peekEligible.reason === "string"))) &&
     (v.peekAvailableAt === undefined || isDate(v.peekAvailableAt)) &&
     (v.peekUntil === undefined || isDate(v.peekUntil)) &&
+    (v.bonusPeek === undefined || isBonusPeekOffer(v.bonusPeek)) &&
     (v.budget === undefined ||
       (!!v.budget &&
         typeof v.budget === "object" &&

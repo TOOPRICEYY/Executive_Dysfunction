@@ -430,6 +430,7 @@ export const reasonLabels: Record<Bypass["reason"], string> = {
   unspecified: "Reason not recorded",
   hallPass: "Hall pass",
   peek: "Peek",
+  bonusPeek: "Bonus peek",
 };
 /** A peeked group's row: "Peek until 6:38 PM". */
 export function peekUntilText(iso: string, now = new Date()): string {

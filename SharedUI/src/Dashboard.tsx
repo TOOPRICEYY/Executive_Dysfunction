@@ -35,8 +35,13 @@ import {
 import {
   activePeekEndText,
   activePeekText,
+  bonusPeekHint,
+  bonusPeekRowLabel,
+  effectivePeekMinutes,
   peekChooserGroups,
   peekHeaderText,
+  peekLengthText,
+  peekPenaltiesText,
   peekRowLabel,
   runningPeeks,
 } from "./peek.ts";
@@ -47,6 +52,8 @@ export interface PeekActions {
   onOpen(): void;
   /** `usePeek` for this one group, at once, from its own peek. */
   onPeek(groupID: string): void;
+  /** With `bonusPeek`: opens the confirm step for this group's bonus peek (never one tap). */
+  onBonus?: (groupID: string) => void;
 }
 
 /**
@@ -182,6 +189,7 @@ export function Dashboard({
   // chooser; the row's one-tap Peek is the main way in.
   const peeks = peek && snapshot.peek;
   const peekListed = peeks ? peekChooserGroups(snapshot.groups) : [];
+  const peekPenalties = peeks ? peekPenaltiesText(peeks) : null;
   const peekAction = peeks && peek && (
     <div className="hall-pass-action" data-peek-action>
       <button
@@ -195,20 +203,40 @@ export function Dashboard({
       </button>
       <p className="hall-pass-note">
         <span data-peek-terms>
-          {peeks.minutes} min each · one per group every {peeks.intervalHours} h
+          {peekLengthText(peeks)} each · one per group every{" "}
+          {peeks.intervalHours} h
         </span>
+        {peekPenalties && (
+          <span data-peek-penalties>Bonus cost: {peekPenalties}</span>
+        )}
       </p>
     </div>
   );
-  // A row offers a one-tap peek only while the host says this group can.
-  const rowPeek = (g: Group) =>
-    peeks && peek && g.peekEligible?.ok === true
-      ? {
-          label: peekRowLabel(g.name, peeks.minutes),
-          hint: `${peeks.minutes}-minute peek · ends on its own`,
-          onPeek: () => peek.onPeek(g.id),
-        }
-      : undefined;
+  // A row offers a one-tap peek only while the host says this group can;
+  // once its regular peek is used, a bonus peek when the host says so, which
+  // confirms its cost first.
+  const rowPeek = (g: Group) => {
+    if (!peeks || !peek) return undefined;
+    if (g.peekEligible?.ok === true) {
+      const minutes = effectivePeekMinutes(peeks);
+      return {
+        label: peekRowLabel(g.name, minutes),
+        hint: `${minutes}-minute peek · ends on its own`,
+        onPeek: () => peek.onPeek(g.id),
+      };
+    }
+    const bonus = g.bonusPeek;
+    if (bonus?.ok && peek.onBonus) {
+      const onBonus = peek.onBonus;
+      return {
+        kind: "bonus" as const,
+        label: bonusPeekRowLabel(g.name, bonus.minutes, bonus.cost),
+        hint: bonusPeekHint(g),
+        onPeek: () => onBonus(g.id),
+      };
+    }
+    return undefined;
+  };
 
   const groupsPanel = (
     <section className="object-panel" aria-label="Blocking Groups">

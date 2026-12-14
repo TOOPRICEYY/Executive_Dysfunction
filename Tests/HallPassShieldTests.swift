@@ -89,6 +89,21 @@ final class HallPassShieldTests: XCTestCase {
                           MonitorDescriptor.localPass(kind: .peek, id: b.id).activityName, "One monitor per peek")
     }
 
+    func testABonusPeekHoldsItsOwnMonitorAndSuspendsOnlyItsGroupUntilItsEnd() {
+        let social = rule(), news = rule()
+        let regular = LocalPass(kind: .peek, ruleIDs: [news.id], startedAt: now, endsAt: now.addingTimeInterval(480))
+        let bonus = LocalPass(kind: .peek, ruleIDs: [social.id], startedAt: now, endsAt: now.addingTimeInterval(6 * 60), bonus: true)
+        XCTAssertEqual(Set(RuleScheduler.localPassSuspensions(passes: [regular, bonus], rules: [social, news],
+                                                              now: now.addingTimeInterval(60)).map(\.id)), [social.id, news.id])
+        XCTAssertEqual(RuleScheduler.localPassSuspensions(passes: [regular, bonus], rules: [social, news],
+                                                          now: now.addingTimeInterval(6 * 60)).map(\.id), [news.id])
+        XCTAssertEqual(RuleScheduler.localPassMonitorInterval(for: bonus, now: now).end, now.addingTimeInterval(6 * 60))
+        XCTAssertEqual(MonitorDescriptor.parse(MonitorDescriptor.localPass(kind: .peek, id: bonus.id).activityName),
+                       .localPass(kind: .peek, id: bonus.id))
+        XCTAssertNotNil(RuleScheduler.localPassSlotRefusal(required: 20, kind: .peek, runningPeeks: 1),
+                        "A bonus peek needs a monitor slot like any peek")
+    }
+
     func testTheEndMonitorEndsExactlyAtTheBoundedEndAndIsNeverShorterThanScreenTimeAllows() {
         let peek = LocalPass(kind: .peek, ruleIDs: [UUID()], startedAt: now, endsAt: now.addingTimeInterval(8 * 60))
         let interval = RuleScheduler.localPassMonitorInterval(for: peek, now: now)

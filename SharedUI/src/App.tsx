@@ -5,7 +5,7 @@ import { SectionHeading } from "./components.tsx";
 import { GroupEditor, newGroup } from "./GroupEditor.tsx";
 import { AccessDialog } from "./AccessDialog.tsx";
 import { HallPassDialog } from "./HallPassDialog.tsx";
-import { PeekDialog } from "./PeekDialog.tsx";
+import { BonusPeekDialog, PeekDialog } from "./PeekDialog.tsx";
 import { ChallengeDialog } from "./ChallengeDialog.tsx";
 import { LockdownDialog } from "./LockdownDialog.tsx";
 import { DiagnosticsDialog } from "./DiagnosticsDialog.tsx";
@@ -74,6 +74,7 @@ function definition(g: Group | undefined): string {
     peekEligible: _peekEligible,
     peekAvailableAt: _peekAvailable,
     peekUntil: _peek,
+    bonusPeek: _bonusPeek,
     ...saved
   } = g;
   const {
@@ -116,6 +117,8 @@ export function App({ connection }: { connection: Adapter | null }) {
   const [lockdownOpen, setLockdownOpen] = useState(false);
   const [hallPassOpen, setHallPassOpen] = useState(false);
   const [peekOpen, setPeekOpen] = useState(false);
+  /** The group whose bonus peek is waiting on its confirm step. */
+  const [bonusFor, setBonusFor] = useState<string | null>(null);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [retreatForm, setRetreatForm] = useState<{
     form: RetreatForm;
@@ -213,6 +216,9 @@ export function App({ connection }: { connection: Adapter | null }) {
           onOpen: () => open(setPeekOpen)(true),
           onPeek: (groupID: string) =>
             void request({ type: "usePeek", revision, groupID }),
+          ...(supports("bonusPeek")
+            ? { onBonus: (groupID: string) => open(setBonusFor)(groupID) }
+            : {}),
         }
       : undefined;
   const diagnostics = supports("diagnostics")
@@ -622,6 +628,29 @@ export function App({ connection }: { connection: Adapter | null }) {
           onPeek={async (groupID) => {
             if (await request({ type: "usePeek", revision, groupID }))
               setPeekOpen(false);
+          }}
+          onBonus={
+            supports("bonusPeek")
+              ? async (groupID) => {
+                  if (
+                    await request({ type: "useBonusPeek", revision, groupID })
+                  )
+                    setPeekOpen(false);
+                }
+              : undefined
+          }
+        />
+      )}
+      {bonusFor && snapshot?.peek && supports("bonusPeek") && (
+        <BonusPeekDialog
+          snapshot={snapshot}
+          groupID={bonusFor}
+          busy={busy}
+          error={error}
+          onClose={() => setBonusFor(null)}
+          onConfirm={async (groupID) => {
+            if (await request({ type: "useBonusPeek", revision, groupID }))
+              setBonusFor(null);
           }}
         />
       )}

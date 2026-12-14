@@ -50,12 +50,14 @@ export interface AccessActions {
   onCancel(): void;
 }
 
-/** A one-tap peek offered on a blocking group's row. */
+/** A one-tap peek (or a bonus peek, which confirms first) offered on a blocking group's row. */
 export interface PeekAction {
   /** The button's accessible name: "Peek at Social for 8 minutes". */
   label: string;
   /** Said beside it when the row has no access line: "8-minute peek · ends on its own". */
   hint: string;
+  /** "bonus": a bonus peek, whose button opens its confirm step. */
+  kind?: "peek" | "bonus";
   onPeek(): void;
 }
 
@@ -100,12 +102,12 @@ export function GroupRow({
   const peekButton = peek && (
     <button
       type="button"
-      className="peek-button"
+      className={`peek-button${peek.kind === "bonus" ? " bonus-peek-button" : ""}`}
       disabled={busy}
       aria-label={peek.label}
       onClick={peek.onPeek}
     >
-      Peek
+      {peek.kind === "bonus" ? "Bonus peek" : "Peek"}
     </button>
   );
   const accessButtons = (

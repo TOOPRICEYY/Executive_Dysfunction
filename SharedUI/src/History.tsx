@@ -72,7 +72,12 @@ export function History({
                   </p>
                 )}
               </div>
-              <span>{reasonLabels[b.reason]}</span>
+              <span data-bypass-reason>
+                {reasonLabels[b.reason] ?? b.reason}
+                {b.reason === "bonusPeek" && b.bonusCostMinutes
+                  ? ` · cost ${b.bonusCostMinutes} min`
+                  : ""}
+              </span>
             </article>
           ))}
         {!events.length && <p>No temporary access used in this range.</p>}

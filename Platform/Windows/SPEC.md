@@ -40,8 +40,8 @@ Request: `{"version":1,"id":"<36 characters>","command":{"type":…}}`, at most
 "result"|"error":…}`. Commands: `snapshot`, `saveGroup`, `deleteGroup`,
 `setEnforcement`, `requestTemporaryAccess`, `cancelTemporaryAccess`,
 `requestGroupUnlock`, `submitChallenge`, `useHallPass`, `endHallPass`,
-`setHallPassesPerWeek`, `cancelHallPassChange`, `usePeek`, `setPeekSettings`,
-`cancelPeekChange`. Loosening a lock, turning enforcement
+`setHallPassesPerWeek`, `cancelHallPassChange`, `usePeek`, `useBonusPeek`,
+`setPeekSettings`, `cancelPeekChange`. Loosening a lock, turning enforcement
 off, temporary access and unlock steps return a typed-passage challenge first;
 only `submitChallenge` with the exact passage, before it expires and before any
 other saved change, applies them.
@@ -84,9 +84,36 @@ bypass history is trimmed oldest-first to about 1 MiB.
   explanation, no early end, no extension. Stored as `peekUses` (group ID to
   last start) and `peekActives`; an older shared `peekLastStartedAt` still
   counts against every group until it ages out, and an older `peekActive`
-  becomes one running peek per group it named, each counted as used. Lowering the weekly count, shorter peeks and
-  longer gaps apply at once; anything looser applies 7 days later and can be
-  cancelled. Turning `hallPassAllowed` back on is a loosening. Neither touches
+  becomes one running peek per group it named, each counted as used.
+- Bonus peeks (capability `bonusPeek`): once a group's regular peek is used
+  (it is waiting for its interval) and under every other peek condition,
+  `useBonusPeek` (`groupID`) opens that group for the effective length L and
+  records a cost of ceil(L/5) minutes (8→2, 6→2, 5→1, 4→1, 3→1, 2→1, 30→6);
+  refused when L − cost < 1. It is a `peekActives` entry with `"bonus": true`,
+  bounded at L, and does not touch `peekUses`, so the regular peek comes back
+  on its own schedule. Costs are `peekPenalties` (`[{id, startedAt, minutes,
+  expiresAt}]`, at most 256); each lasts `peekBonusPenaltyDays` (default 4,
+  1–14) days from when it was taken, and keeps that expiry if the setting
+  later changes. The effective length of every peek, regular or bonus, is
+  max(1, `peekMinutes` − unexpired costs). Saved costs are clamped wherever
+  they are read, never refused or dropped early, so editing one cannot loosen
+  peeks: minutes to 1–30, a start at most 5 minutes ahead of the clock, an
+  expiry at most 14 days after the start; the clamped values are written back
+  on the next commit and a cost is removed only once expired. Apple devices
+  share costs through iCloud; Windows has no iCloud, so here costs are
+  device-local, kept only in this device's `workspace.json`. History entries
+  use reason `bonusPeek` with `bonusCostMinutes`. The snapshot's `peek` adds
+  `effectiveMinutes`, `penalties` (`{minutes, expiresAt}`, soonest first,
+  omitted when empty), `bonusPenaltyDays` and `pendingBonusPenaltyDays`
+  (`{value, effectiveAt}`); `pending` is sent only when the waiting length or
+  interval differs from what is in force. Each group adds `bonusPeek`
+  (`{ok, reason?, minutes, cost}`).
+- Settings: lowering the weekly count, shorter peeks, longer gaps and a
+  longer-lasting bonus peek cost apply at once; anything looser (including a
+  shorter-lasting cost, `peekPending.bonusPenaltyDays`) applies 7 days later
+  and can be cancelled; a mixed request applies its tightening parts at once.
+  `setPeekSettings` takes an optional `bonusPenaltyDays`; absent keeps the
+  value currently requested (the waiting one, else the one in force). Turning `hallPassAllowed` back on is a loosening. Neither touches
   temporary-access pauses, budget or backoff, and all of it stays in the local
   `workspace.json`.
 - Turning enforcement off needs a passage of at least 80 words, and at least

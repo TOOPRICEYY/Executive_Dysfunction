@@ -11,7 +11,12 @@ import { appLockProblem } from "./controls.ts";
 import { DeviceRulesSection } from "./DeviceRules.tsx";
 import { deviceWord, nextBackText, pendingPerWeekText } from "./hall-pass.ts";
 import {
+  bonusDaysPendingText,
+  bonusPenaltyDayChoices,
+  effectivePeekMinutes,
   nextPeekText,
+  peekDaysText,
+  peekPenaltiesText,
   peekHourChoices,
   peekHoursText,
   peekMinuteChoices,
@@ -114,6 +119,7 @@ export function Settings({
         <PeekSettings
           snapshot={snapshot}
           peek={snapshot.peek}
+          bonus={supports("bonusPeek")}
           send={send}
           busy={busy}
         />
@@ -388,27 +394,41 @@ function HallPassSettings({
 /**
  * Peek length and the time between peeks. Shorter or rarer applies at once;
  * the host holds a longer or more frequent peek for 7 days, and it can be
- * cancelled until then. Both values are always sent together.
+ * cancelled until then. Both values are always sent together. With bonus
+ * peeks: how long a bonus peek's cost lasts (longer at once, shorter 7 days
+ * later), sent only when that select changes; the effective length and when
+ * each cost's minutes come back.
  */
 function PeekSettings({
   snapshot,
   peek,
+  bonus,
   send,
   busy,
 }: {
   snapshot: Snapshot;
   peek: NonNullable<Snapshot["peek"]>;
+  bonus: boolean;
   send?: Send;
   busy: boolean;
 }) {
   const revision = snapshot.revision;
   const pending = peekPendingText(peek);
+  const daysPending = bonus ? bonusDaysPendingText(peek) : null;
   const next = nextPeekText(peek);
+  const back = bonus ? peekPenaltiesText(peek) : null;
+  const effective = effectivePeekMinutes(peek);
   // What was last asked for: a waiting change, else what is in force.
   const minutes = peek.pending?.minutes ?? peek.minutes;
   const intervalHours = peek.pending?.intervalHours ?? peek.intervalHours;
-  const save = (value: { minutes: number; intervalHours: number }) =>
-    void send?.({ type: "setPeekSettings", revision, ...value });
+  const days =
+    peek.pendingBonusPenaltyDays?.value ?? peek.bonusPenaltyDays ?? 4;
+  const showDays = bonus && peek.bonusPenaltyDays !== undefined;
+  const save = (value: {
+    minutes: number;
+    intervalHours: number;
+    bonusPenaltyDays?: number;
+  }) => void send?.({ type: "setPeekSettings", revision, ...value });
   return (
     <section
       className="panel settings"
@@ -422,6 +442,13 @@ function PeekSettings({
         peek, so peeking one never uses another's. Shorter peeks or longer
         gaps apply now; longer peeks or shorter gaps apply 7 days later.
       </p>
+      {showDays && (
+        <p data-bonus-peek-rule>
+          Once a group's peek is used, a bonus peek can open it anyway. It
+          costs a fifth of its length, rounded up, off every peek until the
+          cost runs out.
+        </p>
+      )}
       <label>
         Peek length
         <select
@@ -454,14 +481,38 @@ function PeekSettings({
           ))}
         </select>
       </label>
+      {showDays && (
+        <label>
+          Bonus peek cost lasts
+          <select
+            value={days}
+            disabled={busy || !send}
+            onChange={(e) =>
+              save({
+                minutes,
+                intervalHours,
+                bonusPenaltyDays: Number(e.target.value),
+              })
+            }
+          >
+            {bonusPenaltyDayChoices.map((n) => (
+              <option key={n} value={n}>
+                {peekDaysText(n)}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       <p data-peek-now>
-        {peek.minutes} min per group every {peek.intervalHours} h now, on this{" "}
-        {deviceWord(snapshot.platform)}
+        {effective} min per group
+        {effective !== peek.minutes ? ` (${peek.minutes} set)` : ""} every{" "}
+        {peek.intervalHours} h now, on this {deviceWord(snapshot.platform)}
         {next ? ` · ${next.charAt(0).toLowerCase()}${next.slice(1)}` : ""}
       </p>
-      {pending && (
+      {back && <p data-peek-penalties>Bonus peek cost: {back}</p>}
+      {(pending || daysPending) && (
         <div className="hall-pass-pending" data-peek-pending>
-          <span>{pending}</span>
+          <span>{[pending, daysPending].filter(Boolean).join(" · ")}</span>
           <button
             type="button"
             disabled={busy || !send}

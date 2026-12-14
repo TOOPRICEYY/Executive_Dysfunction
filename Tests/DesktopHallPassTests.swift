@@ -113,6 +113,25 @@ final class DesktopHallPassTests: XCTestCase {
         XCTAssertEqual(later.rules[0].peekUntil, now.addingTimeInterval(480), "The other keeps running")
     }
 
+    func testBonusPeekIsPublishedAsAPeekAndBoundedByItsLengthAndThirtyMinutes() {
+        var social = CloudRulePreference(id: ruleID)
+        social.name = "Social"
+        let bonus = LocalPass(kind: .peek, ruleIDs: [social.id], startedAt: now, endsAt: now.addingTimeInterval(6 * 60), bonus: true)
+        let profile = DesktopBlockProfile(cloudRules: [social], localPasses: [bonus], now: now.addingTimeInterval(60))
+        XCTAssertEqual(profile.rules[0].peekStartedAt, now)
+        XCTAssertEqual(profile.rules[0].peekUntil, now.addingTimeInterval(6 * 60))
+        var peeked = rule()
+        peeked.peekStartedAt = now
+        peeked.peekUntil = now.addingTimeInterval(6 * 60)
+        XCTAssertFalse(policy([peeked]).blocksDomain("example.com", at: now.addingTimeInterval(5 * 60)))
+        XCTAssertTrue(policy([peeked]).blocksDomain("example.com", at: now.addingTimeInterval(6 * 60)), "Ends at its length")
+        // A stored end past 30 minutes is capped by the filter.
+        let tampered = LocalPass(kind: .peek, ruleIDs: [social.id], startedAt: now, endsAt: now.addingTimeInterval(86_400), bonus: true)
+        XCTAssertEqual(tampered.boundedEnd, now.addingTimeInterval(30 * 60))
+        peeked.peekUntil = now.addingTimeInterval(86_400)
+        XCTAssertTrue(policy([peeked]).blocksDomain("example.com", at: now.addingTimeInterval(30 * 60)))
+    }
+
     func testProfilePublishesPassesOnlyOnRulesThatAllowThemAndOnlyWhileRunning() {
         var allowed = CloudRulePreference(id: ruleID)
         allowed.name = "Social"
