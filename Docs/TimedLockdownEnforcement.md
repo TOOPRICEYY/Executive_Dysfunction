@@ -16,6 +16,35 @@ sync; opaque iOS app/category tokens remain device-local. Existing unexpired
 local sessions are shared on first reconciliation after updating.
 Normal platform authorization and emergency recovery remain available.
 
+## One rule set (iPhone and Mac)
+
+`LockdownSessionRules` (in `Sources/CloudShared/CloudLockdownExitPolicy.swift`)
+is the single definition of what a new lockdown may be. Both hosts advertise
+the `lockdownPolicy` capability and `lockdownOptions` from it, and both pass
+every `startLockdown` request through `LockdownSessionRules.validate`, which
+refuses (never clamps) a duration or lock outside the lists. The renderer
+only displays the advertised options.
+
+| | iPhone | Mac |
+| --- | --- | --- |
+| Durations | 1 h, 4 h, 12 h, 24 h, 3 days, 7 days | the same, plus 30 days |
+| Exit lock | passage, passage + wait, or passage + daily checkpoints | the same |
+| Passage | 20–300 words (80 without a chosen lock) | the same |
+| Wait / checkpoints | 0–30 days | the same |
+
+30 days is left out on iOS because each iOS lockdown's release is one
+non-repeating DeviceActivity schedule, and Screen Time refuses an interval
+longer than a week (`MonitoringError.intervalTooLong`); the iPhone never
+applies a lockdown shield whose expiry it cannot register.
+
+The iPhone saves the chosen policy as `sharedExitPolicy` and generates a
+passage of the chosen length. Ending early on iOS goes through
+`TimedLockdownSession.advancingExit`, the path that already enforced a
+Mac-origin session's wait and checkpoints, so a lock chosen on the iPhone and
+one received from a Mac are enforced identically. The synced payload is
+unchanged: sessions written by older builds decode as before, and a local
+iOS session without `sharedExitPolicy` keeps its 80-word passage exit.
+
 ## Cross-device synchronization
 
 `CloudLockdown.swift` stores each immutable session under a separate iCloud KVS
@@ -58,7 +87,8 @@ until [time]**), and the group offers no temporary access while it lasts. Web
 enforcement must still be enabled and healthy; creating a session does not
 silently clear a safety latch or grant extension permission.
 
-Early exit checks the saved passage and its configured wait/checkpoints on both platforms.
+Early exit checks the saved passage and its configured wait/checkpoints on both platforms,
+whichever platform started the session.
 The former misleading "Rest of today" fixed-duration choice is now "12 hours".
 
 ## iOS / iPadOS
@@ -78,8 +108,9 @@ dashboard explain this approximation, as accepted by the user. A registration
 failure does not apply new lockdown shields. A missing monitor during recovery
 is reported; unmonitored lockdown shields are cleared rather than left forever.
 The diagnostics report includes exact/padded end, monitor registration, and
-snapshot-shield counts. Sessions created on iOS require the saved 80-word passage;
-imported sessions keep the originating device's exit policy.
+snapshot-shield counts. Sessions created on iOS keep the exit lock chosen at the
+start (an 80-word passage if none was chosen; older local sessions keep their
+80-word passage); imported sessions keep the originating device's exit policy.
 Admission also budgets snapshot/current-target stores against Apple's
 [50 named Managed Settings stores per process](https://developer.apple.com/videos/play/wwdc2022/110336/).
 

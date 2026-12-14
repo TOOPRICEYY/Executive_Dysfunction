@@ -302,9 +302,9 @@ Schedules repeat every week. These two are for one-off commitments. Both apply o
 | **In one line** | "Keep these groups blocked for the next 24 hours, no matter what." | "From Monday to Friday, run this stricter set-up." |
 | **What it holds** | Existing groups you tick. Their targets are captured at the start. | Its own copies of groups, with their own schedules and limits |
 | **Schedule** | Ignored. Blocks continuously, even if the group is switched off. | Each copy follows its own schedule, inside the Retreat's dates |
-| **Length** | 1 hour to 7 days from iPhone, up to 30 days from Mac | Any planned start and end |
+| **Length** | 1 hour, 4 hours, 12 hours, 24 hours, 3 days, 7 days or 30 days. iPhone offers all but 30 days: Screen Time cannot schedule a lockdown's end more than a week ahead. | Any planned start and end |
 | **Starts** | Now | Now or at a planned time |
-| **Ending early** | From iPhone: an 80-word passage. From Mac: an exit lock chosen at the start (passage, passage and wait, or repeated confirmations). | Its own Lock |
+| **Ending early** | An exit lock chosen at the start, the same on iPhone and Mac: a passage (20 to 300 words, 80 by default), a passage and a wait of up to 30 days, or a passage and daily checkpoints. Every device enforces the lock the lockdown was started with. | Its own Lock |
 | **Temporary access** | Not offered | Offered if the copy allows it |
 | **Hall passes and peeks** | Never | Never |
 | **Kept afterwards** | No | Yes, as history. A finished Retreat can be recreated. |
