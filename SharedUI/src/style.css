@@ -122,6 +122,19 @@
     background: var(--bg);
     color: var(--ink);
   }
+  /* The window never scrolls or rubber-bands as a whole: the shell fills it
+     and only its panes scroll. A page taller than the window let the Mac
+     web view scroll the whole shell up, sidebar included, leaving empty
+     window below (the 701-900px layout below opts back into page scroll). */
+  html,
+  body {
+    overscroll-behavior: none;
+  }
+  html:has(.app-shell),
+  body:has(.app-shell) {
+    height: 100%;
+    overflow: hidden;
+  }
   h1,
   h2,
   h3,
@@ -390,6 +403,7 @@
     margin-right: 8px;
   }
   .sidebar {
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -445,8 +459,13 @@
     flex: 1;
   }
   main {
+    /* The containing block of every absolutely positioned descendant (lane
+       markers, visually hidden labels): without it they were placed against
+       the page itself, deep below the window, and made the page scrollable. */
+    position: relative;
     min-width: 0;
     overflow-y: auto;
+    overscroll-behavior: contain;
     padding: 32px max(32px, (100% - 1024px)/2) 48px;
     scroll-padding-block: 20px;
   }
@@ -581,9 +600,12 @@
     align-items: center;
     gap: 14px;
   }
+  /* One placement in every state: the actions sit in their own row under
+     the status. With wrap + space-between they jumped from top right to
+     below left whenever the status line grew (a filter catching up). */
   .now-header {
-    flex-wrap: wrap;
-    justify-content: space-between;
+    flex-direction: column;
+    align-items: stretch;
   }
   .now-status {
     min-width: 0;
@@ -1682,6 +1704,12 @@
       display: block;
       height: auto;
       min-height: 100dvh;
+    }
+    /* Bars stacked above the page: here the page itself scrolls. */
+    html:has(.app-shell:not(.compact)),
+    body:has(.app-shell:not(.compact)) {
+      height: auto;
+      overflow: visible;
     }
     .theme-switch {
       display: none;

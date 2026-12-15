@@ -320,7 +320,7 @@ test("the header sums up the peeks and opens a chooser with each group's state",
   const action = page.locator("[data-peek-action]");
   await expect(action.getByRole("button")).toHaveText("2 peeks available");
   await expect(action.locator("[data-peek-terms]")).toHaveText(
-    "8 min each · one per group every 8 h",
+    "8 min each · every 8 h",
   );
   await action.getByRole("button").click();
   const dialog = page.getByRole("dialog", { name: "Peeks" });
@@ -728,9 +728,13 @@ test("a row offers a bonus peek only when the host says so, and confirms its cos
   await expect(page.locator(".bonus-peek-button")).toHaveCount(0);
   // The header shows the shorter length and when the minutes come back.
   await expect(page.locator("[data-peek-terms]")).toHaveText(
-    "6 min (8 set) each · one per group every 8 h",
+    "6 min each (8 set) · every 8 h",
   );
   await expect(page.locator("[data-peek-penalties]")).toHaveText(
+    /^Bonus cost: 2 min, back (Mon|Tue|Wed|Thu|Fri|Sat|Sun) /,
+  );
+  await expect(page.locator("[data-peek-penalties]")).toHaveAttribute(
+    "title",
     /^Bonus cost: 2 min back (Mon|Tue|Wed|Thu|Fri|Sat|Sun) /,
   );
   // A regular peek now lasts the shorter length.

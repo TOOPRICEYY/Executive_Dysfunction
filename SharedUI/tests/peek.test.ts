@@ -29,6 +29,8 @@ import {
   peekDaysText,
   peekLengthText,
   peekPenaltiesText,
+  peekPenaltySummaryText,
+  peekTermsText,
   penaltyText,
   groupPeekState,
   nextPeekText,
@@ -886,4 +888,30 @@ test("stricter peek settings are confirmed; looser ones are not", () => {
       "Bonus peek costs last 6 days (from 4).",
     ],
   );
+});
+
+test("the header's peek note stays two short lines, however many costs", () => {
+  // Wednesday night; the costs come back on Friday.
+  const now = new Date(2026, 11, 16, 22, 0);
+  const at = (h: number, m: number) => new Date(2026, 11, 18, h, m).toISOString();
+  const p = peek({
+    minutes: 5,
+    effectiveMinutes: 2,
+    intervalHours: 23,
+    penalties: [
+      { minutes: 1, expiresAt: at(12, 15) },
+      { minutes: 1, expiresAt: at(17, 8) },
+      { minutes: 1, expiresAt: at(14, 24) },
+      { minutes: 4, expiresAt: new Date(2026, 11, 16, 21, 0).toISOString() },
+    ],
+  });
+  assert.equal(peekTermsText(p), "2 min each (5 set) · every 23 h");
+  assert.equal(peekTermsText(peek()), "8 min each · every 8 h");
+  assert.equal(peekPenaltySummaryText(p, now), `3 min, last back ${moment(at(17, 8), now, true)}`);
+  assert.match(peekPenaltySummaryText(p, now)!, /^3 min, last back Fri 5:08\sPM$/);
+  assert.equal(
+    peekPenaltySummaryText(peek({ penalties: [{ minutes: 2, expiresAt: at(12, 15) }] }), now),
+    `2 min, back ${moment(at(12, 15), now, true)}`,
+  );
+  assert.equal(peekPenaltySummaryText(peek(), now), null);
 });

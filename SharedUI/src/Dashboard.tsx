@@ -47,9 +47,10 @@ import {
   effectivePeekMinutes,
   peekChooserGroups,
   peekHeaderText,
-  peekLengthText,
   peekPenaltiesText,
+  peekPenaltySummaryText,
   peekRowLabel,
+  peekTermsText,
   runningPeeks,
 } from "./peek.ts";
 
@@ -200,7 +201,10 @@ export function Dashboard({
   // chooser; the row's one-tap Peek is the main way in.
   const peeks = peek && snapshot.peek;
   const peekListed = peeks ? peekChooserGroups(snapshot.groups) : [];
-  const peekPenalties = peeks ? peekPenaltiesText(peeks) : null;
+  // Two short lines, never a paragraph: the full list of costs is in the
+  // tooltip and in Settings.
+  const peekPenalties = peeks ? peekPenaltySummaryText(peeks) : null;
+  const peekPenaltyList = peeks ? peekPenaltiesText(peeks) : null;
   const peekAction = peeks && peek && (
     <div className="action-group" data-peek-action>
       <button
@@ -213,12 +217,16 @@ export function Dashboard({
         <span data-peek-summary>{peekHeaderText(peeks)}</span>
       </button>
       <p className="action-note">
-        <span data-peek-terms>
-          {peekLengthText(peeks)} each · one per group every{" "}
-          {peeks.intervalHours} h
+        <span data-peek-terms title="One peek per group in each interval">
+          {peekTermsText(peeks)}
         </span>
         {peekPenalties && (
-          <span data-peek-penalties>Bonus cost: {peekPenalties}</span>
+          <span
+            data-peek-penalties
+            title={peekPenaltyList ? `Bonus cost: ${peekPenaltyList}` : undefined}
+          >
+            Bonus cost: {peekPenalties}
+          </span>
         )}
       </p>
     </div>

@@ -84,6 +84,33 @@ export function peekPenaltiesText(peek: Peek, now = new Date()): string | null {
     .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
   return live.length ? live.map((p) => penaltyText(p, now)).join(", ") : null;
 }
+/** The header's one-line terms: "8 min each · every 8 h", "2 min each (5 set) · every 23 h". */
+export function peekTermsText(
+  peek: Pick<Peek, "minutes" | "effectiveMinutes" | "intervalHours">,
+): string {
+  const now = effectivePeekMinutes(peek);
+  const set = now === peek.minutes ? "" : ` (${peek.minutes} set)`;
+  return `${now} min each${set} · every ${peek.intervalHours} h`;
+}
+/**
+ * The header's one-line cost: the total taken off and when the last of it
+ * comes back ("3 min, last back Fri 5:08 PM"; one cost: "1 min, back at
+ * 9:00 PM"), or null. The full list is in Settings and the tooltip.
+ */
+export function peekPenaltySummaryText(peek: Peek, now = new Date()): string | null {
+  const live = (peek.penalties ?? []).filter(
+    (p) => Date.parse(p.expiresAt) > now.getTime(),
+  );
+  if (!live.length) return null;
+  const total = live.reduce((sum, p) => sum + p.minutes, 0);
+  const last = live.reduce((a, b) =>
+    Date.parse(b.expiresAt) > Date.parse(a.expiresAt) ? b : a,
+  );
+  const when = moment(last.expiresAt, now, true);
+  return live.length === 1
+    ? `${total} min, back ${when}`
+    : `${total} min, last back ${when}`;
+}
 /** "6 min now (8 set) · 2 min back Fri 9:40 AM", or "8 min now" with no costs. */
 export function effectiveLengthText(peek: Peek, now = new Date()): string {
   const back = peekPenaltiesText(peek, now);
