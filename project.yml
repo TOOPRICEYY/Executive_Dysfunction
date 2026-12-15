@@ -348,6 +348,7 @@ targets:
           - HoldfastPresetsTests.swift
           - GenerationalMutationQueueTests.swift
           - DesktopHallPassTests.swift
+          - DesktopPolicyDeterminismTests.swift
     dependencies:
       - target: Holdfast
     settings:
@@ -419,6 +420,7 @@ targets:
       - path: Tests/MacTemporaryPauseStoreTests.swift
       - path: Tests/DesktopPauseBoundTests.swift
       - path: Tests/DesktopHallPassTests.swift
+      - path: Tests/DesktopPolicyDeterminismTests.swift
       - path: Tests/HallPassTests.swift
       - path: Tests/ClockTamperGuardTests.swift
       - path: Tests/ExternalFilterToggleGateTests.swift

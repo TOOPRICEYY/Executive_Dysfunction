@@ -38,6 +38,19 @@ struct DesktopLockdownSession: Codable, Equatable, Identifiable, Sendable {
     /// Preserve selected targets if a group is edited, deleted, or its retreat ends.
     var ruleSnapshots: [DesktopEnforcementRule]? = nil
 
+    /// Sorted rule ids: deterministic bytes for the policy HMAC (see
+    /// `DesktopEnforcementRule.encode(to:)`). Same keys as before.
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(ruleIDs.sorted { $0.uuidString < $1.uuidString }, forKey: .ruleIDs)
+        try values.encode(startedAt, forKey: .startedAt)
+        try values.encode(endsAt, forKey: .endsAt)
+        try values.encode(lockdown, forKey: .lockdown)
+        try values.encode(earlyExitPassage, forKey: .earlyExitPassage)
+        try values.encodeIfPresent(ruleSnapshots, forKey: .ruleSnapshots)
+    }
+
     func isActive(at date: Date) -> Bool {
         date >= startedAt && date < endsAt
     }

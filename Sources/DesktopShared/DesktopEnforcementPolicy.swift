@@ -113,11 +113,44 @@ struct DesktopEnforcementPolicy: Codable, Equatable {
     /// Saving the filter configuration restarts the provider and causes a brief
     /// measured startup interruption. Republishing unchanged policy must
     /// therefore be a no-op rather than a new revision.
+    ///
+    /// Dates count to the millisecond, the precision the published file
+    /// keeps: after a relaunch the baseline is read back from that file, while
+    /// the state it is compared with (a pass started at `Date()`, a pause
+    /// expiry) still has sub-millisecond parts. Exact `Date` equality called
+    /// that a change and republished an unchanged policy on every launch.
     func hasSameContent(as other: DesktopEnforcementPolicy) -> Bool {
-        rules == other.rules
+        if rules == other.rules
             && (lockdownSessions ?? []) == (other.lockdownSessions ?? [])
             && weakeningAuthorizationExpiresAt == other.weakeningAuthorizationExpiresAt
-            && lockdownCancellationAuthorization == other.lockdownCancellationAuthorization
+            && lockdownCancellationAuthorization == other.lockdownCancellationAuthorization {
+            return true
+        }
+        guard let mine = contentFingerprint(), let theirs = other.contentFingerprint() else { return false }
+        return mine == theirs
+    }
+
+    private struct Content: Encodable {
+        var rules: [DesktopEnforcementRule]
+        var lockdownSessions: [DesktopLockdownSession]
+        var weakeningAuthorizationExpiresAt: Date?
+        var lockdownCancellationAuthorization: DesktopLockdownCancellationAuthorization?
+    }
+
+    /// The content as bytes: sorted keys and sets, dates as whole milliseconds.
+    private func contentFingerprint() -> Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var value = encoder.singleValueContainer()
+            try value.encode(Int64((date.timeIntervalSince1970 * 1_000).rounded()))
+        }
+        return try? encoder.encode(Content(
+            rules: rules,
+            lockdownSessions: lockdownSessions ?? [],
+            weakeningAuthorizationExpiresAt: weakeningAuthorizationExpiresAt,
+            lockdownCancellationAuthorization: lockdownCancellationAuthorization
+        ))
     }
 
     /// Rules in force at `date`. When the filter's clock guard has detected a
@@ -351,6 +384,42 @@ struct DesktopEnforcementRule: Codable, Equatable, Identifiable {
     }
 }
 
+/// Deterministic encoding. A `Set` encodes in its storage order, which differs
+/// between two copies holding the same values (every decode makes a new one),
+/// and the policy HMAC is computed over a re-encoding of the decoded policy.
+/// Encoded unsorted, a rule with two or more domains made the app's own
+/// `loadVerified` fail at random, so every launch lost its baseline and
+/// republished an unchanged policy as a new revision (restarting the filter,
+/// which reads as "Filter is behind" until it catches up). Sorted, the bytes
+/// depend only on the values. The keys and shapes are those the synthesized
+/// encoder wrote, so every build reads it as before.
+extension DesktopEnforcementRule {
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(name, forKey: .name)
+        try values.encode(isEnabled, forKey: .isEnabled)
+        try values.encode(enforcementMode, forKey: .enforcementMode)
+        try values.encode(windows, forKey: .windows)
+        try values.encode(domains.sorted(), forKey: .domains)
+        try values.encode(macApplicationIdentifiers.sorted(), forKey: .macApplicationIdentifiers)
+        try values.encode(windowsExecutablePaths.sorted(), forKey: .windowsExecutablePaths)
+        try values.encode(windowsPublisherRules.sorted(), forKey: .windowsPublisherRules)
+        try values.encode(lockdown, forKey: .lockdown)
+        try values.encodeIfPresent(pausedUntil, forKey: .pausedUntil)
+        try values.encodeIfPresent(pauseSessionStartedAt, forKey: .pauseSessionStartedAt)
+        try values.encodeIfPresent(pauseAuthorizationID, forKey: .pauseAuthorizationID)
+        try values.encodeIfPresent(activeFrom, forKey: .activeFrom)
+        try values.encodeIfPresent(activeUntil, forKey: .activeUntil)
+        try values.encodeIfPresent(pendingPauseOpensAt, forKey: .pendingPauseOpensAt)
+        try values.encodeIfPresent(pendingPauseUntil, forKey: .pendingPauseUntil)
+        try values.encodeIfPresent(hallPassStartedAt, forKey: .hallPassStartedAt)
+        try values.encodeIfPresent(hallPassUntil, forKey: .hallPassUntil)
+        try values.encodeIfPresent(peekStartedAt, forKey: .peekStartedAt)
+        try values.encodeIfPresent(peekUntil, forKey: .peekUntil)
+    }
+}
+
 struct DesktopLockdownPolicy: Codable, Equatable {
     var severity: String
     var unlockDelayDays: Int
@@ -424,6 +493,16 @@ struct DesktopTimeWindow: Codable, Equatable, Hashable {
             return (weekday == startWeekday && minute >= startMinutes)
                 || (weekday == followingWeekday && minute < endMinutes)
         }
+    }
+}
+
+/// Sorted weekdays, for the same reason as `DesktopEnforcementRule`.
+extension DesktopTimeWindow {
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(weekdays.sorted(), forKey: .weekdays)
+        try values.encode(startMinutes, forKey: .startMinutes)
+        try values.encode(endMinutes, forKey: .endMinutes)
     }
 }
 

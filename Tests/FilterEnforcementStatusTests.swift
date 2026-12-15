@@ -35,6 +35,41 @@ final class FilterEnforcementStatusTests: XCTestCase {
         XCTAssertTrue(FilterEnforcementSummary.isHealthy(FilterEnforcementSummary.health(published: 8, status: value, now: now)))
         XCTAssertEqual(FilterEnforcementSummary.health(published: 9, status: value, now: now), .behind(published: 9, enforcing: 8))
     }
+    /// Saving a policy restarts the filter, which reports the new revision a
+    /// second or two later. That window reads as "Applying new rules…", never
+    /// as behind with groups "not confirmed", and only for the grace.
+    func testFreshlyPublishedRevisionGetsAShortCatchUpGrace() {
+        let filter = status(revision: 903, at: now, domains: ["youtube.com"])
+        let publishedAt = now.addingTimeInterval(-2)
+        let health = FilterEnforcementSummary.health(published: 904, status: filter, now: now, publishedAt: publishedAt)
+        XCTAssertEqual(health, .catchingUp(published: 904, enforcing: 903))
+        XCTAssertTrue(FilterEnforcementSummary.isHealthy(health))
+        XCTAssertTrue(FilterEnforcementSummary.description(for: health).hasPrefix("Applying new rules"))
+        // Past the grace it is behind, as before.
+        let late = now.addingTimeInterval(FilterEnforcementSummary.catchUpGrace)
+        XCTAssertEqual(FilterEnforcementSummary.health(published: 904, status: status(revision: 903, at: late, domains: ["youtube.com"]),
+                                                       now: late, publishedAt: publishedAt),
+                       .behind(published: 904, enforcing: 903))
+        // Without a publish from this process, or behind by more than one: behind.
+        XCTAssertEqual(FilterEnforcementSummary.health(published: 904, status: filter, now: now),
+                       .behind(published: 904, enforcing: 903))
+        XCTAssertEqual(FilterEnforcementSummary.health(published: 905, status: filter, now: now, publishedAt: publishedAt),
+                       .behind(published: 905, enforcing: 903))
+        // A filter that is not healthy on its own revision gets no grace.
+        XCTAssertEqual(FilterEnforcementSummary.health(published: 904, status: status(revision: 903, at: now.addingTimeInterval(-60)),
+                                                       now: now, publishedAt: publishedAt),
+                       .stale(seconds: 60))
+        var applying = filter
+        applying.macFilterSettings = MacFilterSettingsStatus(isReady: false, planMode: "domainRules", appliedPolicyRevision: 903,
+            requiredRetryGuardDomainCount: 1, coveredRetryGuardDomainCount: 0, coveredRetryGuardDomainSuffixes: [],
+            correlatedAddressCount: 0)
+        XCTAssertEqual(FilterEnforcementSummary.health(published: 904, status: applying, now: now, publishedAt: publishedAt),
+                       .behind(published: 904, enforcing: 903))
+        // Caught up: healthy on the new revision.
+        XCTAssertEqual(FilterEnforcementSummary.health(published: 904, status: status(revision: 904, at: now, domains: ["youtube.com"]),
+                                                       now: now, publishedAt: publishedAt),
+                       .enforcing(revision: 904, domains: 1, rules: 1))
+    }
     func testBehindRevisionIsReportedAsUnhealthy() {
         // Exactly the live failure: the app published a policy the filter
         // rejected, so newly added domains never blocked.

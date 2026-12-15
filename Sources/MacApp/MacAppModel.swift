@@ -25,6 +25,9 @@ final class MacAppModel: ObservableObject {
     /// What the filter says it is enforcing, next to what this app published.
     /// A mismatch is the symptom of a policy that never took effect.
     @Published private(set) var enforcementHealth: FilterEnforcementSummary.Health = .notReporting
+    /// The revision this process last published and when, for the short
+    /// grace while the filter restarts to read it (never persisted).
+    private var lastPolicyPublish: (revision: UInt64, at: Date)?
     @Published private(set) var retreatUnlockPhases: [UUID: UnlockPhase] = [:]
     let enforcement = MacEnforcementController()
 
@@ -1618,7 +1621,9 @@ final class MacAppModel: ObservableObject {
         let filterStatus = readResult.status
         enforcementHealth = FilterEnforcementSummary.health(
             published: published > 0 ? published : nil,
-            status: filterStatus
+            status: filterStatus,
+            now: now,
+            publishedAt: lastPolicyPublish?.revision == published ? lastPolicyPublish?.at : nil
         )
         // A kept previous (or newer) filter is shown as running only while its
         // own heartbeat says so.
@@ -1698,6 +1703,12 @@ final class MacAppModel: ObservableObject {
                 trigger: "provider-applying-timeout",
                 message: "The filter is still applying its rules. If browsing is affected, disable all web blocks with the confirmation passage."
             )
+        case .catchingUp:
+            // The filter restarts to read a new policy; give it the grace
+            // before treating it as behind (no redelivery, no warning).
+            notReportingSince = nil
+            applyingSince = nil
+            applyingSessionID = nil
         case .idle, .enforcing, .limited:
             notReportingSince = nil
             applyingSince = nil
@@ -1781,6 +1792,7 @@ final class MacAppModel: ObservableObject {
         case .notReporting: "not-reporting"
         case .stale: "stale"
         case .behind: "behind"
+        case .catchingUp: "catching-up"
         case .noPolicy: "no-policy"
         case .applying: "applying"
         case .limited: "limited-retry-coverage"
@@ -2019,41 +2031,28 @@ final class MacAppModel: ObservableObject {
         // policy change.
         // Groups left off this Mac are not enforced here. Retreat copies and
         // lockdowns carry their own ids and are always enforced.
-        var blockProfile = DesktopBlockProfile(
+        // One clock read for every input, so the same state composes to the
+        // same policy (see `DesktopPolicyComposer`).
+        let now = Date()
+        let passes = runningLocalPasses
+        var blockProfile = DesktopPolicyComposer.blockProfile(DesktopPolicyComposer.Inputs(
             cloudRules: deviceRules.enforced(rules, id: \.id),
-            temporaryPauses: MacTemporaryPauseStore.activeExpirations(at: Date(), defaults: MacLockLedger.shared),
-            temporaryPauseAuthorizationIDs: MacTemporaryPauseStore.activeAuthorizationIDs(at: Date(), defaults: MacLockLedger.shared),
-            pendingTemporaryPauses: MacTemporaryPauseStore.pendingIntervals(at: Date(), defaults: MacLockLedger.shared),
+            temporaryPauses: MacTemporaryPauseStore.activeExpirations(at: now, defaults: MacLockLedger.shared),
+            temporaryPauseAuthorizationIDs: MacTemporaryPauseStore.activeAuthorizationIDs(at: now, defaults: MacLockLedger.shared),
+            pendingTemporaryPauses: MacTemporaryPauseStore.pendingIntervals(at: now, defaults: MacLockLedger.shared),
             // This Mac's hall pass and peek: per-rule fields the filter bounds
             // and enforces by time on its own, never a temporary-access pause.
-            localPasses: runningLocalPasses
-        )
-        publishedLocalPassIDs = Set(runningLocalPasses.map(\.id))
-        // Give Retreat groups their planned interval, and include Retreats that
-        // start soon, so the filter starts and ends them on time by itself.
-        let schedule = CloudPreferencesDocument(
-            activityGroups: activityGroups,
-            baseline: baseline,
-            retreats: retreats
-        ).scheduledRetreatRules()
-        if !schedule.isEmpty {
-            let baselineIDs = Set(baseline.blockingGroups.map(\.id))
-            var byID = Dictionary(
-                blockProfile.rules.enumerated().map { ($0.element.id, $0.offset) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            for entry in schedule where !baselineIDs.contains(entry.rule.id) {
-                if let index = byID[entry.rule.id] {
-                    blockProfile.rules[index].activeFrom = entry.start
-                    blockProfile.rules[index].activeUntil = entry.end
-                } else if var upcoming = DesktopBlockProfile(cloudRules: [entry.rule]).rules.first {
-                    upcoming.activeFrom = entry.start
-                    upcoming.activeUntil = entry.end
-                    byID[upcoming.id] = blockProfile.rules.count
-                    blockProfile.rules.append(upcoming)
-                }
-            }
-        }
+            localPasses: passes,
+            // Give Retreat groups their planned interval, and include Retreats
+            // that start soon, so the filter starts and ends them on time.
+            scheduledRetreats: CloudPreferencesDocument(
+                activityGroups: activityGroups,
+                baseline: baseline,
+                retreats: retreats
+            ).scheduledRetreatRules(),
+            baselineIDs: Set(baseline.blockingGroups.map(\.id))
+        ), now: now)
+        publishedLocalPassIDs = Set(passes.map(\.id))
         // A weakening that did not pass this Mac's lock (synced from another
         // device, or an Activity Group edit) waits out the rule's own delay.
         // Only the groups this Mac just authorized are exempt; a local unlock
@@ -2070,24 +2069,19 @@ final class MacAppModel: ObservableObject {
             saveWeakeningHolds(hold.holds)
             if heldWeakenings != hold.held { heldWeakenings = hold.held }
         }
-        // Keep the narrow authorization through the original deadline, so a
-        // sleeping provider cannot miss a short-lived cancellation publish.
-        var cancellation = lastPublishedPolicy?.lockdownCancellationAuthorization
-        let trustedNow = ClockTamperGuard.shared.conservativeNow()
-        if let value = cancellation, value.expiresAt <= trustedNow { cancellation = nil }
-        let unexpired = cancelledLockdownEnds.filter { $0.value > trustedNow }
-        if let end = unexpired.values.max() {
-            cancellation = DesktopLockdownCancellationAuthorization(
-                sessionIDs: (cancellation?.sessionIDs ?? []).union(unexpired.keys),
-                expiresAt: max(cancellation?.expiresAt ?? end, end))
-        }
-        var candidate = DesktopEnforcementPolicy(
-            blockProfile: blockProfile,
-            revision: previous,
-            weakeningAuthorizationExpiresAt: weakeningAuthorizationExpiresAt,
-            lockdownSessions: lockdownSessions.isEmpty ? nil : lockdownSessions
+        let cancellation = DesktopPolicyComposer.cancellation(
+            previous: lastPublishedPolicy?.lockdownCancellationAuthorization,
+            cancelledLockdownEnds: cancelledLockdownEnds,
+            now: ClockTamperGuard.shared.conservativeNow()
         )
-        candidate.lockdownCancellationAuthorization = cancellation
+        let candidate = DesktopPolicyComposer.policy(
+            profile: blockProfile,
+            revision: previous,
+            issuedAt: now,
+            weakeningAuthorizationExpiresAt: weakeningAuthorizationExpiresAt,
+            lockdownSessions: lockdownSessions,
+            cancellation: cancellation
+        )
         if let lastPublishedPolicy, candidate.hasSameContent(as: lastPublishedPolicy) {
             // What is on disk already matches: nothing left to retry.
             notePolicyPublishSucceeded(revision: lastPublishedPolicy.revision)
@@ -2096,19 +2090,15 @@ final class MacAppModel: ObservableObject {
         }
 
         let revision = previous &+ 1
-        var policy = DesktopEnforcementPolicy(
-            blockProfile: blockProfile,
-            revision: revision,
-            weakeningAuthorizationExpiresAt: weakeningAuthorizationExpiresAt,
-            lockdownSessions: lockdownSessions.isEmpty ? nil : lockdownSessions
-        )
+        var policy = candidate
+        policy.revision = revision
         do {
-            policy.lockdownCancellationAuthorization = cancellation
             policy.publisherBuild = DesktopPublisherBuildFloor.currentAppBuild
             try desktopPolicyStore.publish(policy)
             // Do not suppress a retry after a transient file/keychain failure.
             // A policy counts as published only after its durable write succeeds.
             lastPublishedPolicy = policy
+            lastPolicyPublish = (revision, Date())
             defaults.set(Int(min(revision, UInt64(Int.max))), forKey: desktopRevisionKey)
             notePolicyPublishSucceeded(revision: revision)
             DesktopDiagnosticTrace.record(
@@ -2123,10 +2113,22 @@ final class MacAppModel: ObservableObject {
             )
             enforcement.updatePolicy(policy)
             refreshEnforcementHealth()
+            scheduleCatchUpHealthChecks()
             return true
         } catch {
             notePolicyPublishFailure(error, revision: revision, stage: "write", isRetry: isRetry)
             return false
+        }
+    }
+
+    /// The 5-second status poll alone could leave "Applying new rules…" up
+    /// for most of the grace; look again shortly after a publish, and once
+    /// just past the grace so a filter that never caught up reads as behind.
+    private func scheduleCatchUpHealthChecks() {
+        for delay in [1.5, 4.0, FilterEnforcementSummary.catchUpGrace + 0.5] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.refreshEnforcementHealth()
+            }
         }
     }
 

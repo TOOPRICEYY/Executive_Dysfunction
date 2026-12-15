@@ -262,6 +262,12 @@ enum FilterEnforcementSummary {
         case notReporting
         case stale(seconds: Int)
         case behind(published: UInt64, enforcing: UInt64)
+        /// Behind by the one revision this app published moments ago, while
+        /// the filter, still enforcing the previous revision, reports itself
+        /// healthy. Saving a policy restarts the filter, which takes a second
+        /// or two to report the new revision; that is not a problem to show.
+        /// Only for `catchUpGrace` after the publish; then it is `behind`.
+        case catchingUp(published: UInt64, enforcing: UInt64)
         /// Running in pass-through with no policy at all (revision 0). Only a
         /// first install should ever see this; it is never healthy.
         case noPolicy
@@ -271,10 +277,18 @@ enum FilterEnforcementSummary {
         case enforcing(revision: UInt64, domains: Int, rules: Int)
     }
 
+    /// How long a freshly published revision may wait for the filter before
+    /// the dashboard says it is behind. Blocking is claimed from the previous
+    /// revision for no longer than this.
+    static let catchUpGrace: TimeInterval = 15
+
+    /// `publishedAt`: when this app published `published`, if it did so in
+    /// this process (nil after a relaunch: no grace).
     static func health(
         published: UInt64?,
         status: FilterEnforcementStatus?,
-        now: Date = Date()
+        now: Date = Date(),
+        publishedAt: Date? = nil
     ) -> Health {
         guard let status else { return .notReporting }
         let age = now.timeIntervalSince(status.updatedAt)
@@ -282,6 +296,16 @@ enum FilterEnforcementSummary {
         // A filter that never accepted the newest policy is the failure that
         // previously showed up only as rules that did nothing.
         if let published, status.revision < published {
+            if published == status.revision &+ 1, let publishedAt,
+               now >= publishedAt.addingTimeInterval(-1),
+               now.timeIntervalSince(publishedAt) < catchUpGrace {
+                switch health(published: status.revision, status: status, now: now) {
+                case .enforcing, .idle, .limited:
+                    return .catchingUp(published: published, enforcing: status.revision)
+                default:
+                    break
+                }
+            }
             return .behind(published: published, enforcing: status.revision)
         }
         if status.revision == 0 { return .noPolicy }
@@ -308,6 +332,8 @@ enum FilterEnforcementSummary {
             "Filter last reported \(seconds)s ago. Current enforcement is not confirmed by a fresh heartbeat."
         case let .behind(published, enforcing):
             "Filter is behind: enforcing revision \(enforcing), app published \(published). New rules are not applied."
+        case let .catchingUp(published, enforcing):
+            "Applying new rules… The filter keeps enforcing revision \(enforcing) while it picks up revision \(published)."
         case .noPolicy:
             "Filter is running without a policy, so it blocks nothing. Holdfast has not delivered one to it yet."
         case let .applying(revision):
@@ -323,7 +349,7 @@ enum FilterEnforcementSummary {
 
     static func isHealthy(_ health: Health) -> Bool {
         switch health {
-        case .enforcing, .idle: true
+        case .enforcing, .idle, .catchingUp: true
         case .notReporting, .stale, .behind, .noPolicy, .applying, .limited: false
         }
     }

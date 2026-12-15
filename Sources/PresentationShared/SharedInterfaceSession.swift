@@ -375,7 +375,10 @@ final class SharedInterfaceSession: ObservableObject {
         let detail = FilterEnforcementSummary.description(for: model.enforcementHealth)
         let enabled = !model.enforcement.isBlockingDisabled
         let confirmed: Bool
-        switch model.enforcementHealth { case .enforcing, .idle: confirmed = enabled; default: confirmed = false }
+        // Catching up: the filter is healthy on the previous revision and has
+        // seconds left (`FilterEnforcementSummary.catchUpGrace`) to report the
+        // one just published; after that it reads as behind.
+        switch model.enforcementHealth { case .enforcing, .idle, .catchingUp: confirmed = enabled; default: confirmed = false }
         // Hostname blocking is in force while only IP retry protection is
         // incomplete, so groups are blocking even though the filter needs a look.
         let blockingConfirmed: Bool
@@ -393,6 +396,7 @@ final class SharedInterfaceSession: ObservableObject {
         else if publishProblem != nil { headline = "Needs attention" }
         else if controller.isBlockingDisabled, controller.temporaryDisableEndsAt != nil { headline = "Web filter paused" }
         else if controller.isBlockingDisabled { headline = "Web filter off" }
+        else if controller.status == .active, case .catchingUp = model.enforcementHealth { headline = "Applying new rules…" }
         else if controller.status == .active { headline = FilterEnforcementSummary.isHealthy(model.enforcementHealth) ? "Web filter on" : "Needs attention" }
         else { headline = controller.status.description }
         var enforcement: [String: Any] = ["state": !enabled ? "disabled" : warning ? "error" : confirmed ? "active" : "unknown",

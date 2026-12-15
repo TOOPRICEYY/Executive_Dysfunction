@@ -24,6 +24,7 @@
 		0807D4ECC398DF0CFB89D030 /* MacFilterActivationSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83DB865BB00ED41424754560 /* MacFilterActivationSafety.swift */; };
 		0821FB29FFF3F7D1BB8D514A /* TemporaryAllowanceBackoff.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55B989BA56C920ED89839565 /* TemporaryAllowanceBackoff.swift */; };
 		085294192B60689841C93E52 /* CloudPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = B33F366441C2E592E9FC2C69 /* CloudPreferences.swift */; };
+		08A5006E01E607B5B9B46D72 /* DesktopPolicyComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AA8BCB0B63F7F64686FC4E4 /* DesktopPolicyComposer.swift */; };
 		08EAF6533E9127983D28A373 /* GroupNowStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6D5F3C0836BD070129646E1 /* GroupNowStatus.swift */; };
 		0923D66871ECA0132CB7D643 /* TemporaryAccessLedger.swift in Sources */ = {isa = PBXBuildFile; fileRef = C01430D4948E1F5C15A002CD /* TemporaryAccessLedger.swift */; };
 		0B1BCAC078FBC1C2929CCF23 /* KeyValueLedger.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24738343606C25BE423E2FF1 /* KeyValueLedger.swift */; };
@@ -31,6 +32,7 @@
 		0D2261ABA25AB9E8019399CE /* MacFilterActivationAuthorization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C5DB7F2DA5314B64F3E263F /* MacFilterActivationAuthorization.swift */; };
 		110D8FBE3CA8E43CBD5CDCA1 /* NetworkExtension.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F446292A6E9FF30D8A3D0EB0 /* NetworkExtension.framework */; };
 		1190A9E26F8338186764FB28 /* HoldfastWorkspaceUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B65BCFEC6765E7AF07BAF63 /* HoldfastWorkspaceUITests.swift */; };
+		11B289536BF9AABBBEB2F865 /* DesktopPolicyComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AA8BCB0B63F7F64686FC4E4 /* DesktopPolicyComposer.swift */; };
 		1250C6A68FE101A8EAC8769A /* CloudLockdownTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B996FB98981A20B80949A3BB /* CloudLockdownTests.swift */; };
 		129679D6B03DDD5C10F32F57 /* WebFilterFlowDecider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F55F53AE7D6F9AB6CAAB8FB /* WebFilterFlowDecider.swift */; };
 		12CA45097C12F6FD2FD2BDD6 /* DesktopLockdownSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 417299D70A1258BEE245F121 /* DesktopLockdownSession.swift */; };
@@ -66,6 +68,7 @@
 		2BF4FF52694FD715B56AEC15 /* DesktopLockdownSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 417299D70A1258BEE245F121 /* DesktopLockdownSession.swift */; };
 		2BF90C6C9B291FC2D44D42D0 /* RemoteWeakeningHold.swift in Sources */ = {isa = PBXBuildFile; fileRef = 234CB785B509B634A00C379B /* RemoteWeakeningHold.swift */; };
 		2D3B88236F5F155B98CC5D0B /* MacFilterPreferenceTimeoutSafetyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02A4BB8517C1119FC9D11A76 /* MacFilterPreferenceTimeoutSafetyTests.swift */; };
+		2EBEF47FCE16102AF49DDA46 /* DesktopPolicyDeterminismTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7E338B8A5B2220064630B2F /* DesktopPolicyDeterminismTests.swift */; };
 		2EEC3CD310712E44428258D0 /* MacFilterPreferenceTimeoutSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFDD0AD77C81F90FA9645FB3 /* MacFilterPreferenceTimeoutSafety.swift */; };
 		2EFAC2210AC648F28C345CEB /* IOSDynamicAppIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29CB87020C3FEA9A0DFD28EA /* IOSDynamicAppIcon.swift */; };
 		2F74847CEBD9FD441D9A8EF8 /* TemporaryAllowanceBackoff.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55B989BA56C920ED89839565 /* TemporaryAllowanceBackoff.swift */; };
@@ -162,6 +165,7 @@
 		6F69CFBB271E2AE12E0EC1E2 /* ICloudTemporaryAccessStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CDB1BBCCADECA0A28275679 /* ICloudTemporaryAccessStore.swift */; };
 		6FEC34770716C1EE340F10DD /* BlockPageHostPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6E1DE27C4BF4A0802CE79BD /* BlockPageHostPolicy.swift */; };
 		712DF9A031B2741F249EE872 /* MacAppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7FEADC34D95768A25A2A5E0 /* MacAppModel.swift */; };
+		71CDF65D9D9BA5032666881C /* DesktopPolicyComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AA8BCB0B63F7F64686FC4E4 /* DesktopPolicyComposer.swift */; };
 		72094037CE33B2683569045C /* KeyValueLedger.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24738343606C25BE423E2FF1 /* KeyValueLedger.swift */; };
 		723F76B18CFCA7AB247E61DF /* FilterStatusPublisher.swift in Sources */ = {isa = PBXBuildFile; fileRef = D86DE061491C40E4219571DA /* FilterStatusPublisher.swift */; };
 		728F0FEB97AFBD1FC791CCC5 /* Lockdown.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F2CCC327D6A8E31870B7CFD /* Lockdown.swift */; };
@@ -467,6 +471,7 @@
 		0875ABDEDACDD84C13F9DF82 /* BlockPageServer */ = {isa = PBXFileReference; includeInIndex = 0; path = BlockPageServer; sourceTree = BUILT_PRODUCTS_DIR; };
 		093ADF44E328299D2B2A5253 /* BlockedEndpointCorrelationCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlockedEndpointCorrelationCache.swift; sourceTree = "<group>"; };
 		0A7E0DBE7576F5B9225B45BB /* FilterEnforcementStatusTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilterEnforcementStatusTests.swift; sourceTree = "<group>"; };
+		0AA8BCB0B63F7F64686FC4E4 /* DesktopPolicyComposer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPolicyComposer.swift; sourceTree = "<group>"; };
 		0AF562FE1BBD0B2A796D1C3C /* ShieldActionExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ShieldActionExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		0C06AE1B06D5577C87FB90A7 /* DesktopLockdownSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopLockdownSessionTests.swift; sourceTree = "<group>"; };
 		0F96CB3499A4A90BE3C9B39F /* Holdfast.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Holdfast.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -568,6 +573,7 @@
 		9CC874C39B6FB0FCCAE13216 /* HoldfastUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = HoldfastUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A4ABC8FA5B802FFD46E2EA1F /* CloudPreferencesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudPreferencesTests.swift; sourceTree = "<group>"; };
 		A6E1DE27C4BF4A0802CE79BD /* BlockPageHostPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlockPageHostPolicy.swift; sourceTree = "<group>"; };
+		A7E338B8A5B2220064630B2F /* DesktopPolicyDeterminismTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopPolicyDeterminismTests.swift; sourceTree = "<group>"; };
 		A90B714B6108495687FA15BD /* TamperJournalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TamperJournalTests.swift; sourceTree = "<group>"; };
 		A9514176A92C60422582B960 /* SharedInterfaceSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedInterfaceSession.swift; sourceTree = "<group>"; };
 		A9FF2B5604988862006C8BAB /* MacTemporaryPauseStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacTemporaryPauseStore.swift; sourceTree = "<group>"; };
@@ -813,6 +819,7 @@
 				417299D70A1258BEE245F121 /* DesktopLockdownSession.swift */,
 				4ADD3F61807F74CEDD039514 /* DesktopNetworkExtensionRemovalAuthorization.swift */,
 				21798EB35936590FB4588367 /* DesktopPauseBound.swift */,
+				0AA8BCB0B63F7F64686FC4E4 /* DesktopPolicyComposer.swift */,
 				E07F24204374587F47E2BF20 /* DesktopRemovalAuthorization.swift */,
 				EE95B69C6281E3301F64987E /* DesktopTemporaryPausePolicy.swift */,
 				ACF9B834069D8A217E0AAB46 /* ExternalFilterToggle.swift */,
@@ -883,6 +890,7 @@
 				0C06AE1B06D5577C87FB90A7 /* DesktopLockdownSessionTests.swift */,
 				8C30E25725E064BD5266AB77 /* DesktopNetworkExtensionRemovalAuthorizationTests.swift */,
 				5F793BE15E621B485744A215 /* DesktopPauseBoundTests.swift */,
+				A7E338B8A5B2220064630B2F /* DesktopPolicyDeterminismTests.swift */,
 				93D35F96A5E8C07829D47388 /* DesktopRemovalAuthorizationTests.swift */,
 				E7B8261770C5BA2EC16587D0 /* DeviceRuleSelectionTests.swift */,
 				9BB2044BA00565B1BE29FD53 /* ExternalFilterToggleGateTests.swift */,
@@ -1240,16 +1248,16 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				BB21DAB90DBA7763316B8A38 /* ActivityMonitorExtension */,
-				5E8703FE43330549C9660AE2 /* BlockPageServer */,
-				DFD0A5902E91AA5D57079CE5 /* DesktopEnforcementTests */,
 				2846B313DD4E8835FBE78101 /* Holdfast */,
 				051BEC78B0612AEB6D946373 /* HoldfastMac */,
+				C8446E91BCB097AEA3796238 /* MacWebFilterExtension */,
+				5E8703FE43330549C9660AE2 /* BlockPageServer */,
+				BB21DAB90DBA7763316B8A38 /* ActivityMonitorExtension */,
+				93AC6D74C36F3726C3911EFE /* ShieldConfigurationExtension */,
+				728B94A799CA1A89401D6F5E /* ShieldActionExtension */,
 				B2AB1AA10EF13F5498693F12 /* HoldfastTests */,
 				DD48AE32FF7F5ABC60784BE5 /* HoldfastUITests */,
-				C8446E91BCB097AEA3796238 /* MacWebFilterExtension */,
-				728B94A799CA1A89401D6F5E /* ShieldActionExtension */,
-				93AC6D74C36F3726C3911EFE /* ShieldConfigurationExtension */,
+				DFD0A5902E91AA5D57079CE5 /* DesktopEnforcementTests */,
 			);
 		};
 /* End PBXProject section */
@@ -1358,6 +1366,7 @@
 				2BF4FF52694FD715B56AEC15 /* DesktopLockdownSession.swift in Sources */,
 				0193A150CFB6809248B15593 /* DesktopNetworkExtensionRemovalAuthorization.swift in Sources */,
 				AE79220F5FA41A45BEC67EF8 /* DesktopPauseBound.swift in Sources */,
+				11B289536BF9AABBBEB2F865 /* DesktopPolicyComposer.swift in Sources */,
 				5DA95F683E8C2FD810FDB48A /* DesktopRemovalAuthorization.swift in Sources */,
 				FC39F5C17DCF659356B91434 /* DesktopRuleEditUnlock.swift in Sources */,
 				A48DB9ADF1DF264DB1F821CB /* DesktopTemporaryPausePolicy.swift in Sources */,
@@ -1448,6 +1457,7 @@
 				1B3E30DC0BA3C6CF43F9998D /* DesktopLockdownSession.swift in Sources */,
 				DFB6D07B7099ED10D5E3C27A /* DesktopNetworkExtensionRemovalAuthorization.swift in Sources */,
 				C756413E8F0593F68E40C172 /* DesktopPauseBound.swift in Sources */,
+				08A5006E01E607B5B9B46D72 /* DesktopPolicyComposer.swift in Sources */,
 				F3BD585635A8AE1CA8358052 /* DesktopRemovalAuthorization.swift in Sources */,
 				54B9E25DF48468C151D1EF03 /* DesktopTemporaryPausePolicy.swift in Sources */,
 				D5FA8250AB4350F2303AE324 /* DeviceRuleSelection.swift in Sources */,
@@ -1570,6 +1580,8 @@
 				F9B25059954BFC2A5886F68A /* DesktopNetworkExtensionRemovalAuthorizationTests.swift in Sources */,
 				F9A8C893A1AE3F70BED71FFB /* DesktopPauseBound.swift in Sources */,
 				756F24F6B3487E57712A5ADB /* DesktopPauseBoundTests.swift in Sources */,
+				71CDF65D9D9BA5032666881C /* DesktopPolicyComposer.swift in Sources */,
+				2EBEF47FCE16102AF49DDA46 /* DesktopPolicyDeterminismTests.swift in Sources */,
 				D6F0AF68396141403DEF4652 /* DesktopRemovalAuthorization.swift in Sources */,
 				C4FC386520BB0E6D5985916F /* DesktopRemovalAuthorizationTests.swift in Sources */,
 				24AAC5A33C64BB298640C6CB /* DesktopRuleEditUnlock.swift in Sources */,
