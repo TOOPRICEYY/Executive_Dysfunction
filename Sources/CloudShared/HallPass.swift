@@ -334,6 +334,16 @@ enum LocalPassSettingsRetention {
 
 /// Peeks: each Blocking Group has its own, one per rolling interval on this
 /// device, a few minutes long. Peeking one group never uses another's.
+/// A one-off amnesty for the owner's own testing (build 127): peek uses and
+/// bonus-peek costs that started before this fixed instant are treated as if
+/// they never happened, on every device, and pruned wherever they are kept.
+/// It is deliberately not a reset path: the cutoff is a fixed past instant, so
+/// reinstalling, downgrading or moving the clock cannot repeat it, and every
+/// use or cost from then on counts as always. Running peeks are untouched
+/// (they are not uses), as are hall passes and temporary access. Windows has
+/// the same cutoff (`kPeekAmnestyCutoff` in Workspace.cpp).
+let peekAmnestyCutoff = Date(timeIntervalSince1970: 1_797_301_800) // 2026-12-15T02:30:00Z
+
 enum Peek {
     static let minutesRange = 1...30
     static let intervalHoursRange = 1...24
@@ -637,7 +647,12 @@ struct LocalPassLedger {
     /// groups of the legacy running peek it started, or against every group.
     func peekUses() -> [PeekUse] {
         if let data = storage.data(forKey: usesKey) {
-            return (try? JSONDecoder().decode([PeekUse].self, from: data)) ?? Self.unreadablePeekUses(data)
+            guard let stored = try? JSONDecoder().decode([PeekUse].self, from: data) else { return Self.unreadablePeekUses(data) }
+            // The one-off amnesty (`peekAmnestyCutoff`): earlier uses never
+            // count, and are dropped from the store the first time they are read.
+            let kept = stored.filter { $0.startedAt >= peekAmnestyCutoff }
+            if kept.count != stored.count { storage.set(try? JSONEncoder().encode(kept), forKey: usesKey) }
+            return kept
         }
         let legacyActive = decodedPass(Self.legacyPeekActiveKey)
         var result = decodedDates(Self.legacyPeekUsesKey).map { date in
@@ -646,7 +661,7 @@ struct LocalPassLedger {
         if let legacyActive, !result.contains(where: { $0.startedAt == legacyActive.startedAt }) {
             result.append(PeekUse(startedAt: legacyActive.startedAt, ruleIDs: legacyActive.ruleIDs))
         }
-        return result
+        return result.filter { $0.startedAt >= peekAmnestyCutoff }
     }
 
     /// Damaged peek uses must not hand every group a peek: read them as one
@@ -828,6 +843,10 @@ struct PeekPenaltyLedger: Codable, Equatable, Sendable {
     }
 
     mutating func insert(_ incoming: PeekPenalty, now: Date) {
+        // The one-off amnesty (`peekAmnestyCutoff`): a cost taken before it
+        // never enters a ledger, so no copy (local, protected or iCloud) can
+        // bring it back in a union.
+        guard incoming.startedAt >= peekAmnestyCutoff else { return }
         let record = incoming.clamped(now: now)
         guard let existing = records[record.id] else { records[record.id] = record; return }
         var merged = existing

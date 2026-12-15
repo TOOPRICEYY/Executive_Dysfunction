@@ -432,6 +432,12 @@ constexpr int kPeekMaximumBonusPenaltyDays = 14;
 constexpr size_t kPeekPenaltiesLimit = 256;
 // A saved cost's start may lie at most this far ahead of the host's clock.
 constexpr int64_t kPeekPenaltyClockSkew = 300;
+// A one-off amnesty for the owner's own testing (build 127): peek uses (`peekUses`,
+// `peekLastStartedAt`) and bonus peek costs (`peekPenalties`) that started before this fixed
+// instant, 2026-12-15T02:30:00Z, never count and are dropped on load. Not a reset path: the
+// cutoff is a fixed past instant, so reinstalling, downgrading or moving the clock cannot repeat
+// it. Running peeks (`peekActives`) and everything else are untouched. Apple: `peekAmnestyCutoff`.
+constexpr int64_t kPeekAmnestyCutoff = 1797301800;
 struct PeekSettings { int minutes; int intervalHours; int bonusPenaltyDays; };
 bool PeekGroupID(const Json& value) { return value.is_string() && !value.get<std::string>().empty() && value.get<std::string>().size() <= 80; }
 void ValidatePeekState(const Json& doc) {
@@ -533,6 +539,7 @@ struct PeekPenalty { std::string id; int64_t startedAt; int minutes; int64_t exp
 std::vector<PeekPenalty> PeekPenalties(const Json& doc, int64_t now) {
     std::vector<PeekPenalty> result;
     if (doc.contains("peekPenalties")) for (const auto& penalty : doc.at("peekPenalties")) {
+        if (Saturated(penalty.at("startedAt")) < kPeekAmnestyCutoff) continue; // The one-off amnesty.
         const int64_t startedAt = std::min(Saturated(penalty.at("startedAt")), now + kPeekPenaltyClockSkew);
         const int64_t minutes = std::clamp<int64_t>(Saturated(penalty.at("minutes")), 1, kPeekMaximumMinutes);
         const int64_t expiresAt = std::min(Saturated(penalty.at("expiresAt")), startedAt + static_cast<int64_t>(kPeekMaximumBonusPenaltyDays) * 86400);
@@ -578,7 +585,10 @@ bool PeekCovers(const Json& doc, const Json& group, int64_t now) {
 int64_t PeekAvailableAt(const Json& doc, const std::string& id, int64_t now) {
     const int64_t interval = static_cast<int64_t>(PeekInForce(doc, now).intervalHours) * 3600;
     int64_t at = 0;
-    const auto count = [&](const Json& started) { const int64_t next = started.get<int64_t>() + interval; if (now < next) at = std::max(at, next); };
+    const auto count = [&](const Json& started) {
+        if (started.get<int64_t>() < kPeekAmnestyCutoff) return; // The one-off amnesty.
+        const int64_t next = started.get<int64_t>() + interval; if (now < next) at = std::max(at, next);
+    };
     if (doc.contains("peekLastStartedAt")) count(doc.at("peekLastStartedAt"));
     if (doc.contains("peekUses") && doc.at("peekUses").contains(id)) count(doc.at("peekUses").at(id));
     return at;
@@ -638,11 +648,12 @@ void NormalizePeek(Json& doc, int64_t now) {
             kept.push_back({{"id", penalty.id}, {"startedAt", penalty.startedAt}, {"minutes", penalty.minutes}, {"expiresAt", penalty.expiresAt}});
         if (kept.empty()) doc.erase("peekPenalties"); else doc["peekPenalties"] = std::move(kept);
     }
-    if (doc.contains("peekLastStartedAt") && now >= doc.at("peekLastStartedAt").get<int64_t>() + kPeekLongestInterval) doc.erase("peekLastStartedAt");
+    if (doc.contains("peekLastStartedAt") && (now >= doc.at("peekLastStartedAt").get<int64_t>() + kPeekLongestInterval
+        || doc.at("peekLastStartedAt").get<int64_t>() < kPeekAmnestyCutoff)) doc.erase("peekLastStartedAt");
     if (doc.contains("peekUses")) {
         Json kept = Json::object();
         for (auto it = doc.at("peekUses").begin(); it != doc.at("peekUses").end(); ++it)
-            if (now < it.value().get<int64_t>() + kPeekLongestInterval) kept[it.key()] = it.value();
+            if (now < it.value().get<int64_t>() + kPeekLongestInterval && it.value().get<int64_t>() >= kPeekAmnestyCutoff) kept[it.key()] = it.value();
         // Only past the limit (groups deleted and others added within a day) are uses of deleted groups dropped.
         if (kept.size() > kPeekRecordsLimit) {
             std::set<std::string> ids;

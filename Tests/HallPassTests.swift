@@ -5,7 +5,7 @@ import XCTest
 
 /// Hall passes and peeks: the pure rules every host shares.
 final class HallPassTests: XCTestCase {
-    private let now = Date(timeIntervalSince1970: 1_790_000_000)
+    private let now = Date(timeIntervalSince1970: 1_799_676_800) // after `peekAmnestyCutoff`; same weekday and time as 1_790_000_000
     private let day: TimeInterval = 86_400
 
     // MARK: Rolling allowance
@@ -536,7 +536,7 @@ final class HallPassTests: XCTestCase {
 
 /// Bonus peeks: their cost, the effective length, and the synced costs.
 final class BonusPeekTests: XCTestCase {
-    private let now = Date(timeIntervalSince1970: 1_790_000_000)
+    private let now = Date(timeIntervalSince1970: 1_799_676_800) // after `peekAmnestyCutoff`; same weekday and time as 1_790_000_000
     private let day: TimeInterval = 86_400
     private let device = UUID()
 
@@ -766,5 +766,103 @@ final class BonusPeekTests: XCTestCase {
         XCTAssertEqual(BypassEvent.hallPass(pass, names: [id: "Social"], bonusCostMinutes: 2).first?.bonusCostMinutes, 2)
         pass.bonus = false
         XCTAssertNil(BypassEvent.hallPass(pass, names: [id: "Social"], bonusCostMinutes: 2).first?.bonusCostMinutes)
+    }
+}
+
+/// The one-off peek amnesty for the owner's testing (`peekAmnestyCutoff`):
+/// uses and bonus-peek costs from before it never count and are pruned
+/// everywhere; from it on, everything counts as always.
+final class PeekAmnestyTests: XCTestCase {
+    private let day: TimeInterval = 86_400
+    private let group = UUID()
+    private var before: Date { peekAmnestyCutoff.addingTimeInterval(-3_600) }
+    private var after: Date { peekAmnestyCutoff.addingTimeInterval(60) }
+    /// Shortly after the cutoff, while every pre-cutoff cost would still run.
+    private var now: Date { peekAmnestyCutoff.addingTimeInterval(2 * 3_600) }
+
+    private final class FakeCloud: LockdownCloudTransport {
+        var stored: [String: Any] = [:]
+        var values: [String: Any] { stored }
+        func set(_ data: Data, forKey key: String) { stored[key] = data }
+        func remove(_ key: String) { stored[key] = nil }
+        func synchronize() {}
+    }
+
+    private func penalty(_ minutes: Int, started: Date) -> PeekPenalty {
+        PeekPenalty(id: UUID(), startedAt: started, minutes: minutes, expiresAt: started.addingTimeInterval(4 * day), deviceID: UUID())
+    }
+
+    func testCutoffIsTheFixedInstant() {
+        XCTAssertEqual(ISO8601DateFormatter().string(from: peekAmnestyCutoff), "2026-12-15T02:30:00Z")
+    }
+
+    func testPeekUsesBeforeTheCutoffNeverCountAndArePruned() throws {
+        let storage = InMemoryKeyValueLedger()
+        let other = UUID()
+        let stored = [PeekUse(startedAt: before, ruleIDs: [group]), PeekUse(startedAt: after, ruleIDs: [other])]
+        storage.set(try JSONEncoder().encode(stored), forKey: "peek.uses.v2")
+        let ledger = LocalPassLedger(storage: storage, kind: .peek)
+        XCTAssertEqual(ledger.peekUses(), [PeekUse(startedAt: after, ruleIDs: [other])], "Only the use at or after the cutoff counts")
+        let kept = try JSONDecoder().decode([PeekUse].self, from: XCTUnwrap(storage.data(forKey: "peek.uses.v2")))
+        XCTAssertEqual(kept, [PeekUse(startedAt: after, ruleIDs: [other])], "The earlier use is gone from the store")
+        // At the cutoff exactly: kept.
+        storage.set(try JSONEncoder().encode([PeekUse(startedAt: peekAmnestyCutoff, ruleIDs: [group])]), forKey: "peek.uses.v2")
+        XCTAssertEqual(ledger.peekUses().count, 1)
+    }
+
+    func testLegacyPeekUsesBeforeTheCutoffNeverCount() throws {
+        let storage = InMemoryKeyValueLedger()
+        storage.set(try JSONEncoder().encode([before]), forKey: LocalPassLedger.legacyPeekUsesKey)
+        XCTAssertTrue(LocalPassLedger(storage: storage, kind: .peek).peekUses().isEmpty)
+        storage.set(try JSONEncoder().encode([before, after]), forKey: LocalPassLedger.legacyPeekUsesKey)
+        XCTAssertEqual(LocalPassLedger(storage: storage, kind: .peek).uses(), [after])
+    }
+
+    func testARunningPeekIsNotEnded() throws {
+        let storage = InMemoryKeyValueLedger()
+        let ledger = LocalPassLedger(storage: storage, kind: .peek)
+        let running = LocalPass(kind: .peek, ruleIDs: [group], startedAt: before, endsAt: now.addingTimeInterval(600))
+        storage.set(try JSONEncoder().encode([running]), forKey: ledger.activeKey)
+        XCTAssertEqual(ledger.activePasses().map(\.id), [running.id])
+    }
+
+    func testHallPassUsesAreUntouched() {
+        let ledger = LocalPassLedger(storage: InMemoryKeyValueLedger(), kind: .hallPass)
+        ledger.start(LocalPass(ruleIDs: [group], startedAt: before, endsAt: before.addingTimeInterval(600), reason: "x"))
+        XCTAssertEqual(ledger.uses(), [before])
+    }
+
+    func testCostsBeforeTheCutoffNeverEnterALedger() {
+        let old = penalty(1, started: before), new = penalty(2, started: after)
+        let ledger = PeekPenaltyLedger(records: [old, new], now: now)
+        XCTAssertNil(ledger.records[old.id])
+        XCTAssertEqual(ledger.totalMinutes(at: now), 2)
+        var merged = PeekPenaltyLedger(records: [new], now: now)
+        merged.merge(PeekPenaltyLedger(records: [old], now: now), now: now)
+        XCTAssertEqual(merged.records.count, 1)
+    }
+
+    func testICloudAndTheLocalCopyCannotBringOldCostsBack() throws {
+        let cloud = FakeCloud(), local = InMemoryKeyValueLedger()
+        let store = ICloudPeekPenaltyStore(ledger: local, cloud: cloud)
+        // The owner's state: three costs before the cutoff, in iCloud and in
+        // the protected copy, as an older build wrote them.
+        let old = [penalty(1, started: before), penalty(1, started: before.addingTimeInterval(60)), penalty(1, started: before.addingTimeInterval(120))]
+        for cost in old { cloud.stored[ICloudPeekPenaltyStore.recordPrefix + cost.id.uuidString] = try JSONEncoder().encode(cost) }
+        local.set(try JSONEncoder().encode(old), forKey: ICloudPeekPenaltyStore.localKey)
+        let reconciled = store.reconcile(at: now)
+        XCTAssertTrue(reconciled.records.isEmpty)
+        XCTAssertTrue(cloud.stored.isEmpty, "Old iCloud keys removed")
+        XCTAssertEqual(try JSONDecoder().decode([PeekPenalty].self, from: XCTUnwrap(local.data(forKey: ICloudPeekPenaltyStore.localKey))), [])
+        // An older device writes one back: still nothing.
+        cloud.stored[ICloudPeekPenaltyStore.recordPrefix + old[0].id.uuidString] = try JSONEncoder().encode(old[0])
+        XCTAssertTrue(store.reconcile(at: now).records.isEmpty)
+        // Configured length again: 5 minutes, not 2.
+        XCTAssertEqual(Peek.effectiveMinutes(configured: 5, penaltyMinutes: store.reconcile(at: now).totalMinutes(at: now)), 5)
+        // A cost from after the cutoff counts and syncs as always.
+        let fresh = penalty(1, started: after)
+        store.record(fresh, at: now)
+        XCTAssertNotNil(cloud.stored[ICloudPeekPenaltyStore.recordPrefix + fresh.id.uuidString])
+        XCTAssertEqual(Peek.effectiveMinutes(configured: 5, penaltyMinutes: store.reconcile(at: now).totalMinutes(at: now)), 4)
     }
 }

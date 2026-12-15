@@ -3,7 +3,7 @@ import XCTest
 
 /// iPhone: hall passes and peeks against Screen Time shields and the lock.
 final class HallPassShieldTests: XCTestCase {
-    private let now = Date(timeIntervalSince1970: 1_790_000_000)
+    private let now = Date(timeIntervalSince1970: 1_799_676_800) // after `peekAmnestyCutoff`; same weekday and time as 1_790_000_000
 
     private func rule(allowsHallPasses: Bool = true, usage: Bool = false) -> BlockingRule {
         var value = BlockingRule()

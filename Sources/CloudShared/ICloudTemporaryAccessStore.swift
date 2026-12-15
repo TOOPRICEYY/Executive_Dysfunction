@@ -258,8 +258,14 @@ final class ICloudPeekPenaltyStore {
         cloud.remove(Self.recordPrefix + id.uuidString)
     }
 
+    /// Sorted by id so the same costs are the same bytes, and written only
+    /// when they changed: the shared screens reconcile on every 5-second
+    /// status read, which otherwise rewrote the protected store each time.
     private func persist(_ merged: PeekPenaltyLedger) {
-        ledger.set(try? JSONEncoder().encode(Array(merged.records.values)), forKey: Self.localKey)
+        let records = merged.records.values.sorted { $0.id.uuidString < $1.id.uuidString }
+        guard let data = try? JSONEncoder().encode(records) else { return }
+        if ledger.data(forKey: Self.localKey) == data { return }
+        ledger.set(data, forKey: Self.localKey)
     }
 
     private func flush(_ merged: PeekPenaltyLedger, at now: Date) {
@@ -270,7 +276,8 @@ final class ICloudPeekPenaltyStore {
             guard let data = value as? Data,
                   let record = try? JSONDecoder().decode(PeekPenalty.self, from: data)
             else { continue }
-            if !record.clamped(now: now).isUnexpired(at: now) { cloud.remove(key) }
+            // Expired, or before the one-off amnesty (`peekAmnestyCutoff`).
+            if !record.clamped(now: now).isUnexpired(at: now) || record.startedAt < peekAmnestyCutoff { cloud.remove(key) }
         }
         var payload: [String: Data] = [:]
         for record in merged.records.values {

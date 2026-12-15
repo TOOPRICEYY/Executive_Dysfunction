@@ -605,8 +605,11 @@ Json SnapAt(const Workspace& w, int64_t now, size_t index) { return w.Snapshot(n
 std::string PeekReason(const Workspace& w, int64_t now, size_t index) { return SnapAt(w, now, index).at("peekEligible").value("reason", std::string()); }
 std::vector<std::string> Apps(const Workspace& w, int64_t now) { return w.ActiveApplications(now, 2, 600); }
 const std::string kProbe = "c:\\apps\\probe.exe", kOther = "c:\\apps\\other.exe";
+// Peek clocks start after the one-off peek amnesty (kPeekAmnestyCutoff, 2026-12-15T02:30:00Z),
+// before which no peek use or bonus cost counts.
+constexpr int64_t kAfterPeekAmnesty = 1800000000;
 void PeekTests() {
-    const int64_t t = 10000000, hour = 3600, day = 86400, delay = 4 * 86400; const Json test = Json::array({"test"});
+    const int64_t t = kAfterPeekAmnesty + 10000000, hour = 3600, day = 86400, delay = 4 * 86400; const Json test = Json::array({"test"});
     // Defaults: 8 minutes every 8 hours, every blocking group's own peek available, nothing stored.
     {
         Fixture f(0, t); const auto s = f.w.Snapshot(t, 2, 600);
@@ -882,7 +885,7 @@ Json Penalty(const std::string& id, const Json& startedAt, const Json& minutes, 
     return {{"id", id}, {"startedAt", startedAt}, {"minutes", minutes}, {"expiresAt", expiresAt}};
 }
 void BonusPeekTests() {
-    const int64_t t = 20000000, hour = 3600, day = 86400, delay = 4 * 86400;
+    const int64_t t = kAfterPeekAmnesty + 20000000, hour = 3600, day = 86400, delay = 4 * 86400;
     // The cost is ceil(L/5) of the effective length L, and a bonus peek lasts exactly L minutes; refused when nothing would be left.
     for (const auto& [length, cost] : std::vector<std::pair<int, int>>{{8, 2}, {6, 2}, {5, 1}, {4, 1}, {3, 1}, {2, 1}, {30, 6}}) {
         Json disk; Workspace w(UsedPeekDocument(t, length), [&](const Json& value){ disk = value; });
@@ -1058,6 +1061,33 @@ void BonusPeekTests() {
         Check(PeekOf(f.w, t + 60 + delay).at("bonusPenaltyDays") == 2 && PeekOf(f.w, t + 60 + delay).at("minutes") == 5, "the waiting part applies after four days");
     }
 }
+// The one-off amnesty for the owner's testing: peek uses and bonus costs from before
+// 2026-12-15T02:30:00Z never count and are dropped on load; later ones count as always.
+void PeekAmnestyTests() {
+    const int64_t cutoff = 1797301800, now = cutoff + 2 * 3600, day = 86400;
+    Json saved = Workspace::Empty(); saved["enabled"] = true; saved["groups"].push_back(Group());
+    saved["groups"].push_back(OtherGroup("other", "C:\\Apps\\other.exe"));
+    saved["peekMinutes"] = 5; saved["peekIntervalHours"] = 23;
+    saved["peekUses"] = {{"test", cutoff - 3600}, {"other", cutoff + 60}};
+    saved["peekLastStartedAt"] = cutoff - 60;
+    saved["peekPenalties"] = Json::array({Penalty("a", cutoff - 3600, 1, cutoff - 3600 + 4 * day),
+        Penalty("b", cutoff - 1800, 1, cutoff - 1800 + 4 * day), Penalty("c", cutoff - 60, 1, cutoff - 60 + 4 * day)});
+    {
+        Json disk; Workspace w(saved, [&](const Json& value){ disk = value; });
+        Check(PeekOf(w, now).at("effectiveMinutes") == 5, "costs before the cutoff no longer shorten peeks");
+        Check(SnapAt(w, now, 0).at("peekEligible").at("ok") == true, "a peek used before the cutoff is available again");
+        Check(PeekReason(w, now, 1).find("Next peek") == 0, "a peek used after the cutoff still waits out its interval");
+        // Ignored on read at once; dropped from the saved document at the next commit.
+        Run(w, {{"type", "setEnforcement"}, {"enabled", true}}, now);
+        Check(!disk.contains("peekPenalties") && !disk.contains("peekLastStartedAt")
+            && disk.at("peekUses") == Json{{"other", cutoff + 60}}, "earlier uses and costs dropped; a later use kept");
+    }
+    {
+        saved["peekPenalties"].push_back(Penalty("d", cutoff, 2, cutoff + 4 * day));
+        Workspace w(saved, [](const Json&){});
+        Check(PeekOf(w, now).at("effectiveMinutes") == 3, "a cost from the cutoff on counts as always");
+    }
+}
 int main() {
     try {
         int64_t now = 1000000; Json disk = Workspace::Empty(); bool failSave = false;
@@ -1130,6 +1160,7 @@ int main() {
         HallPassTests();
         PeekTests();
         BonusPeekTests();
+        PeekAmnestyTests();
         std::cout << checks << " workspace checks passed\n";
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

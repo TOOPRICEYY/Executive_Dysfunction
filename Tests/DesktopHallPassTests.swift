@@ -3,7 +3,7 @@ import XCTest
 /// The Mac web filter's side of hall passes and peeks: what it honours, for
 /// how long, and what it never lets them lift.
 final class DesktopHallPassTests: XCTestCase {
-    private let now = Date(timeIntervalSince1970: 1_790_000_000)
+    private let now = Date(timeIntervalSince1970: 1_799_676_800) // after `peekAmnestyCutoff`; same weekday and time as 1_790_000_000
     private let ruleID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
 
     private func lockdown(allowsHallPasses: Bool = true) -> DesktopLockdownPolicy {
