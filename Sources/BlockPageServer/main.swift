@@ -38,6 +38,8 @@ private let statusPath = setting(
 )
 private let configuredDomainsPath = supportDirectory + "/configured-domains.txt"
 private let hostsPath = setting("BLOCKPAGE_HOSTS", "/etc/hosts")
+private let managesSystemHosts = hostsPath == "/etc/hosts" && getuid() == 0
+private let resolverRefresh = ResolverRefresh()
 private let pausesPath = setting(
     "BLOCKPAGE_PAUSES",
     "/Library/Application Support/ExecutiveDysfunction/blockpage/temporary-pauses.json"
@@ -117,6 +119,15 @@ private func synchronizeHosts(forceEmpty: Bool = false) {
         FileHandle.standardError.write(
             Data("blockpage: synchronized \(domains.count) active host mapping(s)\n".utf8)
         )
+        // Adding or removing: macOS keeps its old answers otherwise. Only for
+        // the real file, so a test run never touches this Mac's resolver.
+        guard managesSystemHosts else { return }
+        if forceEmpty {
+            ResolverRefresh.flushNow()
+        } else {
+            resolverRefresh.hostsChanged(from: BlockPageHostPolicy.managedDomains(in: existing),
+                                         to: BlockPageHostPolicy.managedDomains(in: updated))
+        }
     } catch {
         FileHandle.standardError.write(
             Data("blockpage: hosts synchronization failed: \(error.localizedDescription)\n".utf8)
@@ -296,9 +307,17 @@ private func loadIdentity() -> SecIdentity? {
     let password = (try? String(contentsOfFile: passwordPath, encoding: .utf8))?
         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     var items: CFArray?
+    var options: [String: Any] = [kSecImportExportPassphrase as String: password]
+    if #available(macOS 15.0, *) {
+        // By default macOS imports the key into the default keychain. A daemon
+        // cannot unlock it, so once it locks every TLS handshake fails with
+        // errSecInteractionNotAllowed (-25308) and the block page never loads.
+        // Kept in this process's memory instead, it is in no keychain at all.
+        options[kSecImportToMemoryOnly as String] = true
+    }
     let status = SecPKCS12Import(
         data as CFData,
-        [kSecImportExportPassphrase as String: password] as CFDictionary,
+        options as CFDictionary,
         &items
     )
     guard status == errSecSuccess,
@@ -397,6 +416,12 @@ if let port = NWEndpoint.Port(rawValue: httpPort) { startListener(port: port, id
 // Top-level executable state is main-actor isolated under Swift 6. Keeping the
 // lightweight one-second status/hosts check on the main queue also gives the
 // daemon a single serialization point for timers and termination cleanup.
+if managesSystemHosts {
+    // Answers an earlier helper left behind (it never refreshed them).
+    let mapped = (try? String(contentsOfFile: hostsPath, encoding: .utf8)).map(BlockPageHostPolicy.managedDomains) ?? []
+    resolverRefresh.start(verifying: Set(readConfiguredDomains().compactMap(BlockPageHostPolicy.normalizedDomain))
+        .subtracting(mapped))
+}
 let hostsTimer = DispatchSource.makeTimerSource(queue: .main)
 hostsTimer.schedule(deadline: .now(), repeating: 1, leeway: .milliseconds(250))
 hostsTimer.setEventHandler { synchronizeHosts() }

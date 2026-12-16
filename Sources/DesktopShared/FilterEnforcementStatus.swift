@@ -78,6 +78,12 @@ struct FilterEnforcementStatus: Codable, Equatable {
     /// folds these into its journal and mirrors them to iCloud. Optional for
     /// compatibility with older builds.
     var tamperEvents: [TamperEvent]? = nil
+    /// The app build that published the enforced policy. The filter refuses
+    /// policies from an older build, so an older app must not pretend otherwise.
+    var acceptedPublisherBuild: Int? = nil
+    /// The newest policy refused since, and why.
+    var rejectedRevision: UInt64? = nil
+    var rejectionReason: String? = nil
 
     init(
         policy: DesktopEnforcementPolicy,
@@ -121,6 +127,7 @@ struct FilterEnforcementStatus: Codable, Equatable {
         self.diagnostics = diagnostics
         self.previousDiagnostics = previousDiagnostics
         macFilterSettings = nil
+        acceptedPublisherBuild = policy.publisherBuild
     }
 
     fileprivate init(base: FilterEnforcementStatusBase) {
@@ -139,6 +146,9 @@ struct FilterEnforcementStatus: Codable, Equatable {
         previousDiagnostics = nil
         macFilterSettings = base.macFilterSettings
         tamperEvents = base.tamperEvents
+        acceptedPublisherBuild = base.acceptedPublisherBuild
+        rejectedRevision = base.rejectedRevision
+        rejectionReason = base.rejectionReason
     }
 }
 
@@ -158,6 +168,9 @@ fileprivate struct FilterEnforcementStatusBase: Decodable {
     var lockdownEndsAt: Date?
     var macFilterSettings: MacFilterSettingsStatus?
     var tamperEvents: [TamperEvent]?
+    var acceptedPublisherBuild: Int?
+    var rejectedRevision: UInt64?
+    var rejectionReason: String?
 }
 
 private struct FilterDiagnosticsSchemaProbe: Decodable {
@@ -215,6 +228,17 @@ enum FilterStatusStore {
         try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: destination.path)
     }
 
+    /// True only for a regular file that root owns and nobody else can write,
+    /// in a directory of the same kind: the app acts on it as evidence.
+    static func isRootOwned(_ url: URL = fileURL) -> Bool {
+        func safe(_ path: String, _ type: mode_t) -> Bool {
+            var info = stat()
+            guard lstat(path, &info) == 0 else { return false }
+            return info.st_mode & S_IFMT == type && info.st_uid == 0 && info.st_mode & mode_t(S_IWGRP | S_IWOTH) == 0
+        }
+        return safe(url.path, S_IFREG) && safe(url.deletingLastPathComponent().path, S_IFDIR)
+    }
+
     static func read() -> FilterEnforcementStatus? {
         readResult().status
     }
@@ -262,11 +286,11 @@ enum FilterEnforcementSummary {
         case notReporting
         case stale(seconds: Int)
         case behind(published: UInt64, enforcing: UInt64)
-        /// Behind by the one revision this app published moments ago, while
-        /// the filter, still enforcing the previous revision, reports itself
-        /// healthy. Saving a policy restarts the filter, which takes a second
-        /// or two to report the new revision; that is not a problem to show.
-        /// Only for `catchUpGrace` after the publish; then it is `behind`.
+        /// Behind only by revisions this app published moments ago, while the
+        /// filter, still enforcing an earlier one, reports itself healthy.
+        /// Saving a policy restarts the filter, which takes seconds; that is
+        /// not a problem to show. Only for `catchUpGrace` after the first of
+        /// them, so publishing again never extends it; then it is `behind`.
         case catchingUp(published: UInt64, enforcing: UInt64)
         /// Running in pass-through with no policy at all (revision 0). Only a
         /// first install should ever see this; it is never healthy.
@@ -280,10 +304,12 @@ enum FilterEnforcementSummary {
     /// How long a freshly published revision may wait for the filter before
     /// the dashboard says it is behind. Blocking is claimed from the previous
     /// revision for no longer than this.
-    static let catchUpGrace: TimeInterval = 15
+    /// A delivery that has to restart the filter was measured at 10 to 25 s.
+    static let catchUpGrace: TimeInterval = 30
 
-    /// `publishedAt`: when this app published `published`, if it did so in
-    /// this process (nil after a relaunch: no grace).
+    /// `publishedAt`: when this app published the first revision the filter
+    /// has not reported yet, if it did so in this process (nil after a
+    /// relaunch: no grace).
     static func health(
         published: UInt64?,
         status: FilterEnforcementStatus?,
@@ -296,7 +322,7 @@ enum FilterEnforcementSummary {
         // A filter that never accepted the newest policy is the failure that
         // previously showed up only as rules that did nothing.
         if let published, status.revision < published {
-            if published == status.revision &+ 1, let publishedAt,
+            if status.revision > 0, let publishedAt,
                now >= publishedAt.addingTimeInterval(-1),
                now.timeIntervalSince(publishedAt) < catchUpGrace {
                 switch health(published: status.revision, status: status, now: now) {

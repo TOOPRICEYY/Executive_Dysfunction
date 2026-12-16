@@ -50,11 +50,16 @@ final class FilterEnforcementStatusTests: XCTestCase {
         XCTAssertEqual(FilterEnforcementSummary.health(published: 904, status: status(revision: 903, at: late, domains: ["youtube.com"]),
                                                        now: late, publishedAt: publishedAt),
                        .behind(published: 904, enforcing: 903))
-        // Without a publish from this process, or behind by more than one: behind.
+        // Without a publish from this process: behind.
         XCTAssertEqual(FilterEnforcementSummary.health(published: 904, status: filter, now: now),
                        .behind(published: 904, enforcing: 903))
-        XCTAssertEqual(FilterEnforcementSummary.health(published: 905, status: filter, now: now, publishedAt: publishedAt),
-                       .behind(published: 905, enforcing: 903))
+        // Several revisions around one peek are still one delivery: the grace
+        // counts from the first of them.
+        XCTAssertEqual(FilterEnforcementSummary.health(published: 906, status: filter, now: now, publishedAt: publishedAt),
+                       .catchingUp(published: 906, enforcing: 903))
+        XCTAssertEqual(FilterEnforcementSummary.health(published: 906, status: status(revision: 903, at: late, domains: ["youtube.com"]),
+                                                       now: late, publishedAt: publishedAt),
+                       .behind(published: 906, enforcing: 903))
         // A filter that is not healthy on its own revision gets no grace.
         XCTAssertEqual(FilterEnforcementSummary.health(published: 904, status: status(revision: 903, at: now.addingTimeInterval(-60)),
                                                        now: now, publishedAt: publishedAt),

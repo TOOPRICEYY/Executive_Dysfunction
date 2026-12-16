@@ -188,6 +188,9 @@ final class ICloudPeekPenaltyStore {
     private let cloud: any LockdownCloudTransport
     private let ledger: any KeyValueLedger
     private(set) var pendingMessage: String?
+    /// Costs counted here but not yet sent to the other devices, because the
+    /// bonus peek that incurred them is not known to have opened.
+    var unconfirmedIDs: Set<UUID> = []
 
     init(ledger: any KeyValueLedger, cloud: (any LockdownCloudTransport)? = nil) {
         self.ledger = ledger
@@ -280,7 +283,7 @@ final class ICloudPeekPenaltyStore {
             if !record.clamped(now: now).isUnexpired(at: now) || record.startedAt < peekAmnestyCutoff { cloud.remove(key) }
         }
         var payload: [String: Data] = [:]
-        for record in merged.records.values {
+        for record in merged.records.values where !unconfirmedIDs.contains(record.id) {
             if let data = try? JSONEncoder().encode(record) { payload[Self.recordPrefix + record.id.uuidString] = data }
         }
         let newKeys = payload.keys.filter { existing[$0] == nil }.count

@@ -232,6 +232,14 @@ struct MacFilterDomainAddressResolution: Equatable, Sendable {
         return merged
     }
 
+    /// Only `plan`'s own domains. `retryGuards` installs every address it is
+    /// given, so addresses remembered for a site that is open now must not
+    /// reach it.
+    func restricted(to plan: MacFilterInterceptionPlan) -> Self {
+        let wanted = Set(plan.retryGuardResolutionDomainSuffixes)
+        return Self(addressesByDomainSuffix: addressesByDomainSuffix.filter { wanted.contains($0.key) })
+    }
+
     func retryGuards(for plan: MacFilterInterceptionPlan) -> MacFilterRetryGuardSet {
         guard plan.mode == .domainRules else {
             return MacFilterRetryGuardSet(addresses: [], missingRequiredDomainSuffixes: [])

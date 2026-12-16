@@ -915,3 +915,45 @@ test("the header's peek note stays two short lines, however many costs", () => {
   );
   assert.equal(peekPenaltySummaryText(peek(), now), null);
 });
+
+test("a peek that is not open yet says so and shows no countdown", () => {
+  const now = new Date();
+  const at = (m: number) => inMinutes(m, now.getTime());
+  const groups = [
+    { id: "social", name: "Social" },
+    { id: "news", name: "News" },
+  ];
+  const opening = {
+    groupID: "social",
+    startedAt: at(0),
+    endsAt: at(5),
+    opening: true,
+  };
+  const one = peek({ activePeeks: [opening] });
+  assert.ok(isPeek(one));
+  assert.equal(activePeekText(one, groups, now), "Opening Social…");
+  assert.equal(activePeekEndText(one, now), "Not open yet on this device.");
+  const g = previewSnapshot().groups.find((x) => x.id === "social")!;
+  assert.deepEqual(groupPeekState(g, [opening], now), {
+    kind: "running",
+    text: "Opening…",
+  });
+  const both = peek({
+    activePeeks: [
+      opening,
+      { groupID: "news", startedAt: at(-2), endsAt: at(3) },
+    ],
+  });
+  assert.equal(
+    activePeekText(both, groups, now),
+    "Peeks · Social opening…, News 3 min",
+  );
+  assert.equal(
+    isPeek(
+      peek({
+        activePeeks: [{ ...opening, opening: "yes" as unknown as boolean }],
+      }),
+    ),
+    false,
+  );
+});

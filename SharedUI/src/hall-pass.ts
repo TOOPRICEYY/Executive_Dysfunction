@@ -154,5 +154,6 @@ export function activeHallPassText(
         ? `${unknown} more`
         : `${unknown} ${unknown === 1 ? "group" : "groups"}`,
     );
+  if (active.opening) return `Hall pass · Opening ${known.join(", ")}…`;
   return `Hall pass · ${known.join(", ")} · until ${moment(active.endsAt, now)}`;
 }

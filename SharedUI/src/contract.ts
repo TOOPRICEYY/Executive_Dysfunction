@@ -125,6 +125,8 @@ export interface HallPass {
     startedAt: string;
     endsAt: string;
     reason: string;
+    /** Used, but not known to be open yet: show no end time. */
+    opening?: boolean;
   };
 }
 /** Allowed peek lengths, in minutes: [fewest, most]. */
@@ -141,6 +143,8 @@ export interface ActivePeek {
   endsAt: string;
   /** With `bonusPeek`: a bonus peek (it did not use the group's regular peek). */
   bonus?: boolean;
+  /** Used, but not known to be open yet: show no countdown. */
+  opening?: boolean;
 }
 /** With `bonusPeek`: minutes a bonus peek took off every peek, back at `expiresAt`. */
 export interface BonusPeekPenalty {
@@ -1105,7 +1109,8 @@ function isActivePeek(a: unknown): a is ActivePeek {
     isDate(v.endsAt) &&
     Date.parse(v.endsAt) - Date.parse(v.startedAt) <=
       peekMinutesRange[1] * 60_000 &&
-    (v.bonus === undefined || typeof v.bonus === "boolean")
+    (v.bonus === undefined || typeof v.bonus === "boolean") &&
+    (v.opening === undefined || typeof v.opening === "boolean")
   );
 }
 const penaltyDays = (n: unknown) =>
@@ -1191,7 +1196,9 @@ export function isHallPass(h: unknown): h is HallPass {
         isDate(v.active.endsAt) &&
         Date.parse(v.active.endsAt) - Date.parse(v.active.startedAt) <=
           8 * 3600 * 1000 &&
-        typeof v.active.reason === "string"))
+        typeof v.active.reason === "string" &&
+        (v.active.opening === undefined ||
+          typeof v.active.opening === "boolean")))
   );
 }
 export function isDeviceRules(d: unknown): d is DeviceRules {

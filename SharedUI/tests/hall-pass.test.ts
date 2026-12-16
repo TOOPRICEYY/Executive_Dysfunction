@@ -436,3 +436,23 @@ test("the preview host runs hall passes: use, refuse, end, delayed raise and can
   assert.equal(s.hallPass?.left, 0);
   assert.ok(isSnapshot(s));
 });
+
+test("a hall pass that is not open yet shows no end time", () => {
+  const now = new Date();
+  const active = {
+    groupIDs: ["social"],
+    startedAt: now.toISOString(),
+    endsAt: inMinutes(60),
+    reason: "Posting the event photos for the club",
+    opening: true,
+  };
+  assert.ok(isHallPass(pass({ active })));
+  assert.equal(
+    activeHallPassText(
+      pass({ active }),
+      [{ id: "social", name: "Social" }],
+      now,
+    ),
+    "Hall pass · Opening Social…",
+  );
+});

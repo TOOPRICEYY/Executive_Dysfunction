@@ -129,6 +129,10 @@ targets:
       - path: Sources/Shared/Lockdown.swift
       - path: Sources/Shared/SharedTemporaryPauses.swift
       - path: Platform/AppleSharedUI/Sources/HoldfastSharedInterface/HoldfastWebView.swift
+      # Run by the owner to update the root-owned block page helper, which app
+      # updates cannot replace; see BlockPageHelperStatus.
+      - path: Scripts/update-block-page-helper.sh
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.GabrielPrice.ExecutiveDysfunction
@@ -348,6 +352,7 @@ targets:
           - HoldfastPresetsTests.swift
           - GenerationalMutationQueueTests.swift
           - DesktopHallPassTests.swift
+          - MacPolicyDeliveryTests.swift
           - DesktopPolicyDeterminismTests.swift
     dependencies:
       - target: Holdfast
@@ -420,6 +425,7 @@ targets:
       - path: Tests/MacTemporaryPauseStoreTests.swift
       - path: Tests/DesktopPauseBoundTests.swift
       - path: Tests/DesktopHallPassTests.swift
+      - path: Tests/MacPolicyDeliveryTests.swift
       - path: Tests/DesktopPolicyDeterminismTests.swift
       - path: Tests/HallPassTests.swift
       - path: Tests/ClockTamperGuardTests.swift

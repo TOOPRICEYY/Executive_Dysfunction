@@ -71,6 +71,23 @@ enum BlockPageHostPolicy {
         return lines.joined(separator: "\n") + "\n"
     }
 
+    /// The names in the managed block that point at this Mac.
+    static func managedDomains(in contents: String) -> Set<String> {
+        var result: Set<String> = []
+        var inside = false
+        for line in contents.components(separatedBy: .newlines) {
+            switch line {
+            case markerBegin, legacyMarkerBegin: inside = true
+            case markerEnd, legacyMarkerEnd: inside = false
+            default:
+                guard inside else { continue }
+                let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
+                if fields.count >= 2 { result.formUnion(fields.dropFirst().compactMap(normalizedDomain)) }
+            }
+        }
+        return result
+    }
+
     static func normalizedDomain(_ raw: String) -> String? {
         var domain = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         while domain.hasSuffix(".") { domain.removeLast() }

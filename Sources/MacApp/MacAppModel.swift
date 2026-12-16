@@ -27,7 +27,23 @@ final class MacAppModel: ObservableObject {
     @Published private(set) var enforcementHealth: FilterEnforcementSummary.Health = .notReporting
     /// The revision this process last published and when, for the short
     /// grace while the filter restarts to read it (never persisted).
-    private var lastPolicyPublish: (revision: UInt64, at: Date)?
+    /// When the first revision the filter has not reported yet was published,
+    /// so publishing again never extends the grace.
+    private var firstUnconfirmedPublishAt: Date?
+    /// Set while this app is older than the filter: it publishes nothing.
+    @Published private(set) var olderAppProblem: String?
+    /// Hall passes and peeks the filter has not confirmed; see `LocalPassConfirmation`.
+    @Published private(set) var unconfirmedPasses: [UnconfirmedLocalPass] = []
+    /// Temporary access the filter has not confirmed: group to revision.
+    @Published private(set) var openingPauses: [UUID: UInt64] = [:]
+    /// Says that a pass which never opened was given back.
+    @Published private(set) var givenBackNotice: String?
+    @Published private(set) var helperProblem: String?
+    private var isSettlingPasses = false
+    /// Sites being opened that macOS still sends to the block page, and for
+    /// which set of sites that was looked up. Nil: not looked up yet.
+    private var loopbackSites: (asked: Set<String>, found: Set<String>)?
+    private var isCheckingSites = false
     @Published private(set) var retreatUnlockPhases: [UUID: UnlockPhase] = [:]
     let enforcement = MacEnforcementController()
 
@@ -181,6 +197,9 @@ final class MacAppModel: ObservableObject {
         // time in the background; until it answers, commitments run long.
         ClockTamperGuard.shared.confirmWithNetworkTimeIfNeeded()
         enforcement.startExternalToggleMonitoring()
+        unconfirmedPasses = LocalPassConfirmation.load(from: MacLockLedger.shared)
+        peekPenaltyStore.unconfirmedIDs = Set(unconfirmedPasses.compactMap(\.penaltyID))
+        enforcement.onDirectDeliveryFinished = { [weak self] in self?.refreshEnforcementHealth() }
         retreatUnlockProcesses = loadRetreatUnlockProcesses()
         if let data = retreatUnlockDefaults.data(forKey: "lockdown.mac-rule-edits.v1") {
             ruleEditUnlocks = (try? JSONDecoder().decode([UUID: DesktopRuleEditUnlock].self, from: data)) ?? [:]
@@ -1441,6 +1460,10 @@ final class MacAppModel: ObservableObject {
             errorMessage = "The required passage changed. Reopen temporary access and type the new passage."
             return false
         }
+        if let refusal = grantRefusal() {
+            errorMessage = refusal
+            return false
+        }
         let previousPauses = MacTemporaryPauseStore.load(defaults: MacLockLedger.shared)
         let previousBackoff = MacLockLedger.shared.data(forKey: TemporaryAllowanceBackoff.defaultsKey)
         switch MacTemporaryPauseStore.grant(
@@ -1452,6 +1475,9 @@ final class MacAppModel: ObservableObject {
                 MacTemporaryPauseStore.save(previousPauses, defaults: MacLockLedger.shared)
                 MacLockLedger.shared.set(previousBackoff, forKey: TemporaryAllowanceBackoff.defaultsKey)
                 return false
+            }
+            if !enforcement.isBlockingDisabled, (allowance.opensAt ?? now) <= now, let revision = lastPublishedPolicy?.revision {
+                openingPauses[ruleID] = revision
             }
             BypassHistoryStore.record([BypassEvent(id: UUID(), groupID: ruleID, groupName: rule.name,
                 grantedAt: now, expiresAt: allowance.expiresAt, grantedMinutes: duration.minutes, source: .app, intent: intent,
@@ -1623,8 +1649,15 @@ final class MacAppModel: ObservableObject {
             published: published > 0 ? published : nil,
             status: filterStatus,
             now: now,
-            publishedAt: lastPolicyPublish?.revision == published ? lastPolicyPublish?.at : nil
+            publishedAt: firstUnconfirmedPublishAt
         )
+        if let reported = filterStatus?.revision, reported >= published { firstUnconfirmedPublishAt = nil }
+        noteOlderApp(filterStatus, now: now)
+        let helper = BlockPageHelperStatus.problem(BlockPageHelperStatus.current())
+        if helperProblem != helper { helperProblem = helper }
+        settleUnconfirmedPasses(filterStatus, now: now)
+        enforcement.recoverFilterLeftOff(heartbeatIsFresh: filterStatus.map {
+            abs(now.timeIntervalSince($0.updatedAt)) <= FilterEnforcementSummary.staleAfter } ?? false)
         // A kept previous (or newer) filter is shown as running only while its
         // own heartbeat says so.
         enforcement.observeFilterHeartbeat(filterStatus, now: now)
@@ -1856,7 +1889,10 @@ final class MacAppModel: ObservableObject {
             return
         }
         lockdownSessions.append(session)
-        if !publishDesktopPolicy() { lockdownSessions.removeAll { $0.id == session.id } }
+        if !publishDesktopPolicy() {
+            lockdownSessions.removeAll { $0.id == session.id }
+            if let olderAppProblem { errorMessage = "\(olderAppProblem) The lockdown was not started." }
+        }
         else { reconcileSharedLockdowns() }
     }
 
@@ -1992,6 +2028,12 @@ final class MacAppModel: ObservableObject {
         authorizedRuleIDs: Set<UUID> = [],
         isRetry: Bool = false
     ) -> Bool {
+        // The filter refuses every policy from an app older than itself, so
+        // publishing would only count up revisions nothing enforces.
+        if let problem = currentOlderAppProblem() {
+            if olderAppProblem != problem { olderAppProblem = problem }
+            return false
+        }
         let defaults = UserDefaults.standard
         // Never number a policy below what the filter already enforces. The
         // filter keeps its accepted policy across restarts and refuses an
@@ -2098,7 +2140,7 @@ final class MacAppModel: ObservableObject {
             // Do not suppress a retry after a transient file/keychain failure.
             // A policy counts as published only after its durable write succeeds.
             lastPublishedPolicy = policy
-            lastPolicyPublish = (revision, Date())
+            if firstUnconfirmedPublishAt == nil { firstUnconfirmedPublishAt = Date() }
             defaults.set(Int(min(revision, UInt64(Int.max))), forKey: desktopRevisionKey)
             notePolicyPublishSucceeded(revision: revision)
             DesktopDiagnosticTrace.record(
@@ -2125,7 +2167,7 @@ final class MacAppModel: ObservableObject {
     /// for most of the grace; look again shortly after a publish, and once
     /// just past the grace so a filter that never caught up reads as behind.
     private func scheduleCatchUpHealthChecks() {
-        for delay in [1.5, 4.0, FilterEnforcementSummary.catchUpGrace + 0.5] {
+        for delay in [0.3, 0.8, 1.5, 2.5, 4.0, FilterEnforcementSummary.catchUpGrace + 0.5] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 self?.refreshEnforcementHealth()
             }
@@ -2227,11 +2269,12 @@ extension MacAppModel {
     /// Records the use, publishes the pass to the filter and writes history.
     /// Undone if the policy cannot be published.
     @discardableResult
-    func startLocalPass(_ pass: LocalPass, bonusCostMinutes: Int? = nil) -> Bool {
-        if let problem = localPassStorageProblem {
+    func startLocalPass(_ pass: LocalPass, bonusCostMinutes: Int? = nil, penaltyID: UUID? = nil) -> Bool {
+        if let problem = localPassStorageProblem ?? grantRefusal() {
             errorMessage = problem
             return false
         }
+        givenBackNotice = nil
         let ledger = localPassLedger(pass.kind)
         let previous = ledger.snapshot()
         ledger.start(pass)
@@ -2239,9 +2282,12 @@ extension MacAppModel {
             ledger.restore(previous)
             return false
         }
-        let names = Dictionary(rules.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-        BypassHistoryStore.record(BypassEvent.hallPass(pass, names: names, bonusCostMinutes: bonusCostMinutes),
-                                  defaults: .standard, at: Date())
+        // History waits until the filter confirms it opened, or it cannot be
+        // given back any more. The record survives quitting the app.
+        saveUnconfirmedPasses(unconfirmedPasses + [UnconfirmedLocalPass(
+            pass: pass, revision: lastPublishedPolicy?.revision ?? 0, publishedAt: Date(),
+            penaltyID: penaltyID, bonusCostMinutes: bonusCostMinutes)])
+        loopbackSites = nil
         DesktopDiagnosticTrace.record(component: "policy", event: pass.kind == .peek ? "peek_started" : "hall_pass_started",
                                       fields: ["group_count": pass.ruleIDs.count,
                                                "minutes": Int(pass.boundedEnd.timeIntervalSince(pass.startedAt) / 60)])
@@ -2286,13 +2332,155 @@ extension MacAppModel {
     @discardableResult
     func startBonusPeek(_ pass: LocalPass, penalty: PeekPenalty) -> Bool {
         let now = CloudTrustedTime.now()
+        peekPenaltyStore.unconfirmedIDs.insert(penalty.id)
         peekPenaltyStore.record(penalty, at: now, publish: false)
-        guard startLocalPass(pass, bonusCostMinutes: penalty.minutes) else {
+        guard startLocalPass(pass, bonusCostMinutes: penalty.minutes, penaltyID: penalty.id) else {
+            peekPenaltyStore.unconfirmedIDs.remove(penalty.id)
             peekPenaltyStore.withdraw(penalty.id, at: now)
             return false
         }
-        peekPenaltyStore.reconcile(at: now)
         return true
+    }
+
+    // MARK: Confirmation by the filter
+
+    private func currentOlderAppProblem() -> String? {
+        DesktopGrantDeliveryGate.olderAppNotice(
+            hold: enforcement.filterHandoffHold, status: FilterStatusStore.read(), ownBuild: ownBuild, now: Date())
+    }
+
+    private var ownBuild: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
+    }
+
+    private func noteOlderApp(_ status: FilterEnforcementStatus?, now: Date) {
+        let problem = DesktopGrantDeliveryGate.olderAppNotice(
+            hold: enforcement.filterHandoffHold, status: status, ownBuild: ownBuild, now: now)
+        guard problem != olderAppProblem else { return }
+        let ended = olderAppProblem != nil && problem == nil
+        olderAppProblem = problem
+        // What changed meanwhile was saved but not published.
+        if ended { DispatchQueue.main.async { [weak self] in _ = self?.publishDesktopPolicy() } }
+    }
+
+    /// Why nothing can be opened right now, or nil. Checked before a peek,
+    /// pass or allowance is used.
+    private func grantRefusal() -> String? {
+        guard !enforcement.isBlockingDisabled else { return nil }
+        if let off = enforcement.blockingOffNotice { return "\(off) Nothing was used." }
+        return DesktopGrantDeliveryGate.refusal(
+            hold: enforcement.filterHandoffHold, status: FilterStatusStore.read(), health: enforcementHealth,
+            isAwaitingApproval: enforcement.status == .awaitingApproval, ownBuild: ownBuild, now: Date())
+    }
+
+    /// Whether `id` was used but its sites are not known to load yet.
+    func isOpening(_ id: UUID) -> Bool { unconfirmedPasses.contains { $0.pass.id == id } }
+
+    private func saveUnconfirmedPasses(_ records: [UnconfirmedLocalPass]) {
+        unconfirmedPasses = records
+        LocalPassConfirmation.save(records, to: MacLockLedger.shared)
+    }
+
+    private func settleUnconfirmedPasses(_ status: FilterEnforcementStatus?, now: Date) {
+        guard !isSettlingPasses, !unconfirmedPasses.isEmpty || !openingPauses.isEmpty else { return }
+        isSettlingPasses = true
+        defer { isSettlingPasses = false }
+        let ids = unconfirmedPasses.reduce(into: Set(openingPauses.keys)) { $0.formUnion($1.pass.ruleIDs) }
+        func sites(_ ids: Set<UUID>) -> Set<String> {
+            LocalPassConfirmation.openedSites(ids, in: lastPublishedPolicy, stillBlocked: status?.blockedDomains ?? [])
+        }
+        let isCurrent = status.map { $0.revision >= (unconfirmedPasses.map(\.revision) + openingPauses.values).min() ?? 0 } ?? false
+        if isCurrent { checkSites(sites(ids)) }
+        func resolves(_ ids: Set<UUID>) -> Bool {
+            let wanted = sites(ids)
+            guard !wanted.isEmpty else { return true }
+            guard let loopbackSites, wanted.isSubset(of: loopbackSites.asked) else { return false }
+            return wanted.isDisjoint(with: loopbackSites.found)
+        }
+        let isRootOwned = FilterStatusStore.isRootOwned()
+        var waiting: [UnconfirmedLocalPass] = []
+        var opened: [UnconfirmedLocalPass] = []
+        var givenBack: [UnconfirmedLocalPass] = []
+        for record in unconfirmedPasses {
+            switch LocalPassConfirmation.outcome(
+                for: record, status: status, statusIsRootOwned: isRootOwned,
+                deliveryInFlight: enforcement.isDeliveryInFlight,
+                sitesResolve: resolves(Set(record.pass.ruleIDs)), now: now) {
+            case .waiting, .applying: waiting.append(record)
+            case .opened, .keepUse: opened.append(record)
+            case .giveBack: givenBack.append(record)
+            }
+        }
+        let trusted = CloudTrustedTime.now()
+        let names = Dictionary(rules.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        if !opened.isEmpty || !givenBack.isEmpty {
+            for record in opened {
+                if let id = record.penaltyID { peekPenaltyStore.unconfirmedIDs.remove(id) }
+                BypassHistoryStore.record(
+                    BypassEvent.hallPass(record.pass, names: names, bonusCostMinutes: record.bonusCostMinutes),
+                    defaults: .standard, at: now)
+                DesktopDiagnosticTrace.record(component: "policy", event: "local_pass_settled", fields: [
+                    "revision": record.revision, "waited_ms": Int(now.timeIntervalSince(record.publishedAt) * 1_000)])
+            }
+            for record in givenBack {
+                localPassLedger(record.pass.kind).giveBack(record.pass)
+                if let id = record.penaltyID {
+                    peekPenaltyStore.withdraw(id, at: trusted)
+                    peekPenaltyStore.unconfirmedIDs.remove(id)
+                }
+                DesktopDiagnosticTrace.record(component: "policy", event: "local_pass_given_back", fields: [
+                    "revision": record.revision, "filter_revision": status?.revision ?? 0])
+            }
+            saveUnconfirmedPasses(waiting)
+            if opened.contains(where: { $0.penaltyID != nil }) { peekPenaltyStore.reconcile(at: trusted) }
+            if let record = givenBack.last {
+                let what = record.pass.bonus ? "bonus peek and its cost" : record.pass.kind == .peek ? "peek" : "hall pass"
+                let groups = HallPass.joinedNames(record.pass.ruleIDs.compactMap { names[$0] })
+                givenBackNotice = "The web filter never opened \(groups.isEmpty ? "it" : groups), so your \(what) was given back."
+                let shown = givenBackNotice
+                DispatchQueue.main.asyncAfter(deadline: .now() + 600) { [weak self] in
+                    if self?.givenBackNotice == shown { self?.givenBackNotice = nil }
+                }
+                publishDesktopPolicy()
+            }
+        }
+        // Temporary access: shown as opening until the same checks pass.
+        let applied = status?.macFilterSettings?.appliedPolicyRevision ?? status?.revision ?? 0
+        let stillOpening = openingPauses.filter { id, revision in
+            temporaryPause(for: id) != nil && !(applied >= revision && resolves([id]))
+        }
+        if stillOpening != openingPauses { openingPauses = stillOpening }
+    }
+
+    /// Looks the opened sites up like a browser does. A site that still leads
+    /// to this Mac shows the block page, whatever the filter says.
+    private func checkSites(_ sites: Set<String>) {
+        guard !sites.isEmpty, !isCheckingSites else { return }
+        isCheckingSites = true
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let found = SystemNameLookup.loopbackNames(in: sites, waitingUpTo: 2)
+            await self?.noteSiteCheck(sites, found: found)
+        }
+    }
+
+    private func noteSiteCheck(_ asked: Set<String>, found: Set<String>) {
+        isCheckingSites = false
+        let previous = loopbackSites
+        loopbackSites = (asked, found)
+        if found.isEmpty {
+            if previous?.asked != asked || previous?.found.isEmpty == false { refreshEnforcementHealth() }
+        } else {
+            // Follow closely while the resolver catches up.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.refreshEnforcementHealth() }
+        }
+    }
+
+    /// Sites that should be open but that macOS still sends to the block
+    /// page, once that has lasted.
+    var unreachableSitesNotice: String? {
+        let started = unconfirmedPasses.map(\.publishedAt).min()
+        guard let found = loopbackSites?.found, !found.isEmpty, let started, Date().timeIntervalSince(started) > 20 else { return nil }
+        return "The web filter opened \(found.sorted().prefix(3).joined(separator: ", ")), but macOS still sends it to the block page. Restart this Mac if it doesn't load soon."
     }
 
     /// Changes the synced hall-pass or peek setting.

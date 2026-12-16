@@ -211,7 +211,9 @@ Until the key is set:
      `TOOPRICEYY/Executive_Dysfunction` with the zip **first**, then replaces
      `appcast-mac.xml` on `update-feed`.
 4. If the release changed `BlockPageServer`, also tell yourself in the release
-   notes to run `sudo /bin/bash Scripts/update-block-page-helper.sh`. Sparkle
+   notes to run `sudo /bin/bash
+   /Applications/Holdfast.app/Contents/Resources/update-block-page-helper.sh`
+   (the same script ships in the app from build 129). Sparkle
    replaces the app bundle only. The root-owned LaunchDaemon copy of the helper
    is not touched, so it keeps running the old build until you update it.
 
@@ -545,7 +547,9 @@ an older signed copy can be installed manually. Since build 123:
    control, but they are real.
 4. **The block page helper is not updated by Sparkle.** It keeps running the old
    build until `update-block-page-helper.sh` is run. That never weakens
-   enforcement, but versions can drift apart.
+   enforcement, but versions can drift apart. From build 129 the helper writes
+   `block-page-status.json`; when a helper is installed without one, the app
+   says that it is outdated and shows the command.
 5. **Hosting.** If `Executive_Dysfunction` is made private or deleted, or its
    `update-feed` release is deleted, updates silently stop. Locks are
    unaffected. Anyone with write access to that repository can replace the

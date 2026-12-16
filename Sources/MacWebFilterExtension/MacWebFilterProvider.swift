@@ -60,6 +60,14 @@ final class MacWebFilterProvider: NEFilterDataProvider, @unchecked Sendable {
     private var correlatedBlockedAddresses: Set<String> = []
     private var correlatedBlockedRevision: UInt64 = 0
     private var lastAddressResolutionAt = Date.distantPast
+    private let domainResolver = FilterDomainResolver()
+    private let directDeliveryQueue = DispatchQueue(
+        label: "com.GabrielPrice.ExecutiveDysfunction.filter-direct-delivery",
+        qos: .userInitiated
+    )
+    // Confined to `settingsQueue`.
+    private var nextSettingsCheckAt = Date.distantPast
+    private var pauseDocumentStamp: Date?
     /// Validated off the verdict path and consumed from callbacks without disk
     /// I/O. Revision binding makes a newly accepted policy fail closed before
     /// the next refresh reads the pause document.
@@ -139,6 +147,10 @@ final class MacWebFilterProvider: NEFilterDataProvider, @unchecked Sendable {
         completionHandler(nil)
         startStatusPublisher(initialRevision: policy.revision)
         startSettingsRefreshTimer()
+        PolicyDeliveryListener.shared.setHandler { [weak self] envelope, reply in
+            guard let self else { return reply(.init(refusal: .filterStopped)) }
+            self.directDeliveryQueue.async { reply(self.receiveDirectPolicy(envelope)) }
+        }
         settingsQueue.async { [weak self] in
             guard let self, self.settingsOperationIsCurrent(operationToken) else { return }
             self.applyInterceptionPlan(
@@ -169,6 +181,7 @@ final class MacWebFilterProvider: NEFilterDataProvider, @unchecked Sendable {
             )
             return
         }
+        PolicyDeliveryListener.shared.setHandler(nil)
         stopGeneration &+= 1
         let stopGeneration = stopGeneration
         activeStopGeneration = stopGeneration
@@ -588,6 +601,10 @@ final class MacWebFilterProvider: NEFilterDataProvider, @unchecked Sendable {
             ? temporaryPauseExpirations.filter { $0.value > date } : [:]
         status.browserBypassEvents = browserBypassEvents
         settingsLock.unlock()
+        if let rejection = policyLoader.currentRejection {
+            status.rejectedRevision = rejection.revision
+            status.rejectionReason = rejection.reason
+        }
         status.tamperEvents = Array(TamperJournal.shared.events().suffix(100))
         status.temporaryAllowanceExpirations = (status.temporaryAllowanceExpirations ?? [:]).merging(browserAllowances, uniquingKeysWith: max)
         status.macFilterSettings = MacFilterSettingsStatus(
@@ -615,53 +632,107 @@ final class MacWebFilterProvider: NEFilterDataProvider, @unchecked Sendable {
         return status
     }
 
-    /// Schedules can cross a boundary without restarting the provider. Refresh
-    /// the system rule plan on the same five-second cadence as the status
-    /// heartbeat so a rule begins and ends promptly without funneling ordinary
-    /// traffic back through `handleNewFlow`.
+    /// Schedules can cross a boundary without restarting the provider. The
+    /// timer looks once a second, but refreshes the rule plan only when one is
+    /// due: at the next pass, pause, Retreat or schedule boundary, when the
+    /// block page recorded a pause, when late lookups arrived, and every five
+    /// seconds regardless. So a rule begins and ends within about a second
+    /// without funneling ordinary traffic back through `handleNewFlow`.
     private func startSettingsRefreshTimer() {
         settingsQueue.async { [weak self] in
             guard let self else { return }
             settingsTimer?.cancel()
+            nextSettingsCheckAt = Date().addingTimeInterval(5)
             let timer = DispatchSource.makeTimerSource(queue: settingsQueue)
-            timer.schedule(deadline: .now() + 5, repeating: 5, leeway: .seconds(1))
-            timer.setEventHandler { [weak self] in
-                guard let self else { return }
-                let now = Date()
-                let policy = self.refreshTemporaryPauses(
-                    for: self.loadBasePolicy(at: now),
-                    at: now
-                )
-                let plan = MacFilterInterceptionPlan.make(for: policy, at: now)
-                self.settingsLock.lock()
-                let needsUpdate = plan != self.appliedInterceptionPlan
-                    || policy.revision != self.appliedPolicyRevision
-                    || !self.appliedEnforcementReady
-                let needsAddressRefresh = plan.mode == .domainRules
-                    && now.timeIntervalSince(self.lastAddressResolutionAt) >= 30
-                let operationToken = (needsUpdate || needsAddressRefresh)
-                    ? self.settingsLifecycle.beginOperation()
-                    : nil
-                let shouldPublishPending = operationToken != nil
-                    && needsUpdate
-                    && self.appliedEnforcementReady
-                if shouldPublishPending {
-                    self.appliedEnforcementReady = false
-                }
-                self.settingsLock.unlock()
-                guard let operationToken else { return }
-                if shouldPublishPending {
-                    self.statusPublisher.publishNow(reason: "settings-target-pending")
-                }
-                self.applyInterceptionPlan(
-                    for: policy,
-                    at: now,
-                    operationToken: operationToken
-                ) { _ in }
-            }
+            timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(200))
+            timer.setEventHandler { [weak self] in self?.settingsTick() }
             settingsTimer = timer
             timer.resume()
         }
+    }
+
+    private func settingsTick() {
+        let now = Date()
+        let stamp = temporaryPauseStore.modificationDate()
+        let hasLateAddresses = domainResolver.takeLateArrivals()
+        // A wall clock moved back must not postpone the next check.
+        guard now >= nextSettingsCheckAt || nextSettingsCheckAt.timeIntervalSince(now) > 6
+                || stamp != pauseDocumentStamp || hasLateAddresses else { return }
+        pauseDocumentStamp = stamp
+        refreshSettingsIfNeeded(at: now, addressesChanged: hasLateAddresses)
+    }
+
+    /// Brings the installed rules in line with the policy in force. Runs on
+    /// `settingsQueue`. Does nothing while another change is being installed;
+    /// that one compares against the newest policy when it finishes.
+    private func refreshSettingsIfNeeded(at now: Date, addressesChanged: Bool = false) {
+        let policy = refreshTemporaryPauses(for: loadBasePolicy(at: now), at: now)
+        nextSettingsCheckAt = min(now.addingTimeInterval(5), policy.nextEnforcementBoundary(after: now))
+        let plan = MacFilterInterceptionPlan.make(for: policy, at: now)
+        settingsLock.lock()
+        nextSettingsCheckAt = temporaryPauseExpirations.values.filter { $0 > now }.reduce(nextSettingsCheckAt, min)
+        let needsUpdate = plan != appliedInterceptionPlan
+            || policy.revision != appliedPolicyRevision
+            || !appliedEnforcementReady
+        let needsAddressRefresh = plan.mode == .domainRules
+            && (addressesChanged || now.timeIntervalSince(lastAddressResolutionAt) >= 30)
+        let operationToken = (needsUpdate || needsAddressRefresh)
+            ? settingsLifecycle.beginOperation()
+            : nil
+        let shouldPublishPending = operationToken != nil
+            && needsUpdate
+            && appliedEnforcementReady
+        if shouldPublishPending {
+            appliedEnforcementReady = false
+        }
+        settingsLock.unlock()
+        guard let operationToken else { return }
+        if shouldPublishPending {
+            statusPublisher.publishNow(reason: "settings-target-pending")
+        }
+        applyInterceptionPlan(for: policy, at: now, operationToken: operationToken) { _ in }
+    }
+
+    /// Takes one signed policy from the app and answers once its rules are
+    /// installed. Runs on `directDeliveryQueue`, never on a flow callback.
+    private func receiveDirectPolicy(_ envelope: Data) -> DesktopPolicyDirectDelivery.Reply {
+        func isRunning() -> Bool {
+            settingsLock.lock(); defer { settingsLock.unlock() }
+            return settingsLifecycle.isRunning && activeStopGeneration == nil
+        }
+        guard isRunning() else { return .init(refusal: .filterStopped) }
+        let publicKey = DesktopPolicyConfigurationTransport.directDeliveryPublicKey(
+            from: filterConfiguration.vendorConfiguration
+        )
+        let policy: DesktopEnforcementPolicy
+        switch DesktopPolicyDirectDelivery.open(envelope, publicKey: publicKey) {
+        case let .success(opened): policy = opened
+        case let .failure(failure):
+            logger.error("policy_direct_refused reason=\(failure.refusal.rawValue, privacy: .public)")
+            return .init(refusal: failure.refusal)
+        }
+        if let refusal = policyLoader.acceptDirect(policy) {
+            logger.error(
+                "policy_direct_refused revision=\(policy.revision, privacy: .public) reason=\(refusal.rawValue, privacy: .public)"
+            )
+            statusPublisher.publishNow(reason: "policy-refused")
+            return .init(refusal: refusal)
+        }
+        let deadline = Date().addingTimeInterval(3)
+        var attempt = 0
+        while Date() < deadline, isRunning() {
+            // Again now and then: an earlier change may have been installing.
+            if attempt % 10 == 0 {
+                settingsQueue.async { [weak self] in self?.refreshSettingsIfNeeded(at: Date()) }
+            }
+            attempt += 1
+            settingsLock.lock()
+            let applied = appliedEnforcementReady ? appliedPolicyRevision : nil
+            settingsLock.unlock()
+            if let applied, applied >= policy.revision { return .init(appliedRevision: applied) }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        return .init(refusal: isRunning() ? .notApplied : .filterStopped)
     }
 
     private func applyInterceptionPlan(
@@ -1163,6 +1234,7 @@ final class MacWebFilterProvider: NEFilterDataProvider, @unchecked Sendable {
             logger.notice(
                 "prepared_retry_guards_accepted revision=\(policyRevision, privacy: .public) domains=\(plan.retryGuardResolutionDomainSuffixes.count, privacy: .public) required_domains=\(plan.retryGuardRequiredDomainSuffixes.count, privacy: .public) addresses=\(accepted.retryGuards.addresses.count, privacy: .public) expires_in_ms=\(expiresInMilliseconds, privacy: .public) action=apply-without-provider-dns"
             )
+            domainResolver.remember(accepted.resolution)
             return accepted.resolution
 
         case let .rejected(reason):
@@ -1174,74 +1246,25 @@ final class MacWebFilterProvider: NEFilterDataProvider, @unchecked Sendable {
     }
 
     /// Resolves only the configured blocked suffixes, off the flow-verdict
-    /// path, before their DNS rules are installed. These addresses create
-    /// selective provider rules for Chrome/curl retries that reuse an IP and
-    /// present no hostname to Network Extension.
+    /// path. These addresses create selective provider rules for Chrome/curl
+    /// retries that reuse an IP and present no hostname to Network Extension.
+    ///
+    /// Named blocking and web-port inspection never wait for them for long: a
+    /// changed plan is installed with the addresses known by then, and later
+    /// answers are added by the next settings tick. Addresses learned earlier
+    /// are kept, so one partial answer cannot drop a site's guards, and
+    /// blocking that returns after a peek has them at once.
     private func resolvedDomainAddresses(
         for plan: MacFilterInterceptionPlan
     ) -> MacFilterDomainAddressResolution {
         guard plan.mode == .domainRules, plan.maximumCorrelatedAddresses > 0 else {
             return MacFilterDomainAddressResolution()
         }
-        var resolution = MacFilterDomainAddressResolution()
-        for domain in plan.retryGuardResolutionDomainSuffixes {
-            var domainAddresses = Set<String>()
-            var hints = addrinfo(
-                ai_flags: AI_ADDRCONFIG,
-                ai_family: AF_UNSPEC,
-                ai_socktype: SOCK_STREAM,
-                ai_protocol: IPPROTO_TCP,
-                ai_addrlen: 0,
-                ai_canonname: nil,
-                ai_addr: nil,
-                ai_next: nil
-            )
-            var result: UnsafeMutablePointer<addrinfo>?
-            guard getaddrinfo(domain, nil, &hints, &result) == 0, let result else { continue }
-            defer { freeaddrinfo(result) }
-            var cursor: UnsafeMutablePointer<addrinfo>? = result
-            while let item = cursor {
-                var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                if getnameinfo(
-                    item.pointee.ai_addr,
-                    item.pointee.ai_addrlen,
-                    &buffer,
-                    socklen_t(buffer.count),
-                    nil,
-                    0,
-                    NI_NUMERICHOST
-                ) == 0 {
-                    let address = String(
-                        decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
-                        as: UTF8.self
-                    ).lowercased()
-                    if MacFilterInterceptionPlan.shouldCorrelateResolvedAddress(address) {
-                        domainAddresses.insert(address)
-                    }
-                }
-                cursor = item.pointee.ai_next
-            }
-            resolution.record(domainAddresses, forDomainSuffix: domain)
-        }
-
-        // Once system hostname drops are active, any subset of the refresh can
-        // be refused. Merge at domain granularity so one successful helper lookup
-        // cannot erase a still-cached endpoint for an explicit blocked site.
         settingsLock.lock()
-        let previous = appliedInterceptionPlan == plan
-            ? correlatedDomainResolution
-            : MacFilterDomainAddressResolution()
+        let isFirstPlan = appliedInterceptionPlan == nil
         settingsLock.unlock()
-        let merged = resolution.merging(previous)
-        let freshAddressCount = resolution.retryGuards(for: plan).addresses.count
-        let mergedRetryGuards = merged.retryGuards(for: plan)
-        if mergedRetryGuards.addresses.count == plan.maximumCorrelatedAddresses,
-           mergedRetryGuards.addresses.count > freshAddressCount {
-            logger.notice(
-                "correlated_address_rules_at_capacity fresh=\(freshAddressCount, privacy: .public) installed=\(mergedRetryGuards.addresses.count, privacy: .public) maximum_rules=\(MacFilterInterceptionPlan.maximumSystemRules, privacy: .public)"
-            )
-        }
-        return merged
+        let isCovered = domainResolver.known(for: plan).retryGuards(for: plan).hasCompleteRequiredCoverage
+        return domainResolver.resolve(plan, waitingUpTo: isFirstPlan ? 5 : isCovered ? 0 : 0.75)
     }
 
     private func matchesResolvedBlockedEndpoint(

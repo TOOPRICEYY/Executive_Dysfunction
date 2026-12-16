@@ -97,6 +97,32 @@ Remove:
 
     sudo Scripts/setup-block-page.sh --uninstall
 
+## Keeping macOS's name lookups in step
+
+Changing `/etc/hosts` is not enough: on a real Mac, sites kept answering
+127.0.0.1 for ten minutes after their entries were gone. `dscacheutil
+-flushcache` and a HUP to mDNSResponder did not help; restarting mDNSResponder
+did. Why the HUP is not enough is not known.
+
+After a write that changed its entries, the helper (and nothing else)
+(`HostsDNSReconciler`):
+
+1. flushes the cache and sends the HUP;
+2. asks the system resolver about the changed names;
+3. if one still answers wrongly after 2 seconds, restarts mDNSResponder, which
+   launchd starts again. That interrupts DNS for a moment, so it happens at most
+   once per change and once in 30 seconds, and never without a change;
+4. if the answer stays wrong for 10 seconds, stops and reports it in
+   `block-page-status.json`, which the app shows.
+
+Browsers also keep their own short-lived DNS caches, which this cannot clear.
+
+## The TLS key
+
+From macOS 15 the helper keeps its key in memory only. Before, the key went into
+the default keychain, which a daemon cannot unlock, so handshakes could fail
+with error -25308 and no block page appeared. On macOS 14 it still does.
+
 ## Server
 
 `Sources/BlockPageServer` is a small tool, built as its own target and copied

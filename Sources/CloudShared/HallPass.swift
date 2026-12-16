@@ -842,6 +842,21 @@ struct LocalPassLedger {
         }
     }
 
+    /// Undoes `start` for a pass that never opened: it stops running and the
+    /// use it recorded comes back. Only for a proven failure to open.
+    func giveBack(_ pass: LocalPass) {
+        remove(id: pass.id)
+        guard !pass.bonus else { return }
+        if kind == .peek {
+            let used = PeekUse(startedAt: pass.startedAt, ruleIDs: pass.ruleIDs)
+            storage.set(try? JSONEncoder().encode(peekUses().filter { $0 != used }), forKey: usesKey)
+        } else {
+            var all = uses()
+            if let index = all.firstIndex(of: pass.startedAt) { all.remove(at: index) }
+            storage.set(try? JSONEncoder().encode(all), forKey: usesKey)
+        }
+    }
+
     /// Ends the running one with `id` (nil: every one) now. The use stays
     /// recorded: no refund.
     @discardableResult

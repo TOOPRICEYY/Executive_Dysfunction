@@ -8,6 +8,10 @@ enum DesktopEnforcementConstants {
     // Keep this prefix aligned with DEVELOPMENT_TEAM in project.yml. It is
     // intentionally explicit because Keychain APIs don't expand build-setting
     // syntax at runtime.
+    static let teamIdentifier = "7GXNZJMGPD"
+    static let containingAppIdentifier = "com.GabrielPrice.ExecutiveDysfunction"
+    /// `NEMachServiceName` in the filter's Info.plist.
+    static let filterMachServiceName = "group.com.GabrielPrice.ExecutiveDysfunction.WebFilter"
     static let keychainAccessGroup = "7GXNZJMGPD.com.GabrielPrice.ExecutiveDysfunction.shared"
     static let policyFileName = "desktop-enforcement-policy.json"
     static let keychainService = "com.GabrielPrice.ExecutiveDysfunction.desktop-policy"
@@ -824,10 +828,12 @@ enum DesktopPolicyConfigurationTransport {
     private static let policyDataKey = "desktopPolicyData"
     private static let policyRevisionKey = "desktopPolicyRevision"
     private static let preparedRetryGuardsDataKey = "preparedRetryGuardsData"
+    private static let directDeliveryKeyKey = "directDeliveryPublicKey"
 
     static func vendorConfiguration(
         for policy: DesktopEnforcementPolicy,
-        preparedRetryGuards: MacFilterPreparedRetryGuardSnapshot? = nil
+        preparedRetryGuards: MacFilterPreparedRetryGuardSnapshot? = nil,
+        directDeliveryPublicKey: Data? = nil
     ) throws -> [String: Any] {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .millisecondsSince1970
@@ -839,7 +845,15 @@ enum DesktopPolicyConfigurationTransport {
         if let preparedRetryGuards {
             configuration[preparedRetryGuardsDataKey] = try encoder.encode(preparedRetryGuards)
         }
+        if let directDeliveryPublicKey {
+            configuration[directDeliveryKeyKey] = directDeliveryPublicKey
+        }
         return configuration
+    }
+
+    /// Verifies policies sent directly (`DesktopPolicyDirectDelivery`).
+    static func directDeliveryPublicKey(from vendorConfiguration: [String: Any]?) -> Data? {
+        vendorConfiguration?[directDeliveryKeyKey] as? Data
     }
 
     static func policy(from vendorConfiguration: [String: Any]?) -> DesktopEnforcementPolicy? {
@@ -1363,6 +1377,7 @@ enum DesktopProviderPolicySelection {
         case providerBaseline = "provider-baseline"
         case providerConfiguration = "provider-configuration"
         case sharedFile = "shared-file"
+        case directDelivery = "direct-delivery"
     }
 
     enum ConfigurationOutcome: Equatable {
@@ -1533,6 +1548,69 @@ final class ResilientDesktopPolicyLoader: @unchecked Sendable {
     private var lastSharedDiagnostic: String?
 
     private var source: DesktopProviderPolicySelection.Source = .none
+    private var lastRejection: PolicyRejection?
+
+    /// The newest policy this filter refused, for its status.
+    struct PolicyRejection: Equatable { var revision: UInt64; var reason: String }
+
+    var currentRejection: PolicyRejection? {
+        lock.lock(); defer { lock.unlock() }
+        return lastRejection.flatMap { $0.revision > cached.revision ? $0 : nil }
+    }
+
+    private func noteRejectionLocked(
+        _ outcome: DesktopProviderPolicySelection.ConfigurationOutcome,
+        revision: UInt64
+    ) {
+        switch outcome {
+        case .olderPublisherRejected:
+            lastRejection = PolicyRejection(revision: revision, reason: "older-publisher")
+        case .malformed:
+            lastRejection = PolicyRejection(revision: revision, reason: "malformed")
+        case .accepted, .absent, .missingRevision, .rollbackRejected:
+            break
+        }
+    }
+
+    /// Takes a policy sent straight to the running filter, after its signature
+    /// has been checked. Same rules as the saved configuration. It is written
+    /// to the filter's own store first and enforced only if that worked, so a
+    /// restart can never bring back an older policy. Never call this from a
+    /// flow callback. Returns nil on success.
+    func acceptDirect(
+        _ proposed: DesktopEnforcementPolicy,
+        now: Date = Date()
+    ) -> DesktopPolicyDirectDelivery.Refusal? {
+        lock.lock()
+        let base = cached
+        if !DesktopPublisherBuildFloor.accepts(proposed: proposed.publisherBuild, floor: base.publisherBuild) {
+            lastRejection = PolicyRejection(revision: proposed.revision, reason: "older-publisher")
+            lock.unlock()
+            return .olderPublisher
+        }
+        lock.unlock()
+        if proposed.revision == base.revision { return nil }
+        guard proposed.revision > base.revision else { return .olderRevision }
+        let merged = proposed
+            .carryingForwardSessions(from: base, at: now)
+            .carryingForwardRetreatRulesUnderClockTamper(from: base, at: now)
+            .boundingPauses(from: base, at: now)
+        // On the same queue as every other baseline write, so they stay in order.
+        guard refreshQueue.sync(execute: { (try? acceptedStore.save(merged)) != nil }) else { return .notPersisted }
+        lock.lock()
+        guard cached.revision < merged.revision else {
+            // A saved configuration won the race; put its policy back on disk.
+            let winner = cached
+            lock.unlock()
+            persist(winner)
+            return winner.revision == proposed.revision ? nil : .olderRevision
+        }
+        cached = merged
+        source = .directDelivery
+        lock.unlock()
+        logger.notice("policy_direct outcome=accepted revision=\(merged.revision, privacy: .public)")
+        return nil
+    }
 
     init(acceptedStore: AcceptedPolicyPersisting = LayeredAcceptedPolicyStore.providerDefault()) {
         self.acceptedStore = acceptedStore
@@ -1649,9 +1727,16 @@ final class ResilientDesktopPolicyLoader: @unchecked Sendable {
                 cached = merged
                 source = .providerConfiguration
                 persist(merged)
-            case .absent, .missingRevision, .malformed, .rollbackRejected:
+            case .rollbackRejected:
+                // The accepted revision only rises, so this can never be
+                // accepted later. Usual after a direct delivery, which leaves
+                // the saved configuration behind; latched so it is not decoded
+                // again on every flow.
+                ingestedVendorRevision = proposedRevision
+            case .absent, .missingRevision, .malformed:
                 break
             }
+            noteRejectionLocked(outcome, revision: proposedRevision)
             if let diagnostic = Self.diagnosticOutcome(outcome) {
                 logVendorTransitionLocked(
                     diagnostic,

@@ -177,6 +177,11 @@ final class BlockPageTemporaryPauseStore: @unchecked Sendable {
         self.requiresRootOwnership = requiresRootOwnership
     }
 
+    /// Changes whenever a pause is written; nil without a file.
+    func modificationDate() -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.modificationDate] as? Date
+    }
+
     func activePauses(at now: Date = Date()) throws -> [BlockPageTemporaryPause] {
         lock.lock()
         defer { lock.unlock() }

@@ -197,6 +197,7 @@ export function groupPeekState(
   const running = activePeeks.find(
     (a) => a.groupID === g.id && Date.parse(a.endsAt) > now.getTime(),
   );
+  if (running?.opening) return { kind: "running", text: "Opening…" };
   if (running) {
     const left = peekMinutesLeft(running.endsAt, now);
     return {
@@ -249,7 +250,8 @@ export function runningPeeks(peek: Peek, now = new Date()): ActivePeek[] {
 }
 /**
  * The running peeks' banner: "Peek · Social · 6 min left" for one,
- * "Peeks · Social 6 min, News 3 min" for several.
+ * "Peeks · Social 6 min, News 3 min" for several. One the host has not seen
+ * open yet reads "Opening Social…", never a countdown.
  */
 export function activePeekText(
   peek: Peek,
@@ -261,6 +263,7 @@ export function activePeekText(
   const name = (id: string) =>
     groups.find((g) => g.id === id)?.name ?? "A group";
   if (running.length === 1) {
+    if (running[0].opening) return `Opening ${name(running[0].groupID)}…`;
     const left = peekMinutesLeft(running[0].endsAt, now);
     return `${running[0].bonus ? "Bonus peek" : "Peek"} · ${name(running[0].groupID)} · ${left ? `${left} min left` : "ending now"}`;
   }
@@ -269,7 +272,9 @@ export function activePeekText(
     .reverse()
     .map(
       (a) =>
-        `${name(a.groupID)} ${peekMinutesLeft(a.endsAt, now)} min${a.bonus ? " (bonus)" : ""}`,
+        a.opening
+          ? `${name(a.groupID)} opening…`
+          : `${name(a.groupID)} ${peekMinutesLeft(a.endsAt, now)} min${a.bonus ? " (bonus)" : ""}`,
     );
   return `Peeks · ${parts.join(", ")}`;
 }
@@ -277,6 +282,7 @@ export function activePeekText(
 export function activePeekEndText(peek: Peek, now = new Date()): string | null {
   const running = runningPeeks(peek, now);
   if (!running.length) return null;
+  if (running.every((a) => a.opening)) return "Not open yet on this device.";
   const last = running[running.length - 1];
   return running.length === 1
     ? `Ends on its own ${moment(last.endsAt, now, true)}. Other devices keep blocking.`

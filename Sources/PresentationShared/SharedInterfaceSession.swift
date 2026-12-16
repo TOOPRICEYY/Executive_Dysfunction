@@ -386,14 +386,20 @@ final class SharedInterfaceSession: ObservableObject {
         let controller = model.enforcement
         // A publish that keeps failing is a problem to show, but it does not
         // enter the action gate's `filterUnhealthy`, so it unlocks nothing.
-        let publishProblem = controller.isBlockingDisabled ? nil : model.policyPublishProblem
+        // Nor do a filter left off, an app older than the filter, an
+        // unfinished update or a site macOS still sends to the block page.
+        let deliveryProblem = controller.isBlockingDisabled ? nil
+            : controller.blockingOffNotice ?? model.olderAppProblem ?? controller.filterHandoffNotice
+                ?? model.policyPublishProblem ?? model.unreachableSitesNotice
+        let publishProblem = deliveryProblem ?? model.givenBackNotice ?? model.helperProblem
         let warning = controller.activationSafetyRequiresRestart || controller.recoveryWarning != nil || controller.deliveryError != nil
-            || publishProblem != nil
+            || deliveryProblem != nil
         let headline: String
         if controller.activationSafetyRequiresRestart { headline = "Safety locked" }
         else if controller.recoveryWarning != nil { headline = "Needs attention" }
         else if controller.deliveryError != nil { headline = "Delivery error" }
-        else if publishProblem != nil { headline = "Needs attention" }
+        else if !controller.isBlockingDisabled, controller.blockingOffNotice != nil { headline = "Web blocking is off" }
+        else if deliveryProblem != nil { headline = "Needs attention" }
         else if controller.isBlockingDisabled, controller.temporaryDisableEndsAt != nil { headline = "Web filter paused" }
         else if controller.isBlockingDisabled { headline = "Web filter off" }
         else if controller.status == .active, case .catchingUp = model.enforcementHealth { headline = "Applying new rules…" }
@@ -410,6 +416,8 @@ final class SharedInterfaceSession: ObservableObject {
                 : "The web filter is safety locked after a failed start, so it cannot be turned on yet. Reset enforcement, or restart this Mac, then turn it on again."
         } else if controller.isBlockingDisabled, let failure = controller.deliveryError {
             enforcement["problem"] = failure
+        } else if let off = controller.isBlockingDisabled ? nil : controller.blockingOffNotice ?? model.olderAppProblem {
+            enforcement["problem"] = off
         } else if let recovery = controller.recoveryWarning {
             enforcement["problem"] = recovery
         } else if let publishProblem {
@@ -614,6 +622,13 @@ final class SharedInterfaceSession: ObservableObject {
                 value[local.kind == .hallPass ? "hallPassUntil" : "peekUntil"] = iso(local.until)
                 value["detail"] = "\(label). Paused on this \(Self.deviceName) only; your other devices keep blocking."
                 value["now"] = ["state": "paused", "headline": label, "changesAt": iso(local.until)] as [String: Any]
+            }
+            // Used, but the filter has not confirmed it: no end time and no
+            // claim that anything is open.
+            if onDevice, isOpening(group.id) {
+                for key in ["suspendedUntil", "hallPassUntil", "peekUntil"] { value.removeValue(forKey: key) }
+                value["detail"] = "Opening on this \(Self.deviceName). It isn't open until the web filter confirms it."
+                value["now"] = ["state": "waiting", "headline": "Opening…"] as [String: Any]
             }
             // What access on this group would leave blocked by others. Shown,
             // never used to decide or change the grant.
@@ -1414,6 +1429,23 @@ final class SharedInterfaceSession: ObservableObject {
         return model.runningLocalPasses.filter { $0.ruleIDs.contains(id) }
             .map { ($0.kind, $0.boundedEnd, $0.bonus) }.max { $0.1 < $1.1 }
     }
+    /// True while a pass or temporary access on this group waits for the
+    /// filter. Only the Mac has a filter to wait for.
+    private func isOpening(_ id: UUID) -> Bool {
+        #if os(macOS)
+        return model.openingPauses[id] != nil || model.unconfirmedPasses.contains {
+            $0.pass.ruleIDs.contains(id) && $0.pass.boundedEnd > Date() }
+        #else
+        return false
+        #endif
+    }
+    private func isOpening(_ pass: LocalPass) -> Bool {
+        #if os(macOS)
+        return model.isOpening(pass.id)
+        #else
+        return false
+        #endif
+    }
     private func runningRetreatName(holding id: UUID) -> String? {
         model.retreats.first { retreat in
             retreat.state == .active && (retreat.currentVersion?.blockingGroups.contains {
@@ -1458,7 +1490,7 @@ final class SharedInterfaceSession: ObservableObject {
                 if hallPass?.ruleIDs.contains(group.id) == true {
                     otherwise = .init(ok: false, reason: "Already paused by the hall pass.")
                 } else if let running {
-                    otherwise = .init(ok: false, reason: "A \(running.bonus ? "bonus peek" : "peek") is running until \(Self.shortTime(running.boundedEnd)).")
+                    otherwise = .init(ok: false, reason: isOpening(running) ? "Opening now." : "A \(running.bonus ? "bonus peek" : "peek") is running until \(Self.shortTime(running.boundedEnd)).")
                 } else if !enforcementOn || !groupState(group, now: now).isBlocking {
                     otherwise = .init(ok: false, reason: "Not blocking right now.")
                 } else if let storageProblem {
@@ -1493,8 +1525,10 @@ final class SharedInterfaceSession: ObservableObject {
             value["unavailableReason"] = reason
         }
         if let active {
-            value["active"] = ["groupIDs": active.ruleIDs.map(\.uuidString), "startedAt": iso(active.startedAt),
-                               "endsAt": iso(active.boundedEnd), "reason": active.reason] as [String: Any]
+            var entry: [String: Any] = ["groupIDs": active.ruleIDs.map(\.uuidString), "startedAt": iso(active.startedAt),
+                                        "endsAt": iso(active.boundedEnd), "reason": active.reason]
+            if isOpening(active) { entry["opening"] = true }
+            value["active"] = entry
         }
         return value
     }
@@ -1534,6 +1568,7 @@ final class SharedInterfaceSession: ObservableObject {
                 var entry: [String: Any] = ["groupID": $0.groupID.uuidString, "startedAt": iso($0.pass.startedAt),
                                             "endsAt": iso($0.pass.boundedEnd)]
                 if $0.pass.bonus { entry["bonus"] = true }
+                if isOpening($0.pass) { entry["opening"] = true }
                 return entry
             }
         }
@@ -1574,7 +1609,7 @@ final class SharedInterfaceSession: ObservableObject {
             model.errorMessage = nil
             try ensure(model.startLocalPass(pass))
             let names = pass.ruleIDs.compactMap { verdicts[$0]?.name }
-            message = "Hall pass on: \(HallPass.joinedNames(names)) stop blocking on this \(Self.deviceName) until \(Self.shortTime(pass.boundedEnd)). Your other devices keep blocking."
+            message = isOpening(pass) ? "Hall pass used. Opening \(HallPass.joinedNames(names)) on this \(Self.deviceName)…" : "Hall pass on: \(HallPass.joinedNames(names)) stop blocking on this \(Self.deviceName) until \(Self.shortTime(pass.boundedEnd)). Your other devices keep blocking."
         case "endHallPass":
             message = model.endLocalPass(.hallPass) ? "Hall pass ended. Blocking is back on this \(Self.deviceName)." : "No hall pass is running."
         case "setHallPassesPerWeek":
@@ -1605,7 +1640,7 @@ final class SharedInterfaceSession: ObservableObject {
             model.errorMessage = nil
             try ensure(model.startLocalPass(pass))
             let names = pass.ruleIDs.compactMap { verdicts[$0]?.name }
-            message = "Peek: \(HallPass.joinedNames(names)) open on this \(Self.deviceName) until \(Self.shortTime(pass.boundedEnd))."
+            message = isOpening(pass) ? "Opening \(HallPass.joinedNames(names)) on this \(Self.deviceName)…" : "Peek: \(HallPass.joinedNames(names)) open on this \(Self.deviceName) until \(Self.shortTime(pass.boundedEnd))."
         case "useBonusPeek":
             if let problem = model.localPassStorageProblem { throw SharedInterfaceError(problem) }
             let penalties = model.peekPenalties()
@@ -1624,7 +1659,9 @@ final class SharedInterfaceSession: ObservableObject {
             let names = started.pass.ruleIDs.compactMap { verdicts[$0]?.name }
             let after = Peek.effectiveMinutes(configured: terms.minutes,
                 penaltyMinutes: penalties.reduce(0) { $0 + $1.minutes } + started.penalty.minutes)
-            message = "Bonus peek: \(HallPass.joinedNames(names)) open on this \(Self.deviceName) until \(Self.shortTime(started.pass.boundedEnd)). Peeks are \(after) min until \(Self.shortTime(started.penalty.expiresAt))."
+            let opened = isOpening(started.pass) ? "Opening \(HallPass.joinedNames(names)) on this \(Self.deviceName)…"
+                : "Bonus peek: \(HallPass.joinedNames(names)) open on this \(Self.deviceName) until \(Self.shortTime(started.pass.boundedEnd))."
+            message = "\(opened) Peeks are \(after) min until \(Self.shortTime(started.penalty.expiresAt))."
         case "setPeekSettings":
             guard let minutes = c["minutes"] as? Int, Peek.minutesRange.contains(minutes),
                   let hours = c["intervalHours"] as? Int, Peek.intervalHoursRange.contains(hours) else {

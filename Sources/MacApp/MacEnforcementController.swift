@@ -355,16 +355,35 @@ final class MacEnforcementController: NSObject, ObservableObject {
     /// single progress/restart message while deactivation is outstanding.
     private(set) var isRemoving = false
     var isProviderStartupTransitionInProgress: Bool {
-        if startupWatchdogAttempt != nil {
-            return true
+        // Bounded: a start that never finished must not keep every recovery
+        // waiting for it (see `MacFilterOffRecovery`).
+        if let startupWatchdogAttempt {
+            return Date() < startupWatchdogAttempt.deadline
         }
         switch status {
-        case .activating, .awaitingApproval:
+        case .awaitingApproval:
             return true
+        case .activating:
+            return Date().timeIntervalSince(activationStartedAt) < Self.activationTransitionLimit
         default:
             return false
         }
     }
+    private var activationStartedAt = Date.distantPast
+    /// Longer than every step of a slow activation together.
+    private static let activationTransitionLimit: TimeInterval = 120
+    private var offRecovery = MacFilterOffRecovery()
+    /// Plain words while the filter is off although blocking is wanted. Kept
+    /// apart from `recoveryWarning`, which unlocks instant removal.
+    @Published private(set) var blockingOffNotice: String?
+    /// Policies on their way over the direct path.
+    private var directDeliveries = 0
+    /// Whether a policy may still be on its way into the filter.
+    var isDeliveryInFlight: Bool {
+        directDeliveries > 0 || isProviderStartupTransitionInProgress || preferenceQueue.isBusy
+    }
+    /// Called when a direct delivery ended, so the screens follow at once.
+    var onDirectDeliveryFinished: (() -> Void)?
     /// Durable across relaunches; see `MacEnforcementSafetyPersistence.filterHasBeenEnabledKey`.
     var filterHasBeenEnabledBefore: Bool {
         MacEnforcementSafetyPersistence.filterHasBeenEnabled(
@@ -671,12 +690,64 @@ final class MacEnforcementController: NSObject, ObservableObject {
         guard !isRemoving, !isBlockingDisabled, !isUnchanged else { return }
         redeliveryAttempts = 0
         didLogRedeliveryCap = false
-        desiredStateGeneration &+= 1
-        invalidateVerifiedActivation(reason: "policy-update")
-        requestActivationBeforeEnablingPreferences(
-            trigger: "policy-update",
-            configurationTrigger: .policyUpdate
-        )
+        deliver(trigger: "policy-update", configurationTrigger: .policyUpdate)
+    }
+
+    /// Sends the newest policy straight to the running filter when there is
+    /// one to send it to, and saves the configuration otherwise, or when the
+    /// filter did not take it. Saving stops and restarts the filter.
+    private func deliver(trigger: String, configurationTrigger: NetworkFilterConfigurationTrigger) {
+        let save: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            self.desiredStateGeneration &+= 1
+            self.invalidateVerifiedActivation(reason: trigger)
+            self.requestActivationBeforeEnablingPreferences(
+                trigger: trigger,
+                configurationTrigger: configurationTrigger
+            )
+        }
+        guard canDeliverDirectly,
+              let key = try? DesktopPolicyKeyStore().load(),
+              let envelope = try? DesktopPolicyDirectDelivery.seal(latestPolicy, policyKey: key) else {
+            save()
+            return
+        }
+        let revision = latestPolicy.revision
+        let startedAt = Date()
+        lastDeliveryAttempt = startedAt
+        directDeliveries += 1
+        Task { @MainActor [weak self] in
+            let reply = await PolicyDeliveryClient.deliver(envelope)
+            guard let self else { return }
+            self.directDeliveries -= 1
+            let isApplied = (reply?.appliedRevision ?? 0) >= revision
+            MacEnforcementLog.delivery.notice(
+                "Direct policy delivery finished trigger=\(trigger, privacy: .public) revision=\(revision, privacy: .public) applied=\(isApplied, privacy: .public) refusal=\(reply?.refusal?.rawValue ?? (reply == nil ? "no-answer" : "none"), privacy: .public) durationMs=\(diagnosticElapsedMilliseconds(since: startedAt), privacy: .public)"
+            )
+            DesktopDiagnosticTrace.record(component: "enforcement", event: "direct_delivery", fields: [
+                "revision": revision, "applied": isApplied,
+                "refusal": reply?.refusal?.rawValue ?? (reply == nil ? "no-answer" : "none"),
+                "duration_ms": diagnosticElapsedMilliseconds(since: startedAt)
+            ])
+            // A newer policy has its own delivery. `notApplied` means the
+            // filter has the policy and is still installing it, and an older
+            // app's policy is refused however it is sent: saving would only
+            // stop the filter for nothing.
+            if !isApplied, self.latestPolicy.revision == revision, self.canDeliverDirectly,
+               reply?.refusal != .notApplied, reply?.refusal != .olderPublisher {
+                save()
+            }
+            self.onDirectDeliveryFinished?()
+        }
+    }
+
+    /// Only to a filter this app has seen ready, with nothing else under way:
+    /// otherwise the activation in progress picks up the newest policy.
+    private var canDeliverDirectly: Bool {
+        status == .active && filterHandoffHold == nil && startupWatchdogAttempt == nil
+            && !preferenceQueue.isBusy && replacementOperationID == nil
+            && !isRemoving && !isBlockingDisabled && !isResettingEnforcement && !activationSafetyRequiresRestart
+            && latestPolicy.revision > 0
     }
 
     /// Seeds the policy loaded from the authenticated shared file without
@@ -693,6 +764,7 @@ final class MacEnforcementController: NSObject, ObservableObject {
     }
 
     /// Re-sends the newest policy when the filter reports a lower revision.
+    /// First straight to the filter; the rest applies when that fails.
     ///
     /// A running `NEFilterDataProvider` reads `vendorConfiguration` as it stood
     /// when `startFilter` ran, so a policy only reaches it when the provider
@@ -716,7 +788,9 @@ final class MacEnforcementController: NSObject, ObservableObject {
         // roughly 302 ms default-drop window during startup. A retry loop driven
         // by a condition that can stay true indefinitely would repeatedly
         // interrupt traffic even though it cannot repair a held-flow defect.
-        guard redeliveryAttempts < 3 else {
+        // After that, only every ten minutes: giving up for good left new rules
+        // out of force until the next launch.
+        guard redeliveryAttempts < 3 || Date().timeIntervalSince(lastDeliveryAttempt) >= 600 else {
             if !didLogRedeliveryCap {
                 didLogRedeliveryCap = true
                 MacEnforcementLog.delivery.error(
@@ -727,11 +801,56 @@ final class MacEnforcementController: NSObject, ObservableObject {
         }
         guard Date().timeIntervalSince(lastDeliveryAttempt) >= 30 else { return }
         redeliveryAttempts += 1
-        desiredStateGeneration &+= 1
-        invalidateVerifiedActivation(reason: "health-redelivery")
-        requestActivationBeforeEnablingPreferences(
-            trigger: "health-redelivery",
-            configurationTrigger: .healthRedelivery
+        deliver(trigger: "health-redelivery", configurationTrigger: .healthRedelivery)
+    }
+
+    /// Called every few seconds. Notices a filter that a delivery left off and
+    /// starts it again; see `MacFilterOffRecovery`.
+    func recoverFilterLeftOff(heartbeatIsFresh: Bool) {
+        let observation = offObservation(heartbeatIsFresh: heartbeatIsFresh, preferenceEnabled: nil)
+        guard MacFilterOffRecovery.needsPreference(observation) else {
+            if offRecovery.decide(observation, at: Date()) == .clear, blockingOffNotice != nil {
+                blockingOffNotice = nil
+            }
+            return
+        }
+        let generation = desiredStateGeneration
+        let manager = NEFilterManager.shared()
+        manager.loadFromPreferences { [weak self] error in
+            Task { @MainActor [weak self] in
+                guard let self, error == nil, self.desiredStateGeneration == generation else { return }
+                let isEnabled = manager.isEnabled
+                let now = self.offObservation(heartbeatIsFresh: false, preferenceEnabled: isEnabled)
+                guard MacFilterOffRecovery.needsPreference(now) else { return }
+                let notice = MacFilterOffRecovery.notice(preferenceEnabled: isEnabled)
+                if self.blockingOffNotice != notice { self.blockingOffNotice = notice }
+                guard self.offRecovery.decide(now, at: Date()) == .restart else { return }
+                MacEnforcementLog.delivery.error(
+                    "Filter left off; starting it again attempt=\(self.offRecovery.attempts, privacy: .public) preferenceEnabled=\(isEnabled, privacy: .public) revision=\(self.latestPolicy.revision, privacy: .public)"
+                )
+                DesktopDiagnosticTrace.record(component: "enforcement", event: "filter_left_off_restart", fields: [
+                    "attempt": self.offRecovery.attempts, "preference_enabled": isEnabled
+                ])
+                self.reassert()
+            }
+        }
+    }
+
+    private func offObservation(heartbeatIsFresh: Bool, preferenceEnabled: Bool?) -> MacFilterOffRecovery.Observation {
+        let isWaiting: Bool
+        switch status {
+        case .awaitingApproval, .notInstalled, .rebootRequired: isWaiting = true
+        default: isWaiting = filterHandoffHold != nil || !lateEnableQuarantineAllowsEnabledPreference
+                || isBreakGlassRemovalInFlight
+        }
+        return .init(
+            wantsEnabled: !isBlockingDisabled && !isRemoving && !isResettingEnforcement && !activationSafetyRequiresRestart,
+            isHeldOrAwaitingApproval: isWaiting,
+            transitionInProgress: isProviderStartupTransitionInProgress,
+            mutationInFlight: preferenceQueue.isBusy,
+            heartbeatIsFresh: heartbeatIsFresh,
+            reachedActive: status == .active,
+            preferenceEnabled: preferenceEnabled
         )
     }
 
@@ -2040,6 +2159,7 @@ final class MacEnforcementController: NSObject, ObservableObject {
             expectedProviderBuild: Self.providerBuild
         )
         status = .activating
+        activationStartedAt = Date()
         enforcementPreparationMessage = "Web enforcement is restarting for updated rules. Waiting for extension verification and DNS preparation."
         pendingActivationTrigger = trigger
         activationRequestGeneration = nil
@@ -3331,7 +3451,10 @@ final class MacEnforcementController: NSObject, ObservableObject {
             vendorConfiguration = ImmutableVendorConfiguration(
                 value: try DesktopPolicyConfigurationTransport.vendorConfiguration(
                     for: policy,
-                    preparedRetryGuards: preparedRetryGuards
+                    preparedRetryGuards: preparedRetryGuards,
+                    // Lets later policies reach this filter without a restart.
+                    directDeliveryPublicKey: (try? DesktopPolicyKeyStore().load())
+                        .flatMap { try? DesktopPolicyDirectDelivery.signingKey(policyKey: $0).publicKey.rawRepresentation }
                 )
             )
         } catch {
@@ -4156,7 +4279,8 @@ final class MacEnforcementController: NSObject, ObservableObject {
                 ? "Preparing safe blocked-site retry guards; retrying \(nextRetry) of \(Self.maximumSaveRetries)."
                 : "Could not pause the old filter safely before preparing retry guards: \(error.localizedDescription)"
             if !willRetry {
-                disableBlockingImmediately(trigger: "retry-guard-preparation-suspension-failed")
+                // Nobody asked for blocking to be off, so it comes back by itself.
+                disableBlockingImmediately(trigger: "retry-guard-preparation-suspension-failed", pauseFor: 5 * 60)
                 deliveryError = "The old filter could not be paused safely, so blocking was disabled to protect Internet access."
             }
 
