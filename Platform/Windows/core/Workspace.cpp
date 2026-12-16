@@ -432,17 +432,24 @@ constexpr int kPeekMaximumBonusPenaltyDays = 14;
 constexpr size_t kPeekPenaltiesLimit = 256;
 // A saved cost's start may lie at most this far ahead of the host's clock.
 constexpr int64_t kPeekPenaltyClockSkew = 300;
-// A one-off amnesty for the owner's own testing (build 127): peek uses (`peekUses`,
+// A one-off amnesty for the owner's own testing (build 127, moved once in build 128): peek uses (`peekUses`,
 // `peekLastStartedAt`) and bonus peek costs (`peekPenalties`) that started before this fixed
-// instant, 2026-12-15T02:30:00Z, never count and are dropped on load. Not a reset path: the
+// instant, 2026-12-16T13:36:00Z, never count and are dropped on load. Not a reset path: the
 // cutoff is a fixed past instant, so reinstalling, downgrading or moving the clock cannot repeat
 // it. Running peeks (`peekActives`) and everything else are untouched. Apple: `peekAmnestyCutoff`.
-constexpr int64_t kPeekAmnestyCutoff = 1797301800;
+constexpr int64_t kPeekAmnestyCutoff = 1797428160;
+// A one-off correction (build 128): a time between peeks over 8 hours saved before it becomes 8 hours
+// at once, not after 4 days (the owner set 23 by accident, before stricter settings asked first).
+// `peekIntervalCorrected` in the document marks it done, and every document saved from then on
+// carries it (build 127 keeps fields it does not know), so a longer interval chosen later stays and
+// no clock, downgrade or reinstall brings the correction back. Apple: `PeekIntervalCorrection`.
+constexpr int kPeekCorrectedIntervalHours = 8;
 struct PeekSettings { int minutes; int intervalHours; int bonusPenaltyDays; };
 bool PeekGroupID(const Json& value) { return value.is_string() && !value.get<std::string>().empty() && value.get<std::string>().size() <= 80; }
 void ValidatePeekState(const Json& doc) {
     Require(!doc.contains("peekMinutes") || Integer(doc.at("peekMinutes"), 1, kPeekMaximumMinutes), "Invalid saved peek setting.");
     Require(!doc.contains("peekIntervalHours") || Integer(doc.at("peekIntervalHours"), 1, kPeekMaximumIntervalHours), "Invalid saved peek setting.");
+    Require(!doc.contains("peekIntervalCorrected") || doc.at("peekIntervalCorrected").is_boolean(), "Invalid saved peek setting.");
     if (doc.contains("peekPending")) {
         const auto& pending = doc.at("peekPending");
         Require(pending.is_object() && pending.contains("minutes") && Integer(pending.at("minutes"), 1, kPeekMaximumMinutes)
@@ -516,6 +523,23 @@ void MigratePeek(Json& doc) {
     }
     if (doc.at("peekActives").empty()) doc.erase("peekActives");
     if (doc.at("peekUses").empty()) doc.erase("peekUses");
+}
+// The one-off correction described at kPeekCorrectedIntervalHours. Expects a validated document. Peek
+// length and bonus cost days stay; a waiting change keeps its date, or goes when nothing is left of it.
+void CorrectPeekInterval(Json& doc) {
+    if (doc.value("peekIntervalCorrected", false)) return;
+    doc["peekIntervalCorrected"] = true;
+    const auto correct = [](Json& holder, const char* key) {
+        if (holder.contains(key) && holder.at(key).get<int>() > kPeekCorrectedIntervalHours) holder[key] = kPeekCorrectedIntervalHours;
+    };
+    correct(doc, "peekIntervalHours");
+    if (!doc.contains("peekPending")) return;
+    auto& pending = doc["peekPending"];
+    correct(pending, "intervalHours");
+    const int days = doc.value("peekBonusPenaltyDays", kPeekDefaultBonusPenaltyDays);
+    if (pending.at("minutes").get<int>() == doc.value("peekMinutes", kPeekDefaultMinutes)
+        && pending.at("intervalHours").get<int>() == doc.value("peekIntervalHours", kPeekDefaultIntervalHours)
+        && pending.value("bonusPenaltyDays", days) == days) doc.erase("peekPending");
 }
 // The length and interval in force at `now`: a loosening applies whole once its 4 days have passed.
 PeekSettings PeekInForce(const Json& doc, int64_t now) {
@@ -768,6 +792,7 @@ Workspace::Workspace(Json document, Save save) : document_(std::move(document)),
     ValidatePeekState(document_);
     // A legacy shared peek becomes one running peek per group; saved at the next commit.
     MigratePeek(document_);
+    CorrectPeekInterval(document_); // Likewise saved at the next commit; until then each load repeats it.
     ValidatePeekState(document_);
 }
 void Workspace::Commit(Json next, int64_t now) {

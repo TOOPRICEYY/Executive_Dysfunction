@@ -309,6 +309,7 @@ extension DelayedLooseningSetting where Value == PeekTerms {
 
 /// Keeps each device's last resolved hall-pass and peek settings (see
 /// `DelayedLooseningSetting.resolve`). The Mac passes its protected ledger.
+/// Peek settings go through `PeekIntervalCorrection.resolver`.
 enum LocalPassSettingsRetention {
     static let hallPassKey = "holdfast.hall-pass-settings.last-known.v1"
     static let peekKey = "holdfast.peek-settings.last-known.v1"
@@ -332,9 +333,93 @@ enum LocalPassSettingsRetention {
     }
 }
 
+/// A one-off correction (build 128): the owner set "Time between peeks" to 23
+/// hours by accident, before stricter peek settings asked for confirmation. A
+/// time between peeks over 8 hours that was set before this correction becomes
+/// 8 hours at once instead of waiting four days. Length, bonus cost days and
+/// everything else stay as they are.
+///
+/// "Before the correction" is decided by who wrote the value, never by a clock:
+/// - The synced document carries `peekIntervalCorrected` when a corrected
+///   build wrote it. An older build drops the mark when it re-saves, so its
+///   23 hours is recognised as old however late it arrives.
+/// - A separate iCloud key (`recordKey`) holds the settings a corrected build
+///   last wrote. Older builds never touch it. Once it exists, an unmarked long
+///   interval is replaced by the interval recorded there, not by 8.
+/// - Each device keeps its last value under a new protected key
+///   (`correctedKey`). Only the old key's value is ever corrected, and only
+///   until the new one exists.
+///
+/// So it cannot be used later to skip the delay: a longer interval chosen on a
+/// corrected build is marked, recorded and kept locally. Re-saving it from an
+/// older build gives the recorded interval back, reinstalling reads the record,
+/// and no clock is involved. The price: an interval over 8 hours chosen on an
+/// older build looks the same as the old mistake, so corrected builds ignore it.
+/// Windows has its own (`CorrectPeekInterval` in Workspace.cpp).
+enum PeekIntervalCorrection {
+    /// Longer than this, and from before the correction, becomes this.
+    static let hours = 8
+    /// The protected per-device copy written only by corrected builds.
+    static let correctedKey = "holdfast.peek-settings.corrected.v1"
+    /// The iCloud key, beside the document, written only by corrected builds.
+    static let recordKey = "holdfast.peek-settings.corrected-record.v1"
+
+    /// `settings` from an older build, with every interval over 8 hours (in
+    /// force or waiting) replaced by the recorded one, or 8 when there is no
+    /// record. A waiting change that then changes nothing is dropped; any other
+    /// keeps its date.
+    static func correct(_ settings: CloudPeekSettings, record: CloudPeekSettings?, at now: Date) -> CloudPeekSettings {
+        let replacement = record?.effective(at: now).intervalHours ?? hours
+        func corrected(_ terms: PeekTerms) -> PeekTerms {
+            guard terms.intervalHours > hours else { return terms }
+            return PeekTerms(minutes: terms.minutes, intervalHours: replacement, bonusPenaltyDays: terms.bonusPenaltyDays)
+        }
+        let base = settings.normalized(at: now)
+        return CloudPeekSettings(
+            current: corrected(base.current),
+            pending: base.pending.map { .init(value: corrected($0.value), effectiveAt: $0.effectiveAt) }
+        ).normalized(at: now)
+    }
+
+    static func encoded(_ settings: CloudPeekSettings) -> Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try? encoder.encode(settings)
+    }
+
+    static func decoded(_ data: Data?) -> CloudPeekSettings? {
+        data.flatMap { try? JSONDecoder().decode(CloudPeekSettings.self, from: $0) }
+    }
+
+    /// Like `LocalPassSettingsRetention.resolver`, with the correction applied
+    /// first to whatever an older build wrote. The usual rules then decide, so
+    /// a loosening still waits four days.
+    static func resolver(
+        defaults: any KeyValueLedger,
+        now: @escaping () -> Date = { Date() }
+    ) -> (_ incoming: CloudPeekSettings?, _ isCorrected: Bool, _ record: CloudPeekSettings?) -> CloudPeekSettings? {
+        { incoming, isCorrected, record in
+            let now = now()
+            let mine = decoded(defaults.data(forKey: correctedKey))
+            let known = mine ?? decoded(defaults.data(forKey: LocalPassSettingsRetention.peekKey))
+                .map { correct($0, record: record, at: now) }
+            let arriving = isCorrected ? incoming : incoming.map { correct($0, record: record ?? mine, at: now) }
+            let resolved = CloudPeekSettings.resolve(incoming: arriving, lastKnown: known, at: now)
+            if let resolved, let data = encoded(resolved) {
+                // The old key too, so going back to an older build starts from here.
+                for key in [correctedKey, LocalPassSettingsRetention.peekKey] where defaults.data(forKey: key) != data {
+                    defaults.set(data, forKey: key)
+                }
+            }
+            return resolved
+        }
+    }
+}
+
 /// Peeks: each Blocking Group has its own, one per rolling interval on this
 /// device, a few minutes long. Peeking one group never uses another's.
-/// A one-off amnesty for the owner's own testing (build 127): peek uses and
+/// A one-off amnesty for the owner's own testing (build 127, moved once to a
+/// later instant in build 128): peek uses and
 /// bonus-peek costs that started before this fixed instant are treated as if
 /// they never happened, on every device, and pruned wherever they are kept.
 /// It is deliberately not a reset path: the cutoff is a fixed past instant, so
@@ -342,7 +427,7 @@ enum LocalPassSettingsRetention {
 /// use or cost from then on counts as always. Running peeks are untouched
 /// (they are not uses), as are hall passes and temporary access. Windows has
 /// the same cutoff (`kPeekAmnestyCutoff` in Workspace.cpp).
-let peekAmnestyCutoff = Date(timeIntervalSince1970: 1_797_301_800) // 2026-12-15T02:30:00Z
+let peekAmnestyCutoff = Date(timeIntervalSince1970: 1_797_428_160) // 2026-12-16T13:36:00Z
 
 enum Peek {
     static let minutesRange = 1...30

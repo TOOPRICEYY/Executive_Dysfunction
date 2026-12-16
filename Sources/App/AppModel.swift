@@ -157,8 +157,7 @@ final class AppModel: ObservableObject {
             key: LocalPassSettingsRetention.hallPassKey,
             defaults: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard,
             now: { CloudTrustedTime.now() })
-        cloudStore.peekResolver = LocalPassSettingsRetention.resolver(
-            key: LocalPassSettingsRetention.peekKey,
+        cloudStore.peekResolver = PeekIntervalCorrection.resolver(
             defaults: UserDefaults(suiteName: SharedConfiguration.appGroupIdentifier) ?? .standard,
             now: { CloudTrustedTime.now() })
         // An iPhone that already holds compiled rules was enforcing every group

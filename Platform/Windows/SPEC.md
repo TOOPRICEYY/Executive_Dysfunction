@@ -85,6 +85,9 @@ bypass history is trimmed oldest-first to about 1 MiB.
   last start) and `peekActives`; an older shared `peekLastStartedAt` still
   counts against every group until it ages out, and an older `peekActive`
   becomes one running peek per group it named, each counted as used.
+  One-off correction (build 128): a `peekIntervalHours` over 8 (in force or
+  waiting) saved without `peekIntervalCorrected` becomes 8 on load; the mark is
+  then saved, so a longer interval chosen later stays.
 - Bonus peeks (capability `bonusPeek`): once a group's regular peek is used
   (it is waiting for its interval) and under every other peek condition,
   `useBonusPeek` (`groupID`) opens that group for the effective length L and

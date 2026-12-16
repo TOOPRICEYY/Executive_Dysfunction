@@ -793,7 +793,7 @@ final class PeekAmnestyTests: XCTestCase {
     }
 
     func testCutoffIsTheFixedInstant() {
-        XCTAssertEqual(ISO8601DateFormatter().string(from: peekAmnestyCutoff), "2026-12-15T02:30:00Z")
+        XCTAssertEqual(ISO8601DateFormatter().string(from: peekAmnestyCutoff), "2026-12-16T13:36:00Z")
     }
 
     func testPeekUsesBeforeTheCutoffNeverCountAndArePruned() throws {
@@ -864,5 +864,171 @@ final class PeekAmnestyTests: XCTestCase {
         store.record(fresh, at: now)
         XCTAssertNotNil(cloud.stored[ICloudPeekPenaltyStore.recordPrefix + fresh.id.uuidString])
         XCTAssertEqual(Peek.effectiveMinutes(configured: 5, penaltyMinutes: store.reconcile(at: now).totalMinutes(at: now)), 4)
+    }
+}
+
+/// The one-off correction of a time between peeks over 8 hours set before
+/// build 128 (`PeekIntervalCorrection`), through the real document store.
+final class PeekIntervalCorrectionTests: XCTestCase {
+    private let day: TimeInterval = 86_400
+    private let start = Date(timeIntervalSince1970: 1_799_676_800)
+    private let accident = CloudPeekSettings(current: PeekTerms(minutes: 5, intervalHours: 23, bonusPenaltyDays: 6))
+    private let fixed = CloudPeekSettings(current: PeekTerms(minutes: 5, intervalHours: 8, bonusPenaltyDays: 6))
+
+    /// iCloud's key-value store as one dictionary every device shares.
+    private final class FakeICloud: NSUbiquitousKeyValueStore {
+        var stored: [String: Data] = [:]
+        override func data(forKey aKey: String) -> Data? { stored[aKey] }
+        override func set(_ aData: Data?, forKey aKey: String) { stored[aKey] = aData }
+        override func synchronize() -> Bool { true }
+    }
+
+    /// One device: its protected storage, and either build.
+    private final class Device {
+        let ledger = InMemoryKeyValueLedger()
+        let cloud: FakeICloud
+        var now: Date
+        init(_ cloud: FakeICloud, now: Date, lastSeen: CloudPeekSettings? = nil) throws {
+            self.cloud = cloud
+            self.now = now
+            if let lastSeen { ledger.set(try JSONEncoder().encode(lastSeen), forKey: LocalPassSettingsRetention.peekKey) }
+        }
+
+        var store: ICloudPreferencesStore {
+            let store = ICloudPreferencesStore(store: cloud)
+            store.peekResolver = PeekIntervalCorrection.resolver(defaults: ledger, now: { self.now })
+            return store
+        }
+        func peeks() throws -> CloudPeekSettings { try store.load().effectivePeeks }
+        func hours() throws -> Int { try peeks().effective(at: now).intervalHours }
+        func choose(hours: Int) throws {
+            var document = try store.load()
+            let terms = document.effectivePeeks.effective(at: now)
+            document.peeks = document.effectivePeeks.setting(
+                PeekTerms(minutes: terms.minutes, intervalHours: hours, bonusPenaltyDays: terms.bonusPenaltyDays), at: now)
+            try store.save(document)
+        }
+
+        /// What build 127 does on a load and save: its own resolver and key,
+        /// and no field it does not know.
+        func saveFromBuild127(_ change: (CloudPeekSettings) -> CloudPeekSettings = { $0 }) throws {
+            let resolve: (CloudPeekSettings?) -> CloudPeekSettings? = LocalPassSettingsRetention.resolver(
+                key: LocalPassSettingsRetention.peekKey, defaults: ledger, now: { self.now })
+            let data = try XCTUnwrap(cloud.stored[ICloudPreferencesStore.documentKey])
+            var document = try JSONDecoder().decode(CloudPreferencesDocument.self, from: data)
+            document.peeks = resolve(resolve(document.peeks).map(change))
+            document.peekIntervalCorrected = nil
+            cloud.stored[ICloudPreferencesStore.documentKey] = try JSONEncoder().encode(document)
+        }
+    }
+
+    private func cloud(_ peeks: CloudPeekSettings?) throws -> FakeICloud {
+        let cloud = FakeICloud()
+        cloud.stored[ICloudPreferencesStore.documentKey] = try JSONEncoder().encode(CloudPreferencesDocument(peeks: peeks))
+        return cloud
+    }
+
+    func testTwentyThreeHoursBecomesEightAtOnceWithLengthAndBonusDaysUntouched() throws {
+        let device = try Device(cloud(accident), now: start, lastSeen: accident)
+        XCTAssertEqual(try device.peeks(), fixed)
+        // Also when only the document, or only the device, still holds it.
+        XCTAssertEqual(try Device(cloud(accident), now: start).peeks(), fixed)
+        XCTAssertEqual(try Device(cloud(nil), now: start, lastSeen: accident).peeks(), fixed)
+    }
+
+    func testEightHoursOrLessIsUntouched() throws {
+        for hours in [1, 6, 8] {
+            let settings = CloudPeekSettings(current: PeekTerms(minutes: 5, intervalHours: hours, bonusPenaltyDays: 6))
+            XCTAssertEqual(try Device(cloud(settings), now: start, lastSeen: settings).peeks(), settings)
+        }
+    }
+
+    func testItAppliesOnceThenTighteningSticksAndLooseningWaitsFourDays() throws {
+        let device = try Device(cloud(accident), now: start, lastSeen: accident)
+        XCTAssertEqual(try device.hours(), 8)
+        try device.choose(hours: 23)
+        XCTAssertEqual(try device.hours(), 23)
+        device.now = start.addingTimeInterval(60)
+        XCTAssertEqual(try device.hours(), 23)
+        try device.choose(hours: 8)
+        let asked = device.now
+        XCTAssertEqual(try device.peeks().waiting(at: asked)?.effectiveAt, asked.addingTimeInterval(4 * day))
+        device.now = asked.addingTimeInterval(4 * day - 1)
+        XCTAssertEqual(try device.hours(), 23)
+        device.now = asked.addingTimeInterval(4 * day)
+        XCTAssertEqual(try device.hours(), 8)
+    }
+
+    func testAWaitingChangeFromBeforeIsSettled() throws {
+        func corrected(waitingFor terms: PeekTerms) throws -> CloudPeekSettings {
+            let old = CloudPeekSettings(current: accident.current, pending: .init(value: terms, effectiveAt: start.addingTimeInterval(day)))
+            return try Device(cloud(old), now: start, lastSeen: old).peeks()
+        }
+        // The change back to 8 has nothing left to do; a longer gap never waits.
+        XCTAssertEqual(try corrected(waitingFor: PeekTerms(minutes: 5, intervalHours: 8, bonusPenaltyDays: 6)), fixed)
+        XCTAssertEqual(try corrected(waitingFor: PeekTerms(minutes: 5, intervalHours: 12, bonusPenaltyDays: 6)), fixed)
+        // A shorter gap and a longer peek keep their date.
+        let shorter = try corrected(waitingFor: PeekTerms(minutes: 5, intervalHours: 4, bonusPenaltyDays: 6))
+        XCTAssertEqual(shorter.current, fixed.current)
+        XCTAssertEqual(shorter.pending, .init(value: PeekTerms(minutes: 5, intervalHours: 4, bonusPenaltyDays: 6), effectiveAt: start.addingTimeInterval(day)))
+        let longer = try corrected(waitingFor: PeekTerms(minutes: 10, intervalHours: 23, bonusPenaltyDays: 6))
+        XCTAssertEqual(longer.current, fixed.current)
+        XCTAssertEqual(longer.pending, .init(value: PeekTerms(minutes: 10, intervalHours: 8, bonusPenaltyDays: 6), effectiveAt: start.addingTimeInterval(day)))
+    }
+
+    func testTwoDevicesConvergeThroughAnOldBuildSavingItBack() throws {
+        let shared = try cloud(accident)
+        let phone = try Device(shared, now: start, lastSeen: accident)
+        let mac = try Device(shared, now: start, lastSeen: accident)
+        let old = try Device(shared, now: start, lastSeen: accident)
+        XCTAssertEqual(try phone.hours(), 8)
+        try phone.store.save(phone.store.load())
+        XCTAssertEqual(try mac.peeks(), fixed)
+        // Build 127 holds the 8 hours for four days and writes 23 back.
+        try old.saveFromBuild127()
+        let written = try JSONDecoder().decode(CloudPreferencesDocument.self, from: XCTUnwrap(shared.stored[ICloudPreferencesStore.documentKey]))
+        XCTAssertEqual(written.peeks?.current.intervalHours, 23)
+        XCTAssertEqual(try phone.peeks(), fixed)
+        XCTAssertEqual(try mac.peeks(), fixed)
+        try mac.store.save(mac.store.load())
+        XCTAssertEqual(try phone.peeks(), fixed)
+        // Updated later, the old device agrees at once.
+        XCTAssertEqual(try old.peeks(), fixed)
+    }
+
+    func testALaterLongerIntervalSurvivesOldBuildsReinstallsAndClocks() throws {
+        let shared = try cloud(accident)
+        let phone = try Device(shared, now: start, lastSeen: accident)
+        let old = try Device(shared, now: start, lastSeen: accident)
+        try phone.choose(hours: 23)
+        // An old build re-saves it, which drops the document's mark.
+        try old.saveFromBuild127()
+        XCTAssertNil(try JSONDecoder().decode(CloudPreferencesDocument.self, from: XCTUnwrap(shared.stored[ICloudPreferencesStore.documentKey])).peekIntervalCorrected)
+        XCTAssertEqual(try phone.hours(), 23)
+        // Reinstalled (nothing kept on the device), at any clock: the iCloud record answers.
+        for now in [start.addingTimeInterval(-365 * day), start, start.addingTimeInterval(365 * day)] {
+            XCTAssertEqual(try Device(shared, now: now).hours(), 23)
+        }
+        // The old device updating for the first time gets 23 too, not 8.
+        XCTAssertEqual(try old.hours(), 23)
+        // Downgrade on the same device, save, and update again.
+        try phone.saveFromBuild127()
+        XCTAssertEqual(try phone.hours(), 23)
+        // The device's own copy holds even if the record is gone.
+        try phone.saveFromBuild127()
+        shared.stored[PeekIntervalCorrection.recordKey] = nil
+        XCTAssertEqual(try phone.hours(), 23)
+    }
+
+    func testPublishingTheAppDefaultDoesNotCarryTheOldIntervalThrough() throws {
+        let shared = try cloud(accident)
+        let phone = try Device(shared, now: start, lastSeen: accident)
+        let store = phone.store
+        store.appDefaultResolver = CloudAppDefaultRetention.resolver(
+            defaults: phone.ledger, local: { CloudRuleLockdownPreference(severity: "passageOnly") })
+        try store.publishAppDefaultPolicyIfNeeded()
+        let written = try JSONDecoder().decode(CloudPreferencesDocument.self, from: XCTUnwrap(shared.stored[ICloudPreferencesStore.documentKey]))
+        XCTAssertEqual(written.peeks, fixed)
+        XCTAssertEqual(written.peekIntervalCorrected, true)
     }
 }

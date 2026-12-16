@@ -22,6 +22,9 @@ struct CloudPreferencesDocument: Codable, Equatable {
     /// Peek length and the time between peeks, with a loosening waiting to
     /// apply. Optional like `hallPasses`; absent means 8 minutes every 8 hours.
     var peeks: CloudPeekSettings? = nil
+    /// Set when a build with the one-off `PeekIntervalCorrection` wrote
+    /// `peeks`. The store sets and reads it; an older build drops it.
+    var peekIntervalCorrected: Bool? = nil
 
     init(
         schemaVersion: Int = 2,
@@ -51,7 +54,7 @@ struct CloudPreferencesDocument: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, rules, tombstones, activityGroups, activityGroupTombstones
-        case baseline, retreats, timeWindowTemplates, appDefaultPolicy, hallPasses, peeks
+        case baseline, retreats, timeWindowTemplates, appDefaultPolicy, hallPasses, peeks, peekIntervalCorrected
     }
 
     init(from decoder: Decoder) throws {
@@ -75,6 +78,7 @@ struct CloudPreferencesDocument: Codable, Equatable {
         appDefaultPolicy = try? values.decodeIfPresent(CloudAppDefaultPolicy.self, forKey: .appDefaultPolicy)
         hallPasses = try? values.decodeIfPresent(CloudHallPassSettings.self, forKey: .hallPasses)
         peeks = try? values.decodeIfPresent(CloudPeekSettings.self, forKey: .peeks)
+        peekIntervalCorrected = try? values.decodeIfPresent(Bool.self, forKey: .peekIntervalCorrected)
     }
 
     /// The hall-pass setting every caller uses.
@@ -1445,7 +1449,9 @@ final class ICloudPreferencesStore {
     /// Applied like `appDefaultResolver`, so an older build that drops the
     /// hall-pass setting cannot reset it. See `CloudHallPassSettings.resolve`.
     var hallPassResolver: ((CloudHallPassSettings?) -> CloudHallPassSettings?)?
-    var peekResolver: ((CloudPeekSettings?) -> CloudPeekSettings?)?
+    /// The same for peeks, plus whether a corrected build wrote the value and
+    /// the iCloud record of what one last wrote. See `PeekIntervalCorrection`.
+    var peekResolver: ((CloudPeekSettings?, Bool, CloudPeekSettings?) -> CloudPeekSettings?)?
 
     init(store: NSUbiquitousKeyValueStore = .default) {
         self.store = store
@@ -1465,18 +1471,43 @@ final class ICloudPreferencesStore {
         }
         if let appDefaultResolver { document.appDefaultPolicy = appDefaultResolver(document.appDefaultPolicy) }
         if let hallPassResolver { document.hallPasses = hallPassResolver(document.hallPasses) }
-        if let peekResolver { document.peeks = peekResolver(document.peeks) }
+        resolveStoredPeeks(in: &document)
         document.migrateLegacyRulesIfNeeded()
         document.reconcileRetreatLifecycles()
         document.migrateBlockingGroupOwnership()
         return document
     }
 
+    /// Resolves the peeks of a document just read from iCloud, correcting an
+    /// older build's value once (`PeekIntervalCorrection`). The first
+    /// corrected build to read one also leaves the record.
+    private func resolveStoredPeeks(in document: inout CloudPreferencesDocument) {
+        guard let peekResolver else { return }
+        let record = peekRecord
+        document.peeks = peekResolver(document.peeks, document.peekIntervalCorrected == true, record)
+        document.peekIntervalCorrected = document.peeks == nil ? nil : true
+        if record == nil, let peeks = document.peeks { setPeekRecord(peeks) }
+    }
+
+    private var peekRecord: CloudPeekSettings? {
+        PeekIntervalCorrection.decoded(store.data(forKey: PeekIntervalCorrection.recordKey))
+    }
+
+    private func setPeekRecord(_ peeks: CloudPeekSettings) {
+        guard let data = PeekIntervalCorrection.encoded(peeks),
+              store.data(forKey: PeekIntervalCorrection.recordKey) != data else { return }
+        store.set(data, forKey: PeekIntervalCorrection.recordKey)
+    }
+
     func save(_ document: CloudPreferencesDocument) throws {
         var document = document
         if let appDefaultResolver { document.appDefaultPolicy = appDefaultResolver(document.appDefaultPolicy) }
         if let hallPassResolver { document.hallPasses = hallPassResolver(document.hallPasses) }
-        if let peekResolver { document.peeks = peekResolver(document.peeks) }
+        // The caller's document came from `load`, so its peeks are this build's.
+        if let peekResolver {
+            document.peeks = peekResolver(document.peeks, true, peekRecord)
+            document.peekIntervalCorrected = document.peeks == nil ? nil : true
+        }
         document.migrateLegacyRulesIfNeeded()
         document.migrateBlockingGroupOwnership()
         document.rebuildLegacyRuleProjection()
@@ -1485,6 +1516,7 @@ final class ICloudPreferencesStore {
             throw ICloudPreferencesError.documentTooLarge(data.count)
         }
         store.set(data, forKey: Self.documentKey)
+        if peekResolver != nil, let peeks = document.peeks { setPeekRecord(peeks) }
         store.synchronize()
     }
 
@@ -1494,8 +1526,9 @@ final class ICloudPreferencesStore {
     /// beyond what every save normalizes.
     func publishAppDefaultPolicyIfNeeded() throws {
         guard let appDefaultResolver, let data = store.data(forKey: Self.documentKey),
-              let document = try? JSONDecoder().decode(CloudPreferencesDocument.self, from: data),
+              var document = try? JSONDecoder().decode(CloudPreferencesDocument.self, from: data),
               appDefaultResolver(document.appDefaultPolicy) != document.appDefaultPolicy else { return }
+        resolveStoredPeeks(in: &document) // Read raw here, and `save` takes peeks as this build's.
         try save(document)
     }
 

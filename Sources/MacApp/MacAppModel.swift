@@ -163,8 +163,8 @@ final class MacAppModel: ObservableObject {
         // reset them, and a loosening that skipped its week waits here.
         store.hallPassResolver = LocalPassSettingsRetention.resolver(
             key: LocalPassSettingsRetention.hallPassKey, defaults: MacLockLedger.shared, now: { CloudTrustedTime.now() })
-        store.peekResolver = LocalPassSettingsRetention.resolver(
-            key: LocalPassSettingsRetention.peekKey, defaults: MacLockLedger.shared, now: { CloudTrustedTime.now() })
+        store.peekResolver = PeekIntervalCorrection.resolver(
+            defaults: MacLockLedger.shared, now: { CloudTrustedTime.now() })
         // A Mac that has already published a policy was enforcing every group
         // before per-device selection existed; it keeps them and skips setup.
         deviceRules = DeviceRuleSelectionStore.loadOrCreate(

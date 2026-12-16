@@ -605,7 +605,7 @@ Json SnapAt(const Workspace& w, int64_t now, size_t index) { return w.Snapshot(n
 std::string PeekReason(const Workspace& w, int64_t now, size_t index) { return SnapAt(w, now, index).at("peekEligible").value("reason", std::string()); }
 std::vector<std::string> Apps(const Workspace& w, int64_t now) { return w.ActiveApplications(now, 2, 600); }
 const std::string kProbe = "c:\\apps\\probe.exe", kOther = "c:\\apps\\other.exe";
-// Peek clocks start after the one-off peek amnesty (kPeekAmnestyCutoff, 2026-12-15T02:30:00Z),
+// Peek clocks start after the one-off peek amnesty (kPeekAmnestyCutoff, 2026-12-16T13:36:00Z),
 // before which no peek use or bonus cost counts.
 constexpr int64_t kAfterPeekAmnesty = 1800000000;
 void PeekTests() {
@@ -1062,9 +1062,9 @@ void BonusPeekTests() {
     }
 }
 // The one-off amnesty for the owner's testing: peek uses and bonus costs from before
-// 2026-12-15T02:30:00Z never count and are dropped on load; later ones count as always.
+// 2026-12-16T13:36:00Z never count and are dropped on load; later ones count as always.
 void PeekAmnestyTests() {
-    const int64_t cutoff = 1797301800, now = cutoff + 2 * 3600, day = 86400;
+    const int64_t cutoff = 1797428160, now = cutoff + 2 * 3600, day = 86400;
     Json saved = Workspace::Empty(); saved["enabled"] = true; saved["groups"].push_back(Group());
     saved["groups"].push_back(OtherGroup("other", "C:\\Apps\\other.exe"));
     saved["peekMinutes"] = 5; saved["peekIntervalHours"] = 23;
@@ -1086,6 +1086,54 @@ void PeekAmnestyTests() {
         saved["peekPenalties"].push_back(Penalty("d", cutoff, 2, cutoff + 4 * day));
         Workspace w(saved, [](const Json&){});
         Check(PeekOf(w, now).at("effectiveMinutes") == 3, "a cost from the cutoff on counts as always");
+    }
+}
+// The one-off correction of a time between peeks over 8 hours saved before build 128.
+void PeekIntervalCorrectionTests() {
+    const int64_t t = kAfterPeekAmnesty, day = 86400;
+    const auto saved = [](int hours) {
+        Json doc = Workspace::Empty(); doc["groups"].push_back(Group());
+        doc["peekMinutes"] = 5; doc["peekIntervalHours"] = hours; doc["peekBonusPenaltyDays"] = 6; return doc;
+    };
+    {
+        Json disk; const auto save = [&](const Json& value){ disk = value; };
+        Workspace w(saved(23), save);
+        auto p = PeekOf(w, t);
+        Check(p.at("intervalHours") == 8 && !p.contains("pending"), "a 23 hour interval becomes 8 at once");
+        Check(p.at("minutes") == 5 && p.at("bonusPenaltyDays") == 6, "length and bonus cost days untouched");
+        SetPeek(w, 5, 23, t);
+        Check(disk.at("peekIntervalHours") == 23 && disk.at("peekIntervalCorrected") == true, "a later longer interval is saved and marked");
+        Workspace again(disk, save);
+        Check(PeekOf(again, t).at("intervalHours") == 23, "the correction applies only once");
+        SetPeek(again, 5, 8, t);
+        Check(PeekOf(again, t + 4 * day - 1).at("intervalHours") == 23 && PeekOf(again, t + 4 * day).at("intervalHours") == 8, "loosening again waits four days");
+        Workspace waiting(disk, save);
+        Check(PeekOf(waiting, t).at("intervalHours") == 23 && PeekOf(waiting, t).at("pending").at("intervalHours") == 8, "a later waiting change is left alone");
+    }
+    for (int hours : {1, 6, 8}) {
+        Workspace w(saved(hours), [](const Json&){});
+        Check(PeekOf(w, t).at("intervalHours") == hours, "8 hours or less untouched");
+    }
+    {
+        Workspace w(Workspace::Empty(), [](const Json&){});
+        SetPeek(w, 8, 12, t);
+        Check(PeekOf(w, t).at("intervalHours") == 12, "a new workspace keeps a longer interval");
+    }
+    {
+        auto doc = saved(23); doc["peekPending"] = {{"minutes", 5}, {"intervalHours", 8}, {"bonusPenaltyDays", 6}, {"effectiveAt", t + day}};
+        Workspace same(doc, [](const Json&){});
+        Check(!same.document().contains("peekPending") && PeekOf(same, t).at("intervalHours") == 8, "a waiting 8 hours has nothing left to do");
+        doc["peekPending"] = {{"minutes", 10}, {"intervalHours", 23}, {"effectiveAt", t + day}};
+        Workspace length(doc, [](const Json&){});
+        Check(PeekOf(length, t).at("minutes") == 5 && PeekOf(length, t + day).at("minutes") == 10 && PeekOf(length, t + day).at("intervalHours") == 8,
+            "a waiting longer peek keeps its date, with the corrected interval");
+        doc["peekPending"] = {{"minutes", 5}, {"intervalHours", 4}, {"effectiveAt", t + day}};
+        Workspace shorter(doc, [](const Json&){});
+        Check(PeekOf(shorter, t + day - 1).at("intervalHours") == 8 && PeekOf(shorter, t + day).at("intervalHours") == 4, "a waiting shorter interval keeps its date");
+    }
+    {
+        auto doc = saved(8); doc["peekIntervalCorrected"] = "yes";
+        Reject([&]{ Workspace broken(doc, [](const Json&){}); }, "damaged correction mark refused");
     }
 }
 int main() {
@@ -1161,6 +1209,7 @@ int main() {
         PeekTests();
         BonusPeekTests();
         PeekAmnestyTests();
+        PeekIntervalCorrectionTests();
         std::cout << checks << " workspace checks passed\n";
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }
