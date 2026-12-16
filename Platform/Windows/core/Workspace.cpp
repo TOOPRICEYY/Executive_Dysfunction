@@ -432,12 +432,13 @@ constexpr int kPeekMaximumBonusPenaltyDays = 14;
 constexpr size_t kPeekPenaltiesLimit = 256;
 // A saved cost's start may lie at most this far ahead of the host's clock.
 constexpr int64_t kPeekPenaltyClockSkew = 300;
-// A one-off amnesty for the owner's own testing (build 127, moved once in build 128): peek uses (`peekUses`,
+// A one-off amnesty for the owner's own testing (build 127, moved in builds 128 and 129; the last
+// move covers peeks the Mac filter never received, so they were counted but never opened): peek uses (`peekUses`,
 // `peekLastStartedAt`) and bonus peek costs (`peekPenalties`) that started before this fixed
-// instant, 2026-12-16T13:36:00Z, never count and are dropped on load. Not a reset path: the
+// instant, 2026-12-16T13:54:06Z, never count and are dropped on load. Not a reset path: the
 // cutoff is a fixed past instant, so reinstalling, downgrading or moving the clock cannot repeat
 // it. Running peeks (`peekActives`) and everything else are untouched. Apple: `peekAmnestyCutoff`.
-constexpr int64_t kPeekAmnestyCutoff = 1797428160;
+constexpr int64_t kPeekAmnestyCutoff = 1797429246;
 // A one-off correction (build 128): a time between peeks over 8 hours saved before it becomes 8 hours
 // at once, not after 4 days (the owner set 23 by accident, before stricter settings asked first).
 // `peekIntervalCorrected` in the document marks it done, and every document saved from then on

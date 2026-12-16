@@ -418,8 +418,9 @@ enum PeekIntervalCorrection {
 
 /// Peeks: each Blocking Group has its own, one per rolling interval on this
 /// device, a few minutes long. Peeking one group never uses another's.
-/// A one-off amnesty for the owner's own testing (build 127, moved once to a
-/// later instant in build 128): peek uses and
+/// A one-off amnesty for the owner's own testing (build 127, moved in builds
+/// 128 and 129; the last move covers peeks that were counted although the Mac
+/// filter never received them and so never opened): peek uses and
 /// bonus-peek costs that started before this fixed instant are treated as if
 /// they never happened, on every device, and pruned wherever they are kept.
 /// It is deliberately not a reset path: the cutoff is a fixed past instant, so
@@ -427,7 +428,7 @@ enum PeekIntervalCorrection {
 /// use or cost from then on counts as always. Running peeks are untouched
 /// (they are not uses), as are hall passes and temporary access. Windows has
 /// the same cutoff (`kPeekAmnestyCutoff` in Workspace.cpp).
-let peekAmnestyCutoff = Date(timeIntervalSince1970: 1_797_428_160) // 2026-12-16T13:36:00Z
+let peekAmnestyCutoff = Date(timeIntervalSince1970: 1_797_429_246) // 2026-12-16T13:54:06Z
 
 enum Peek {
     static let minutesRange = 1...30

@@ -605,7 +605,7 @@ Json SnapAt(const Workspace& w, int64_t now, size_t index) { return w.Snapshot(n
 std::string PeekReason(const Workspace& w, int64_t now, size_t index) { return SnapAt(w, now, index).at("peekEligible").value("reason", std::string()); }
 std::vector<std::string> Apps(const Workspace& w, int64_t now) { return w.ActiveApplications(now, 2, 600); }
 const std::string kProbe = "c:\\apps\\probe.exe", kOther = "c:\\apps\\other.exe";
-// Peek clocks start after the one-off peek amnesty (kPeekAmnestyCutoff, 2026-12-16T13:36:00Z),
+// Peek clocks start after the one-off peek amnesty (kPeekAmnestyCutoff, 2026-12-16T13:54:06Z),
 // before which no peek use or bonus cost counts.
 constexpr int64_t kAfterPeekAmnesty = 1800000000;
 void PeekTests() {
@@ -1062,9 +1062,9 @@ void BonusPeekTests() {
     }
 }
 // The one-off amnesty for the owner's testing: peek uses and bonus costs from before
-// 2026-12-16T13:36:00Z never count and are dropped on load; later ones count as always.
+// 2026-12-16T13:54:06Z never count and are dropped on load; later ones count as always.
 void PeekAmnestyTests() {
-    const int64_t cutoff = 1797428160, now = cutoff + 2 * 3600, day = 86400;
+    const int64_t cutoff = 1797429246, now = cutoff + 2 * 3600, day = 86400;
     Json saved = Workspace::Empty(); saved["enabled"] = true; saved["groups"].push_back(Group());
     saved["groups"].push_back(OtherGroup("other", "C:\\Apps\\other.exe"));
     saved["peekMinutes"] = 5; saved["peekIntervalHours"] = 23;

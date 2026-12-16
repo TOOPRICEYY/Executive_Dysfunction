@@ -793,7 +793,7 @@ final class PeekAmnestyTests: XCTestCase {
     }
 
     func testCutoffIsTheFixedInstant() {
-        XCTAssertEqual(ISO8601DateFormatter().string(from: peekAmnestyCutoff), "2026-12-16T13:36:00Z")
+        XCTAssertEqual(ISO8601DateFormatter().string(from: peekAmnestyCutoff), "2026-12-16T13:54:06Z")
     }
 
     func testPeekUsesBeforeTheCutoffNeverCountAndArePruned() throws {
