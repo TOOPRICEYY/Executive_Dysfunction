@@ -18,6 +18,17 @@ are connected. The rules the service enforces are summarized in `SPEC.md`:
   shortening the wait is a loosening that needs an unlock. The snapshot lists
   the durations the host accepts right now in `temporaryPolicy.durations` and
   each group's unlock progress in `unlock`.
+- Batch temporary access: one request can open several groups with a single
+  passage, as long as the longest any of them needs, after the longest of
+  their waits. While that access is open, strictly weaker groups (no longer a
+  passage, no longer a wait, and less on one of the two) can be added to it
+  without a new passage; they end with it, or sooner at their own maximum,
+  and ending it early ends them too.
+- Peek downtime: chosen hours of the week in which regular peeks cannot be
+  started on this PC. A bonus peek still can, after typing a 20-word passage,
+  at its usual cost. Adding hours applies at once; removing them takes 4
+  days. The setting is local to this PC, and changing the clock's time zone
+  does not open peeks for 4 days.
 - Turning enforcement off always remains possible, but needs a passage of at
   least 80 words (longer if an enabled group's change passage is longer) and
   is recorded in bypass history.

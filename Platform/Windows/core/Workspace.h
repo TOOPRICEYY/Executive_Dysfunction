@@ -32,7 +32,14 @@ private:
     // `now` lets the commit tidy device-local hall-pass state (lapsed uses, an ended pass, a raise now in force).
     void Commit(Json next, int64_t now);
     Json Challenge(const Json& command, int words, int64_t now, const std::string& title, const std::string& detail = {});
-    Json ApplyChallenge(const Json& command, int64_t now);
+    // `weekday` and `minute` (local) are needed by passages whose action depends on the schedule (a bonus peek).
+    Json ApplyChallenge(const Json& command, int64_t now, int weekday, int minute);
+    // Remembers the local UTC offset while peek downtime is configured (see PeekDowntimeReadings in Workspace.cpp).
+    void ObserveZone(int64_t now, int weekday, int minute);
+    // Batch temporary access: an anchor's record while its access is open, and whether a group may be added to it.
+    struct AddOffer { bool ok = false; std::string reason; int64_t until = 0; int minutes = 0; };
+    const Json* OpenAnchor(const std::string& anchorID, int64_t now) const;
+    AddOffer Addable(const std::string& anchorID, const Json& group, int64_t now) const;
     const Json& Group(const std::string& id) const;
     bool Unlocked(const Json& group, int64_t now) const;
     // Words a request of `minutes` needs now: the one-hour passage, doubled for requests longer than an hour.

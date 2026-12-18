@@ -1136,6 +1136,390 @@ void PeekIntervalCorrectionTests() {
         Reject([&]{ Workspace broken(doc, [](const Json&){}); }, "damaged correction mark refused");
     }
 }
+// Peek downtime and batch temporary access.
+int64_t MondayMidnight() {
+    int64_t days = (kAfterPeekAmnesty + 10000000) / 86400 + 1;
+    while ((4 + days) % 7 != 1) ++days; // 1970-01-01 was a Thursday; 1 = Monday when Sunday is 0.
+    return days * 86400;
+}
+// The local (weekday, minute) a PC at `offset` minutes from UTC shows at `now`.
+void LocalTime(int64_t now, int offset, int& weekday, int& minute) {
+    const int64_t week = (((now / 60 + offset + 4 * 1440) % 10080) + 10080) % 10080;
+    weekday = static_cast<int>(week / 1440) + 1; minute = static_cast<int>(week % 1440);
+}
+Json At(Workspace& w, Json command, int64_t now, int offset = 0) {
+    if (!command.contains("revision")) command["revision"] = std::to_string(w.document().at("revision").get<uint64_t>());
+    int weekday, minute; LocalTime(now, offset, weekday, minute);
+    return w.Handle(command, now, weekday, minute);
+}
+Json SnapshotAt(Workspace& w, int64_t now, int offset = 0) { return At(w, {{"type", "snapshot"}}, now, offset).at("snapshot"); }
+Json Window(const Json& days, int start, int end) { return {{"days", days}, {"start", start}, {"end", end}}; }
+Json SetDowntime(Workspace& w, const Json& windows, int64_t now, int offset = 0) {
+    return At(w, {{"type", "setPeekSettings"}, {"minutes", 8}, {"intervalHours", 8}, {"downtime", windows}}, now, offset);
+}
+int WordCount(const Json& passage) { std::istringstream in(passage.get<std::string>()); std::string word; int n = 0; while (in >> word) ++n; return n; }
+bool Has(const Json& list, const char* value) { for (const auto& item : list) if (item == value) return true; return false; }
+void PeekDowntimeTests() {
+    const int64_t monday = MondayMidnight(), hour = 3600, day = 86400, delay = 4 * day;
+    const Json weeknights = Json::array({Window({2, 3, 4, 5, 6}, 1320, 420)}); // Mon-Fri 22:00 to 07:00 the next day.
+    const Json everyNight = Json::array({Window({1, 2, 3, 4, 5, 6, 7}, 1320, 420)});
+    // Defaults: advertised, no windows, nothing stored; a document from before downtime reads as none.
+    {
+        Fixture f(0, monday); const auto s = SnapshotAt(f.w, monday + 23 * hour);
+        Check(Has(s.at("capabilities"), "peekDowntime") && s.at("peek").at("downtime") == Json::array() && !s.at("peek").contains("inDowntimeUntil")
+            && !s.at("peek").contains("pendingDowntime") && !s.at("groups")[0].at("bonusPeek").contains("passageWords"), "no downtime by default");
+        Check(s.at("groups")[0].at("peekEligible").at("ok") == true && !f.disk.contains("peekDowntime") && !f.disk.contains("peekZoneOffsets"), "nothing stored without downtime");
+        Json legacy = Workspace::Empty(); legacy["enabled"] = true; legacy["groups"].push_back(Group()); legacy["peekMinutes"] = 5;
+        Workspace old(legacy, [](auto&){});
+        const auto o = SnapshotAt(old, monday + 23 * hour);
+        Check(o.at("peek").at("downtime") == Json::array() && o.at("groups")[0].at("peekEligible").at("ok") == true, "a document without downtime has none");
+    }
+    // Coverage: days are the days a window starts on; one that crosses midnight runs into the next day.
+    {
+        Fixture f(0, monday); SetDowntime(f.w, weeknights, monday);
+        Check(f.disk.at("peekDowntime") == weeknights && !f.disk.contains("peekPending"), "adding downtime applies at once");
+        const auto inside = [&](int64_t at) { return SnapshotAt(f.w, at).at("peek").contains("inDowntimeUntil"); };
+        Check(!inside(monday + 21 * hour + 59 * 60) && inside(monday + 22 * hour), "downtime starts at its start");
+        Check(inside(monday + day + 7 * hour - 60) && !inside(monday + day + 7 * hour), "a window that crosses midnight ends the next morning");
+        Check(!inside(monday + 3 * hour), "Monday before dawn is Sunday's night, which is not a chosen day");
+        Check(inside(monday + 5 * day + 3 * hour) && !inside(monday + 5 * day + 23 * hour) && !inside(monday + 6 * day + 3 * hour),
+            "Friday's window covers Saturday before dawn; Saturday and Sunday nights are open");
+        const auto s = SnapshotAt(f.w, monday + 22 * hour + 30 * 60);
+        const std::string until = ISOTime(monday + day + 7 * hour), reason = "Peek downtime until " + until + ".";
+        Check(s.at("peek").at("inDowntimeUntil").get<std::string>() == until && s.at("peek").at("availableCount") == 0
+            && s.at("groups")[0].at("peekEligible").at("ok") == false && s.at("groups")[0].at("peekEligible").at("reason").get<std::string>() == reason,
+            "during downtime no group's regular peek is available, and it says until when");
+        Check(RejectsWith([&]{ At(f.w, {{"type", "usePeek"}, {"groupID", "test"}}, monday + 22 * hour + 30 * 60); }, "Test apps: " + reason)
+            && !f.disk.contains("peekUses"), "a regular peek is refused during downtime and uses nothing");
+        // Equal start and end is 24 hours.
+        Fixture g(0, monday); SetDowntime(g.w, Json::array({Window({4}, 600, 600)}), monday);
+        Check(!SnapshotAt(g.w, monday + 2 * day + 10 * hour - 60).at("peek").contains("inDowntimeUntil")
+            && SnapshotAt(g.w, monday + 2 * day + 10 * hour).at("peek").at("inDowntimeUntil").get<std::string>() == ISOTime(monday + 3 * day + 10 * hour),
+            "equal start and end covers 24 hours");
+        // The whole week: it never ends, so a week from now is reported.
+        Fixture h(0, monday); SetDowntime(h.w, Json::array({Window({1, 2, 3, 4, 5, 6, 7}, 0, 0)}), monday);
+        Check(SnapshotAt(h.w, monday + 5 * hour).at("peek").at("inDowntimeUntil").get<std::string>() == ISOTime(monday + 5 * hour + 7 * day), "downtime all week reports a week ahead");
+    }
+    // Malformed windows are refused.
+    {
+        Fixture f(0, monday);
+        Json many = Json::array(); for (int i = 0; i < 17; ++i) many.push_back(Window({1}, i, i + 1));
+        for (const Json& bad : {Json("x"), Json::array({Window(Json::array(), 0, 60)}), Json::array({Window({8}, 0, 60)}), Json::array({Window({2, 2}, 0, 60)}),
+            Json::array({Window({2}, 1440, 60)}), Json::array({Window({2}, 0, -1)}), Json::array({Json{{"days", {2}}, {"start", 1.5}, {"end", 60}}}), Json::array({Json{{"days", {2}}, {"start", 0}}}), many})
+            Reject([&]{ SetDowntime(f.w, bad, monday); }, "malformed downtime refused");
+        Check(!f.disk.contains("peekDowntime"), "a refused change stores nothing");
+    }
+    // Tighten at once, loosen after four days; a mixed change does both.
+    {
+        Fixture f(0, monday); SetDowntime(f.w, weeknights, monday);
+        SetDowntime(f.w, everyNight, monday + 60);
+        Check(f.disk.at("peekDowntime") == everyNight && !f.disk.contains("peekPending") && !SnapshotAt(f.w, monday + 60).at("peek").contains("pendingDowntime"),
+            "widening (a superset of the covered time) applies at once");
+        const Json later = Json::array({Window({1, 2, 3, 4, 5, 6, 7}, 1380, 420)}); // An hour less each night.
+        const auto reply = SetDowntime(f.w, later, monday + 120);
+        const auto& p = reply.at("snapshot").at("peek");
+        Check(p.at("downtime") == everyNight && p.at("pendingDowntime") == Json{{"windows", later}, {"effectiveAt", ISOTime(monday + 120 + delay)}}
+            && f.disk.at("peekDowntime") == everyNight, "shrinking waits four days");
+        Check(SnapshotAt(f.w, monday + 22 * hour + 60).at("peek").contains("inDowntimeUntil"), "the removed hour still counts while it waits");
+        // Asking again without `downtime` (or for the same) keeps what was asked for and its date.
+        At(f.w, {{"type", "setPeekSettings"}, {"minutes", 8}, {"intervalHours", 8}}, monday + 500);
+        SetDowntime(f.w, later, monday + 600);
+        Check(f.disk.at("peekPending").at("effectiveAt") == monday + 120 + delay && f.disk.at("peekPending").at("downtime") == later, "a waiting downtime change keeps its date");
+        const int64_t applied = monday + 120 + delay;
+        Check(SnapshotAt(f.w, applied - 1).at("peek").at("downtime") == everyNight && SnapshotAt(f.w, applied).at("peek").at("downtime") == later
+            && !SnapshotAt(f.w, applied).at("peek").contains("pendingDowntime"), "the shrink applies exactly four days later");
+        // Cancelling keeps the stricter windows.
+        Fixture c(0, monday); SetDowntime(c.w, everyNight, monday); SetDowntime(c.w, Json::array(), monday + 60);
+        Check(c.disk.at("peekDowntime") == everyNight && c.disk.at("peekPending").at("downtime") == Json::array(), "removing all downtime waits");
+        At(c.w, {{"type", "cancelPeekChange"}}, monday + 120);
+        Check(c.disk.at("peekDowntime") == everyNight && !c.disk.contains("peekPending") && SnapshotAt(c.w, monday + 60 + delay).at("peek").at("downtime") == everyNight,
+            "cancelling the change keeps the downtime");
+        // Mixed: new hours apply now, removed hours stay until the wait is over.
+        Fixture m(0, monday); SetDowntime(m.w, weeknights, monday);
+        const Json midday = Json::array({Window({3}, 600, 720)}); // Tuesday 10:00 to 12:00 only.
+        SetDowntime(m.w, midday, monday + 60);
+        Check(m.disk.at("peekDowntime") == Json::array({weeknights[0], midday[0]}) && m.disk.at("peekPending").at("downtime") == midday, "a mixed change covers both until the wait ends");
+        Check(SnapshotAt(m.w, monday + day + 11 * hour).at("peek").contains("inDowntimeUntil") && SnapshotAt(m.w, monday + 23 * hour).at("peek").contains("inDowntimeUntil"),
+            "the added and the removed hours are both in force meanwhile");
+        const auto after = SnapshotAt(m.w, monday + 7 * day + 23 * hour);
+        Check(after.at("peek").at("downtime") == midday && !after.at("peek").contains("inDowntimeUntil"), "after four days only the requested windows remain");
+        // A longer peek and wider downtime together: the downtime applies now, the length waits.
+        Fixture l(0, monday);
+        At(l.w, {{"type", "setPeekSettings"}, {"minutes", 12}, {"intervalHours", 8}, {"downtime", weeknights}}, monday);
+        Check(l.disk.at("peekDowntime") == weeknights && l.disk.at("peekMinutes") == 8 && l.disk.at("peekPending").at("minutes") == 12
+            && !SnapshotAt(l.w, monday + 60).at("peek").contains("pendingDowntime"), "tightening downtime is not held back by a waiting loosening");
+    }
+    // Damaged saved downtime is read the stricter way, never dropped.
+    {
+        Json damaged = Workspace::Empty(); damaged["enabled"] = true; damaged["groups"].push_back(Group()); damaged["peekDowntime"] = "none";
+        Workspace w(damaged, [](auto&){});
+        Check(SnapshotAt(w, monday + 12 * hour).at("peek").contains("inDowntimeUntil"), "unreadable downtime counts as the whole week");
+        damaged["peekDowntime"] = Json::array({Json{{"days", {9}}, {"start", "late"}, {"end", 5}}});
+        Workspace v(damaged, [](auto&){});
+        Check(v.document().at("peekDowntime") == Json::array({Window({1, 2, 3, 4, 5, 6, 7}, 0, 0)}), "a damaged window covers every day, all day");
+    }
+    // Bonus peeks during downtime: offered even with the regular peek unused, behind a 20-word passage, at the usual cost.
+    {
+        Fixture f(0, monday); SetDowntime(f.w, weeknights, monday);
+        const int64_t t = monday + 22 * hour + 600;
+        Check(RejectsWith([&]{ At(f.w, {{"type", "useBonusPeek"}, {"groupID", "test"}}, monday + 20 * hour); }, "Your regular peek is available")
+            && !SnapshotAt(f.w, monday + 20 * hour).at("groups")[0].at("bonusPeek").contains("passageWords"), "outside downtime a bonus peek is as before");
+        const auto offer = SnapshotAt(f.w, t).at("groups")[0].at("bonusPeek");
+        Check(offer == Json{{"ok", true}, {"minutes", 8}, {"cost", 2}, {"passageWords", 20}}, "bonus peek offered during downtime with its passage and cost");
+        const auto reply = At(f.w, {{"type", "useBonusPeek"}, {"groupID", "test"}}, t);
+        const auto challenge = reply.at("challenge");
+        Check(WordCount(challenge.at("passage")) == 20 && challenge.at("title") == "Bonus peek: Test apps" && Mentions(challenge.at("detail"), "costs 2 minutes"),
+            "the bonus peek asks for a 20-word passage first");
+        Check(!f.disk.contains("peekActives") && !f.disk.contains("peekPenalties") && f.disk.at("history").empty() && Blocked(f.w, t), "nothing opens and nothing is charged before the passage");
+        Check(RejectsRetryable([&]{ At(f.w, {{"type", "submitChallenge"}, {"challengeID", challenge.at("id")}, {"typed", "not the passage"}}, t + 30); })
+            && !f.disk.contains("peekActives") && !f.disk.contains("peekPenalties"), "a wrong passage opens nothing");
+        const auto done = At(f.w, {{"type", "submitChallenge"}, {"challengeID", challenge.at("id")}, {"typed", challenge.at("passage")}}, t + 60);
+        Check(f.disk.at("peekActives") == Json::array({{{"groupID", "test"}, {"startedAt", t + 60}, {"endsAt", t + 60 + 480}, {"minutes", 8}, {"bonus", true}}})
+            && f.disk.at("peekPenalties").size() == 1 && f.disk.at("peekPenalties")[0].at("minutes") == 2
+            && f.disk.at("peekPenalties")[0].at("expiresAt") == t + 60 + 4 * day && !f.disk.contains("peekUses"), "the verified passage starts the bonus peek and takes its cost");
+        Check(f.disk.at("history").size() == 1 && f.disk.at("history")[0].at("reason") == "bonusPeek" && f.disk.at("history")[0].at("bonusCostMinutes") == 2
+            && done.at("snapshot").at("peek").at("effectiveMinutes") == 6, "recorded as a bonus peek with its cost");
+        int weekday, minute; LocalTime(t + 120, 0, weekday, minute);
+        Check(f.w.ActiveApplications(t + 120, weekday, minute).empty() && f.w.ActiveApplications(t + 60 + 480, weekday, minute).size() == 1, "the bonus peek opens the group for its length");
+        Check(RejectsChallengeEnded([&]{ At(f.w, {{"type", "submitChallenge"}, {"challengeID", challenge.at("id")}, {"typed", challenge.at("passage")}}, t + 90); }), "a used passage cannot start another");
+        // A passage finished after downtime has ended, with the regular peek available, starts nothing.
+        Fixture e(0, monday); SetDowntime(e.w, weeknights, monday);
+        const auto late = At(e.w, {{"type", "useBonusPeek"}, {"groupID", "test"}}, monday + day + 7 * hour - 600).at("challenge");
+        Check(RejectsChallengeEnded([&]{ At(e.w, {{"type", "submitChallenge"}, {"challengeID", late.at("id")}, {"typed", late.at("passage")}}, monday + day + 7 * hour + 60); })
+            && !e.disk.contains("peekActives") && !e.disk.contains("peekPenalties"), "everything is checked again when the passage is submitted");
+    }
+    // A regular peek already running when downtime starts runs to its end.
+    {
+        Fixture f(0, monday); SetDowntime(f.w, weeknights, monday);
+        const int64_t t = monday + 22 * hour - 120;
+        At(f.w, {{"type", "usePeek"}, {"groupID", "test"}}, t);
+        const auto s = SnapshotAt(f.w, monday + 22 * hour + 60);
+        int weekday, minute; LocalTime(monday + 22 * hour + 60, 0, weekday, minute);
+        Check(s.at("peek").contains("inDowntimeUntil") && s.at("groups")[0].at("peekUntil").get<std::string>() == ISOTime(t + 480)
+            && f.w.ActiveApplications(monday + 22 * hour + 60, weekday, minute).empty() && f.w.ActiveApplications(t + 480, weekday, minute).size() == 1,
+            "a peek running when downtime starts runs to its end");
+    }
+    // Moving the clock's zone does not open peeks: an offset seen in the last four days still counts.
+    {
+        Fixture f(0, monday); SetDowntime(f.w, everyNight, monday);
+        Check(f.disk.at("peekZoneOffsets") == Json::array({{{"offset", 0}, {"seenAt", monday}}}), "the offset downtime was set under is remembered at once");
+        SnapshotAt(f.w, monday + 22 * hour + 600);
+        Check(f.disk.at("peekZoneOffsets").size() == 1 && f.disk.at("peekZoneOffsets")[0].at("offset") == 0, "the local offset is remembered while downtime is set");
+        const auto revision = f.disk.at("revision");
+        // 22:30 UTC, but the PC now claims a zone three hours behind (19:30 local).
+        const auto moved = SnapshotAt(f.w, monday + 22 * hour + 1800, -180);
+        Check(moved.at("groups")[0].at("peekEligible").at("ok") == false && moved.at("peek").at("inDowntimeUntil").get<std::string>() == ISOTime(monday + day + 10 * hour),
+            "the earlier zone's downtime still applies, until both readings are clear");
+        Check(f.disk.at("peekZoneOffsets").size() == 2 && f.disk.at("revision") == revision, "the new offset is remembered too, without a new revision");
+        Check(RejectsWith([&]{ At(f.w, {{"type", "usePeek"}, {"groupID", "test"}}, monday + 22 * hour + 1800, -180); }, "Peek downtime until"), "a regular peek stays refused after the zone moves");
+        // A PC that never showed the other zone is judged by its own local time alone.
+        Fixture g(0, monday); SetDowntime(g.w, everyNight, monday, -180);
+        Check(SnapshotAt(g.w, monday + 22 * hour + 1800, -180).at("groups")[0].at("peekEligible").at("ok") == true, "local time alone decides when no other zone was seen");
+        // Four days (and the hourly refresh) after an offset was last seen it no longer counts.
+        Check(SnapshotAt(f.w, monday + 4 * day + 22 * hour + 1800, -180).at("groups")[0].at("peekEligible").at("ok") == false, "an offset still counts just inside four days");
+        Check(SnapshotAt(f.w, monday + 5 * day + 22 * hour + 1800, -180).at("groups")[0].at("peekEligible").at("ok") == true, "an offset not seen for more than four days no longer counts");
+    }
+}
+Json BatchGroup(const std::string& id, int words, int wait, int maximum = 60) {
+    auto g = Group(); g["id"] = id; g["name"] = id; g["applications"] = {"C:\\Apps\\" + id + ".exe"};
+    g["temporaryPolicy"] = {{"allowed", true}, {"words", words}, {"maximumMinutes", maximum}, {"resetDays", 2}, {"waitMinutes", wait}};
+    return g;
+}
+struct BatchFixture {
+    Json disk = Workspace::Empty();
+    Workspace w{Workspace::Empty(), [this](const Json& value){ disk = value; }};
+    BatchFixture(const std::vector<Json>& groups, int64_t now) {
+        for (const auto& group : groups) Run(w, {{"type", "saveGroup"}, {"group", group}}, now);
+        Run(w, {{"type", "setEnforcement"}, {"enabled", true}}, now);
+    }
+    Json group(const std::string& id, int64_t now) const {
+        const Json snapshot = w.Snapshot(now, 2, 600);
+        for (const auto& g : snapshot.at("groups")) if (g.at("id") == id) return g;
+        throw std::runtime_error("no such group in the snapshot");
+    }
+    Json request(const Json& ids, int minutes, int64_t now) {
+        Json command{{"type", "requestTemporaryAccess"}, {"groupID", ids[0]}, {"minutes", minutes}, {"reason", "conscious"}};
+        if (ids.size() > 1) command["groupIDs"] = ids;
+        return Run(w, command, now).at("challenge");
+    }
+    Json open(const Json& ids, int minutes, int64_t now) { return Submit(w, request(ids, minutes, now), now); }
+    Json add(const std::string& anchor, const Json& ids, int64_t now) { return Run(w, {{"type", "addToTemporaryAccess"}, {"anchorGroupID", anchor}, {"groupIDs", ids}}, now); }
+};
+Json WithoutID(Json entry) { entry.erase("id"); return entry; }
+void BatchAccessTests() {
+    const int64_t t = 3000000;
+    // One challenge for several groups: the longest passage and the longest wait among them.
+    {
+        BatchFixture f({BatchGroup("a", 40, 0), BatchGroup("b", 20, 10), BatchGroup("c", 30, 5)}, t);
+        Check(Has(f.w.Snapshot(t, 2, 600).at("capabilities"), "batchAccess"), "batch access advertised");
+        const auto c = f.request({"a", "b", "c"}, 30, t);
+        Check(c.at("batch") == Json{{"groupIDs", {"a", "b", "c"}}, {"minutes", 30}, {"words", 40}, {"waitMinutes", 10}, {"wordsSetBy", "a"}, {"waitSetBy", "b"}}
+            && WordCount(c.at("passage")) == 40 && c.at("title") == "Temporary access: 3 groups" && Mentions(c.at("detail"), "set by a") && Mentions(c.at("detail"), "set by b"),
+            "the combined challenge is the maximum of each component and names who sets it");
+        Check(f.disk.at("pauses").empty(), "nothing opens before the passage");
+        Submit(f.w, c, t);
+        for (const char* id : {"a", "b", "c"})
+            Check(f.disk.at("pauses").at(id) == Json{{"opensAt", t + 600}, {"until", t + 600 + 1800}, {"total", 30}, {"grants", 1}}
+                && f.disk.at("backoff").at(id) == Json{{"started", t}, {"grants", 1}}, "each group records its own pause and backoff, opening after the combined wait");
+        Check(f.disk.at("history").size() == 3 && f.disk.at("history")[1].at("groupID") == "b" && f.disk.at("history")[1].at("reason") == "conscious"
+            && f.disk.at("history")[1].at("reflection") == "Read one intentional article", "each group gets its own history entry");
+        // The group that sets the wait is recorded exactly as its own solo request would be.
+        BatchFixture solo({BatchGroup("a", 40, 0), BatchGroup("b", 20, 10), BatchGroup("c", 30, 5)}, t);
+        solo.open({"b"}, 30, t);
+        Check(solo.disk.at("pauses").at("b") == f.disk.at("pauses").at("b") && solo.disk.at("backoff").at("b") == f.disk.at("backoff").at("b")
+            && WithoutID(solo.disk.at("history")[0]) == WithoutID(f.disk.at("history")[1]), "per-group accounting is identical to a solo request");
+        Check(f.group("b", t + 700).at("temporaryPassageWords") == solo.group("b", t + 700).at("temporaryPassageWords")
+            && f.group("b", t + 700).at("temporaryPassageWords") == 40, "the next passage grows exactly as after a solo grant");
+        // The anchor is the group that itself needed the most words, with its OWN wait, not the batch's.
+        Check(f.disk.at("batches").size() == 1 && f.disk.at("batches").at("a").at("words") == 40 && f.disk.at("batches").at("a").at("wait") == 0, "the anchor keeps its own requirement");
+        Check(!f.w.Snapshot(t + 599, 2, 600).contains("accessBatches") && !f.group("a", t + 599).contains("suspendedUntil"), "nothing is open, and no anchor is listed, during the wait");
+        Check(f.w.Snapshot(t + 600, 2, 600).at("accessBatches") == Json::array({{{"anchorGroupID", "a"}, {"untilAt", ISOTime(t + 2400)}, {"groupIDs", Json::array()}}}), "the open anchor is listed");
+        // No group waits: no waitSetBy.
+        BatchFixture n({BatchGroup("a", 40, 0, 480), BatchGroup("b", 20, 0, 480)}, t);
+        const auto plain = n.request({"b", "a"}, 120, t);
+        Check(!plain.at("batch").contains("waitSetBy") && plain.at("batch").at("waitMinutes") == 0 && plain.at("batch").at("words") == 80, "a long request doubles the combined passage");
+    }
+    // Refused requests, and all or nothing.
+    {
+        auto off = BatchGroup("off", 20, 0); off["temporaryPolicy"]["allowed"] = false;
+        BatchFixture f({BatchGroup("a", 40, 0), BatchGroup("b", 20, 10), off, BatchGroup("short", 20, 0, 10)}, t);
+        const auto ask = [&](const Json& ids, const char* primary = "a") {
+            Run(f.w, {{"type", "requestTemporaryAccess"}, {"groupID", primary}, {"groupIDs", ids}, {"minutes", 30}, {"reason", "conscious"}}, t); };
+        Check(RejectsWith([&]{ ask({"a", "off"}); }, "off: This group's saved policy does not allow temporary access."), "a group with temporary access off cannot be batched");
+        Check(RejectsWith([&]{ ask({"a", "short"}); }, "short: Choose an allowed duration."), "every group must accept the duration on its own");
+        Reject([&]{ ask({"a"}); }, "a batch needs two groups"); Reject([&]{ ask({"a", "a"}); }, "a batch names each group once");
+        Reject([&]{ ask({"b", "short"}); }, "a batch must include the requested group"); Reject([&]{ ask({"a", "missing"}); }, "a batch names existing groups");
+        Json many = Json::array(); for (int i = 0; i < 17; ++i) many.push_back(i == 0 ? "a" : "b");
+        Reject([&]{ ask(many); }, "a batch names at most 16 groups");
+        Check(f.disk.at("pauses").empty() && f.disk.at("backoff").empty() && f.disk.at("history").empty(), "refused batches grant nothing");
+        // A group whose scheduled access would end before the batch's wait does: refused at the request...
+        BatchFixture g({BatchGroup("x", 20, 0), BatchGroup("y", 20, 10)}, t);
+        g.open({"x"}, 30, t);
+        const auto c = g.request({"x", "y"}, 10, t + 60);
+        Check(c.at("batch").at("words") == 40 && c.at("batch").at("wordsSetBy") == "x", "a group already open sets the passage with its doubled length");
+        // ...and when time has passed, at the passage: nothing is granted to any group.
+        const auto before = g.disk;
+        Check(RejectsChallengeEnded([&]{ Submit(g.w, c, t + 1300); }) && g.disk == before && !g.disk.at("pauses").contains("y") && !g.disk.at("backoff").contains("y"),
+            "if one group fails when the passage is submitted, none is opened");
+        Check(RejectsWith([&]{ g.request({"x", "y"}, 10, t + 1300); }, "x: Access is already scheduled."), "the same refusal a solo request gets, naming the group");
+    }
+    // Adding to a running access: only strictly weaker groups, judged against the anchor.
+    {
+        auto off = BatchGroup("off", 20, 0); off["temporaryPolicy"]["allowed"] = false;
+        BatchFixture f({BatchGroup("s", 40, 10), BatchGroup("w1", 20, 0), BatchGroup("same", 40, 10), BatchGroup("lesswait", 40, 5), BatchGroup("morewords", 60, 0),
+            BatchGroup("morewait", 20, 20), off, BatchGroup("lesswords", 20, 10), BatchGroup("short", 20, 0, 10)}, t);
+        f.open({"s"}, 30, t);
+        const int64_t opens = t + 600, until = t + 2400, now = opens + 60;
+        Check(!f.group("w1", t + 1).contains("batchAddable") && RejectsWith([&]{ f.add("s", {"w1"}, t + 1); }, "no longer open"), "nothing can be added while the anchor is still waiting");
+        const auto addable = [&](const char* id) { return f.group(id, now).at("batchAddable"); };
+        Check(addable("w1") == Json{{"ok", true}, {"anchorGroupID", "s"}, {"untilAt", ISOTime(until)}}, "fewer words and a shorter wait: addable until the anchor ends");
+        Check(addable("lesswait").at("ok") == true && addable("lesswords").at("ok") == true, "strictly less on one component and equal on the other is weaker");
+        Check(addable("same").at("ok") == false && addable("same").at("reason") == "Same requirement as s. Only weaker groups can be added.", "an equal group is not strictly weaker");
+        Check(addable("morewords").at("ok") == false && addable("morewords").at("reason") == "Needs a 60-word passage; s took 40.", "a longer passage is not weaker");
+        Check(addable("morewait").at("ok") == false && addable("morewait").at("reason") == "Waits 20 min; s waited 10.", "a longer wait is not weaker");
+        Check(addable("off").at("ok") == false && addable("off").at("reason") == "Temporary access is off for this group.", "a group with temporary access off is excluded");
+        Check(addable("short").at("ok") == true && addable("short").at("untilAt").get<std::string>() == ISOTime(now + 600), "a group's own maximum ends it earlier");
+        Check(!f.group("s", now).contains("batchAddable"), "the anchor itself is not offered");
+        for (const char* id : {"same", "morewords", "morewait", "off"}) Reject([&]{ f.add("s", {id}, now); }, "a group that is not strictly weaker cannot be added");
+        const auto untouched = f.disk;
+        Check(RejectsWith([&]{ f.add("s", {"lesswait", "same"}, now); }, "same: Same requirement") && f.disk == untouched, "one refused group refuses the whole add");
+        Reject([&]{ f.add("s", {"w1", "w1"}, now); }, "an add names each group once"); Reject([&]{ f.add("s", Json::array(), now); }, "an add names a group");
+        Reject([&]{ f.add("s", {"s"}, now); }, "the anchor cannot be added to itself");
+        const auto reply = f.add("s", {"w1", "short"}, now);
+        Check(Mentions(reply.at("message"), "Added w1 and short"), "the add says what it opened");
+        Check(f.disk.at("pauses").at("w1") == Json{{"opensAt", now}, {"until", until}, {"total", 29}, {"grants", 1}, {"added", true}}, "an added group ends with the anchor and is charged the time that was left");
+        Check(f.disk.at("pauses").at("short") == Json{{"opensAt", now}, {"until", now + 600}, {"total", 10}, {"grants", 1}, {"added", true}}, "an added group never passes its own maximum");
+        Check(f.disk.at("backoff").at("w1") == Json{{"started", now}, {"grants", 1}} && f.disk.at("backoff").at("short") == Json{{"started", now}, {"grants", 1}},
+            "an added group records its backoff as a grant of its own");
+        const auto& last = f.disk.at("history").back();
+        Check(f.disk.at("history").size() == 3 && last.at("groupID") == "short" && last.at("reason") == "unspecified" && last.at("startedAt").get<std::string>() == ISOTime(now)
+            && last.at("endsAt").get<std::string>() == ISOTime(now + 600), "an added group gets its own history entry");
+        Check(f.group("w1", now).at("status") == "suspended" && f.group("w1", now).at("suspendedUntil").get<std::string>() == ISOTime(until)
+            && f.group("w1", until).at("status") == "blocking", "the added group is open until the anchor's end, no longer");
+        Check(f.group("w1", now + 60).at("temporaryPassageWords") == 40, "its next passage has grown as after any grant");
+        Check(f.w.Snapshot(now, 2, 600).at("accessBatches") == Json::array({{{"anchorGroupID", "s"}, {"untilAt", ISOTime(until)}, {"groupIDs", {"w1", "short"}}}}), "the batch lists what was added");
+        // No chaining: an added group is not an anchor, so nothing is judged against it.
+        Check(!f.disk.at("batches").contains("w1") && f.group("w1", now).at("batchAddable").at("ok") == false && f.group("w1", now).at("batchAddable").at("reason") == "Already open."
+            && f.group("w1", now).at("batchAddable").at("anchorGroupID") == "s" && f.group("lesswords", now).at("batchAddable").at("anchorGroupID") == "s"
+            && RejectsWith([&]{ f.add("w1", {"lesswords"}, now); }, "no longer open"), "an added group gives nothing to add against");
+        // Extending the anchor later never extends what was added, and never raises what it is judged by.
+        f.open({"s"}, 10, now + 120);
+        Check(f.disk.at("pauses").at("s").at("until") == until + 600 && f.disk.at("pauses").at("w1").at("until") == until && f.disk.at("batches").at("s").at("words") == 40
+            && f.disk.at("batches").at("s").at("added").size() == 2, "extending the anchor leaves added groups and its record as they were");
+        // The add-on that ran out is no longer listed.
+        Check(f.w.Snapshot(now + 600, 2, 600).at("accessBatches")[0].at("groupIDs") == Json::array({"w1"}), "an ended add-on leaves the list");
+        // Ending the anchor early ends what was added to it.
+        const auto cancelled = Run(f.w, {{"type", "cancelTemporaryAccess"}, {"groupID", "s"}}, now + 180);
+        Check(!f.disk.at("pauses").contains("s") && !f.disk.at("pauses").contains("w1") && !f.disk.contains("batches")
+            && Mentions(cancelled.at("message"), "added to it ended too") && !cancelled.at("snapshot").contains("accessBatches")
+            && f.group("w1", now + 180).at("status") == "blocking", "ending the anchor early ends the added groups");
+        Check(f.disk.at("backoff").at("w1").at("grants") == 1, "ending early gives no backoff back");
+    }
+    // Ending an added group alone leaves the anchor; a changed or ended anchor takes no more groups.
+    {
+        BatchFixture f({BatchGroup("s", 40, 0), BatchGroup("w1", 20, 0), BatchGroup("w2", 20, 0)}, t);
+        f.open({"s"}, 30, t); f.add("s", {"w1"}, t + 60);
+        Run(f.w, {{"type", "cancelTemporaryAccess"}, {"groupID", "w1"}}, t + 120);
+        Check(f.disk.at("pauses").contains("s") && f.disk.at("batches").at("s").at("added").empty() && f.group("w2", t + 120).at("batchAddable").at("ok") == true,
+            "ending an added group leaves the anchor open");
+        Check(f.group("w1", t + 120).at("batchAddable").at("ok") == false && Mentions(f.group("w1", t + 120).at("batchAddable").at("reason"), "Same requirement"),
+            "a group whose backoff has grown to the anchor's passage is no longer weaker");
+        Check(!f.group("w2", t + 1800).contains("batchAddable") && RejectsWith([&]{ f.add("s", {"w2"}, t + 1800); }, "no longer open"), "nothing can be added once the anchor has ended");
+        auto stricter = BatchGroup("s", 60, 0);
+        Run(f.w, {{"type", "saveGroup"}, {"group", stricter}}, t + 180);
+        Check(f.disk.at("pauses").contains("s") && !f.group("w2", t + 180).contains("batchAddable") && !f.w.Snapshot(t + 180, 2, 600).contains("accessBatches")
+            && RejectsWith([&]{ f.add("s", {"w2"}, t + 180); }, "no longer open"), "a change to the anchor's policy ends adding to it");
+    }
+    // The passage compared is the one the group would need for the time that is left.
+    {
+        BatchFixture f({BatchGroup("s", 40, 0, 480), BatchGroup("w", 40, 0, 480), BatchGroup("light", 20, 0, 480)}, t);
+        f.open({"s"}, 120, t);
+        Check(f.disk.at("batches").at("s").at("words") == 80, "a long request records its doubled passage");
+        Check(f.group("w", t + 60).at("batchAddable").at("ok") == false && Mentions(f.group("w", t + 60).at("batchAddable").at("reason"), "Same requirement"),
+            "with more than an hour left the group needs its own long passage");
+        Check(f.group("w", t + 3600).at("batchAddable").at("ok") == true && f.group("light", t + 60).at("batchAddable").at("ok") == true, "with an hour or less left it needs less");
+    }
+    // A batch's anchor: the other members are not anchors, and the anchor's own wait (not the batch's) is the bar.
+    {
+        BatchFixture f({BatchGroup("a", 40, 0), BatchGroup("b", 20, 10), BatchGroup("c", 20, 5), BatchGroup("d", 20, 0)}, t);
+        f.open({"a", "b"}, 30, t);
+        const int64_t now = t + 660;
+        Check(f.group("c", now).at("batchAddable") == Json{{"ok", false}, {"reason", "Waits 5 min; a waited 0."}, {"anchorGroupID", "a"}, {"untilAt", ISOTime(t + 2400)}},
+            "a wait longer than the anchor's own is not weaker, though the batch waited longer");
+        Check(f.group("d", now).at("batchAddable").at("ok") == true && RejectsWith([&]{ f.add("b", {"d"}, now); }, "no longer open"), "only the anchor of a batch takes add-ons");
+        // Ending the anchor leaves the groups started with it; they were opened by the challenge itself.
+        f.add("a", {"d"}, now);
+        Run(f.w, {{"type", "cancelTemporaryAccess"}, {"groupID", "a"}}, now + 60);
+        Check(f.disk.at("pauses").contains("b") && !f.disk.at("pauses").contains("d") && !f.disk.at("pauses").contains("a"), "ending the anchor ends add-ons, not co-started groups");
+    }
+    // An added group that later extends itself with its own challenge still does not become an anchor.
+    {
+        BatchFixture f({BatchGroup("s", 40, 0), BatchGroup("w1", 30, 0), BatchGroup("w2", 20, 0)}, t);
+        f.open({"s"}, 30, t); f.add("s", {"w1"}, t + 60);
+        f.open({"w1"}, 10, t + 120);
+        Check(f.disk.at("pauses").at("w1").at("until") == t + 1800 + 600 && f.disk.at("pauses").at("w1").at("added") == true && !f.disk.at("batches").contains("w1")
+            && f.disk.at("batches").at("s").at("added").empty(), "an add-on extended by its own challenge is on its own, and still no anchor");
+        Check(f.group("w2", t + 1900).contains("batchAddable") == false && RejectsWith([&]{ f.add("w1", {"w2"}, t + 1900); }, "no longer open"), "nothing chains from it after the anchor ends");
+        Run(f.w, {{"type", "cancelTemporaryAccess"}, {"groupID", "s"}}, t + 180);
+        Check(f.disk.at("pauses").contains("w1"), "ending the anchor leaves an access the group extended itself");
+        // Once that access is over, a fresh request of its own makes it an anchor like any group.
+        f.open({"w1"}, 10, t + 90000);
+        Check(f.disk.at("batches").contains("w1") && !f.disk.at("pauses").at("w1").contains("added"), "a later access of its own is an anchor again");
+    }
+    // A damaged batch record is dropped (nothing can then be added); deleting an anchor ends its add-ons.
+    {
+        BatchFixture f({BatchGroup("s", 40, 0), BatchGroup("w1", 20, 0)}, t);
+        f.open({"s"}, 30, t);
+        Json damaged = f.disk; damaged["batches"]["s"]["words"] = "many";
+        Workspace w(damaged, [](auto&){});
+        Check(!w.Snapshot(t + 60, 2, 600).contains("accessBatches") && !w.Snapshot(t + 60, 2, 600).at("groups")[1].contains("batchAddable"), "a damaged batch record offers nothing");
+        auto open = BatchGroup("s", 40, 0); open["changePolicy"] = {{"kind", "none"}, {"words", 20}, {"delayDays", 0}};
+        BatchFixture g({open, BatchGroup("w1", 20, 0)}, t);
+        g.open({"s"}, 30, t); g.add("s", {"w1"}, t + 60);
+        Run(g.w, {{"type", "deleteGroup"}, {"groupID", "s"}}, t + 120);
+        Check(!g.disk.at("pauses").contains("w1") && !g.disk.contains("batches"), "deleting the anchor ends what was added to it");
+    }
+}
 int main() {
     try {
         int64_t now = 1000000; Json disk = Workspace::Empty(); bool failSave = false;
@@ -1210,6 +1594,8 @@ int main() {
         BonusPeekTests();
         PeekAmnestyTests();
         PeekIntervalCorrectionTests();
+        PeekDowntimeTests();
+        BatchAccessTests();
         std::cout << checks << " workspace checks passed\n";
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

@@ -4,6 +4,7 @@
 #include <array>
 #include <bitset>
 #include <cctype>
+#include <cmath>
 #include <codecvt>
 #include <ctime>
 #include <iomanip>
@@ -264,6 +265,8 @@ constexpr int64_t kHallPassRaiseDelay = kHallPassWindow;
 constexpr int64_t kPeekLooseningDelay = 4 * 86400;
 constexpr size_t kHallPassUsesLimit = 64;
 constexpr size_t kHallPassGroupsLimit = 256;
+// Most groups one batch temporary-access request, or one add to a running access, may name.
+constexpr size_t kBatchGroupsLimit = 16;
 void ValidateHallPassState(const Json& doc) {
     Require(!doc.contains("hallPassesPerWeek") || Integer(doc.at("hallPassesPerWeek"), 0, 7), "Invalid saved hall pass setting.");
     if (doc.contains("hallPassesPerWeekPending")) {
@@ -445,7 +448,88 @@ constexpr int64_t kPeekAmnestyCutoff = 1797429246;
 // carries it (build 127 keeps fields it does not know), so a longer interval chosen later stays and
 // no clock, downgrade or reinstall brings the correction back. Apple: `PeekIntervalCorrection`.
 constexpr int kPeekCorrectedIntervalHours = 8;
+int64_t Saturated(const Json& value);
 struct PeekSettings { int minutes; int intervalHours; int bonusPenaltyDays; };
+// Peek downtime: hours of the local week in which no regular peek can start on any group (one already
+// running runs to its end). A bonus peek still can, even where the regular peek is unused, at its usual
+// cost, after a typed 20-word passage. Stored only in this device's document (Windows does not sync it):
+// `peekDowntime` ([{days, start, end}], absent: none): `days` are the days a window starts on (1-7,
+// Sunday = 1, distinct), `start`/`end` minutes after local midnight (0-1439); an end at or before the
+// start crosses midnight, equal means 24 hours; at most 16 windows. `peekPending` may hold `downtime`.
+// What a change adds to the covered minutes of the week applies at once; what it removes waits 4 days
+// with the other peek settings. `peekZoneOffsets` ([{offset, seenAt}]) is described at PeekDowntimeReadings.
+constexpr int kWeekMinutes = 7 * 1440;
+constexpr size_t kPeekDowntimeWindowsLimit = 16;
+constexpr int kPeekDowntimePassageWords = 20;
+constexpr int64_t kPeekZoneRetention = 4 * 86400;
+constexpr int64_t kPeekZoneRefresh = 3600;
+constexpr size_t kPeekZoneLimit = 8;
+using WeekCoverage = std::bitset<kWeekMinutes>;
+// A window from a command: anything malformed is refused. Rebuilt field by field.
+Json CleanDowntime(const Json& value) {
+    Require(value.is_array() && value.size() <= kPeekDowntimeWindowsLimit, "Choose at most 16 peek downtime windows.");
+    Json result = Json::array();
+    for (const auto& window : value) {
+        Require(window.is_object() && window.contains("days") && window.at("days").is_array() && !window.at("days").empty() && window.at("days").size() <= 7
+            && window.contains("start") && Integer(window.at("start"), 0, 1439) && window.contains("end") && Integer(window.at("end"), 0, 1439),
+            "Each peek downtime window needs its days, a start and an end.");
+        std::set<int> days;
+        for (const auto& day : window.at("days")) Require(Integer(day, 1, 7) && days.insert(day.get<int>()).second, "Each peek downtime window needs distinct days.");
+        result.push_back({{"days", days}, {"start", window.at("start").get<int>()}, {"end", window.at("end").get<int>()}});
+    }
+    return result;
+}
+// Saved windows that do not read cleanly are never dropped, since dropping would open regular peeks:
+// each damaged part is read the stricter way (unreadable days: every day; unreadable times: 24 hours;
+// not a list, or more than 16: the whole week).
+Json RepairDowntime(const Json& value) {
+    const Json everyDay{1, 2, 3, 4, 5, 6, 7};
+    const Json wholeWeek = Json::array({{{"days", everyDay}, {"start", 0}, {"end", 0}}});
+    if (!value.is_array() || value.size() > kPeekDowntimeWindowsLimit) return wholeWeek;
+    Json result = Json::array();
+    for (const auto& window : value) {
+        if (!window.is_object()) { result.push_back(wholeWeek[0]); continue; }
+        std::set<int> days;
+        if (window.contains("days") && window.at("days").is_array()) for (const auto& day : window.at("days")) if (Integer(day, 1, 7)) days.insert(day.get<int>());
+        const bool times = window.contains("start") && window.at("start").is_number_integer() && window.contains("end") && window.at("end").is_number_integer();
+        const int start = times ? static_cast<int>(std::clamp<int64_t>(Saturated(window.at("start")), 0, 1439)) : 0;
+        const int end = times ? static_cast<int>(std::clamp<int64_t>(Saturated(window.at("end")), 0, 1439)) : 0;
+        result.push_back({{"days", days.empty() ? everyDay : Json(days)}, {"start", start}, {"end", end}});
+    }
+    return result;
+}
+// The minutes of the local week (Sunday 00:00 = 0) the windows cover.
+WeekCoverage DowntimeCoverage(const Json& windows) {
+    WeekCoverage covered;
+    for (const auto& window : windows) {
+        const int start = window.at("start").get<int>(), end = window.at("end").get<int>();
+        const int length = end > start ? end - start : end + 1440 - start;
+        for (const auto& day : window.at("days")) {
+            const int first = (day.get<int>() - 1) * 1440 + start;
+            for (int i = 0; i < length; ++i) covered.set(static_cast<size_t>((first + i) % kWeekMinutes));
+        }
+    }
+    return covered;
+}
+bool CoversAll(const WeekCoverage& larger, const WeekCoverage& smaller) { return (smaller & ~larger).none(); }
+// Windows that cover exactly `covered`: one per run within a day, days with the same run merged.
+Json WindowsFromCoverage(const WeekCoverage& covered) {
+    std::vector<std::pair<std::pair<int, int>, std::set<int>>> runs;
+    for (int day = 0; day < 7; ++day) for (int m = 0; m < 1440;) {
+        if (!covered[static_cast<size_t>(day * 1440 + m)]) { ++m; continue; }
+        int end = m; while (end < 1440 && covered[static_cast<size_t>(day * 1440 + end)]) ++end;
+        const std::pair<int, int> key{m, end % 1440};
+        auto found = std::find_if(runs.begin(), runs.end(), [&](const auto& run) { return run.first == key; });
+        if (found == runs.end()) runs.push_back({key, {day + 1}}); else found->second.insert(day + 1);
+        m = end;
+    }
+    Json result = Json::array();
+    for (const auto& run : runs) result.push_back({{"days", run.second}, {"start", run.first.first}, {"end", run.first.second}});
+    return result;
+}
+// Forward declarations: both are defined with the other peek readers below.
+Json PeekDowntime(const Json& doc, int64_t now);
+int64_t PeekDowntimeUntil(const Json& doc, int64_t now, int weekday, int minute);
 bool PeekGroupID(const Json& value) { return value.is_string() && !value.get<std::string>().empty() && value.get<std::string>().size() <= 80; }
 void ValidatePeekState(const Json& doc) {
     Require(!doc.contains("peekMinutes") || Integer(doc.at("peekMinutes"), 1, kPeekMaximumMinutes), "Invalid saved peek setting.");
@@ -540,7 +624,8 @@ void CorrectPeekInterval(Json& doc) {
     const int days = doc.value("peekBonusPenaltyDays", kPeekDefaultBonusPenaltyDays);
     if (pending.at("minutes").get<int>() == doc.value("peekMinutes", kPeekDefaultMinutes)
         && pending.at("intervalHours").get<int>() == doc.value("peekIntervalHours", kPeekDefaultIntervalHours)
-        && pending.value("bonusPenaltyDays", days) == days) doc.erase("peekPending");
+        && pending.value("bonusPenaltyDays", days) == days
+        && (!pending.contains("downtime") || pending.at("downtime") == doc.value("peekDowntime", Json::array()))) doc.erase("peekPending");
 }
 // The length and interval in force at `now`: a loosening applies whole once its 4 days have passed.
 PeekSettings PeekInForce(const Json& doc, int64_t now) {
@@ -553,6 +638,67 @@ PeekSettings PeekInForce(const Json& doc, int64_t now) {
     return {doc.contains("peekMinutes") ? doc.at("peekMinutes").get<int>() : kPeekDefaultMinutes,
         doc.contains("peekIntervalHours") ? doc.at("peekIntervalHours").get<int>() : kPeekDefaultIntervalHours, days};
 }
+// The downtime windows in force at `now`: a waiting change applies whole once its 4 days have passed.
+Json PeekDowntime(const Json& doc, int64_t now) {
+    if (doc.contains("peekPending")) {
+        const auto& pending = doc.at("peekPending");
+        if (now >= pending.at("effectiveAt").get<int64_t>() && pending.contains("downtime")) return pending.at("downtime");
+    }
+    return doc.value("peekDowntime", Json::array());
+}
+// Whether any downtime is in force or waiting, so the zone record below is kept only when it matters.
+bool PeekDowntimeConfigured(const Json& doc) {
+    return !doc.value("peekDowntime", Json::array()).empty()
+        || (doc.contains("peekPending") && !doc.at("peekPending").value("downtime", Json::array()).empty());
+}
+int UtcMinuteOfWeek(int64_t now) {
+    const int64_t minutes = now >= 0 ? now / 60 : -((-now + 59) / 60);
+    // 1970-01-01 was a Thursday: minute 4 * 1440 of a week that starts on Sunday.
+    return static_cast<int>((((minutes + 4 * 1440) % kWeekMinutes) + kWeekMinutes) % kWeekMinutes);
+}
+// The local UTC offset the host's (weekday, minute) implies, to the nearest 15 minutes, in (-3.5, 3.5] days.
+int LocalOffsetMinutes(int64_t now, int weekday, int minute) {
+    int difference = (((weekday - 1) * 1440 + minute - UtcMinuteOfWeek(now)) % kWeekMinutes + kWeekMinutes) % kWeekMinutes;
+    if (difference > kWeekMinutes / 2) difference -= kWeekMinutes;
+    return static_cast<int>(std::lround(difference / 15.0)) * 15;
+}
+// Every reading of "what minute of the local week is it" that downtime is judged by. Changing the PC's
+// clock or time zone must not open regular peeks, so the host's local time is not the only reading:
+// each UTC offset the service has seen (`peekZoneOffsets`, derived from the time it is handed) keeps
+// counting for 4 days after it was last seen, and downtime is in force if ANY reading falls inside a
+// window (the stricter reading). After real travel that means the old zone's hours also count for 4
+// days, the same wait as loosening the setting itself. A record dated ahead of `now` (the clock was
+// moved back) still counts. At most 8 offsets are kept, the least recently seen dropped first.
+std::vector<int> PeekDowntimeReadings(const Json& doc, int64_t now, int weekday, int minute) {
+    std::vector<int> readings{(((weekday - 1) * 1440 + minute) % kWeekMinutes + kWeekMinutes) % kWeekMinutes};
+    if (doc.contains("peekZoneOffsets")) for (const auto& zone : doc.at("peekZoneOffsets")) {
+        if (now - kPeekZoneRetention - kPeekZoneRefresh >= zone.at("seenAt").get<int64_t>()) continue;
+        readings.push_back(((UtcMinuteOfWeek(now) + zone.at("offset").get<int>()) % kWeekMinutes + kWeekMinutes) % kWeekMinutes);
+    }
+    return readings;
+}
+// While downtime is in force: when it ends (the end of the covered run, followed through every
+// reading; a week from now when it never ends). 0 when it is not in force.
+int64_t PeekDowntimeUntil(const Json& doc, int64_t now, int weekday, int minute) {
+    const Json windows = PeekDowntime(doc, now);
+    if (windows.empty()) return 0;
+    const auto covered = DowntimeCoverage(windows);
+    if (covered.none()) return 0;
+    const auto readings = PeekDowntimeReadings(doc, now, weekday, minute);
+    int total = 0;
+    for (int pass = 0; pass < 32 && total < kWeekMinutes; ++pass) {
+        int longest = 0;
+        for (const int reading : readings) {
+            int run = 0;
+            while (run < kWeekMinutes && covered[static_cast<size_t>((reading + total + run) % kWeekMinutes)]) ++run;
+            longest = std::max(longest, run);
+        }
+        if (longest == 0) break;
+        total = std::min(kWeekMinutes, total + longest);
+    }
+    return total == 0 ? 0 : now - (((now % 60) + 60) % 60) + static_cast<int64_t>(total) * 60;
+}
+std::string PeekDowntimeReason(int64_t until) { return "Peek downtime until " + ISOTime(until) + "."; }
 // A saved integer, with a value past int64 read as the largest int64 rather than wrapping.
 int64_t Saturated(const Json& value) {
     if (value.is_number_unsigned() && value.get<uint64_t>() > static_cast<uint64_t>(INT64_MAX)) return INT64_MAX;
@@ -630,6 +776,11 @@ Json PeekEligible(const Json& doc, const Json& group, int64_t now, int weekday, 
         const auto reason = "A peek is running until " + ISOTime(end) + ".";
         return Eligibility(reason.c_str());
     }
+    // Downtime refuses every regular peek, whatever its own interval says. Bonus peeks pass `interval` false.
+    if (const int64_t downtime = interval ? PeekDowntimeUntil(doc, now, weekday, minute) : 0; downtime != 0) {
+        const auto reason = PeekDowntimeReason(downtime);
+        return Eligibility(reason.c_str());
+    }
     if (const int64_t availableAt = PeekAvailableAt(doc, id, now); interval && availableAt != 0) {
         const auto reason = "Next peek at " + ISOTime(availableAt) + ".";
         return Eligibility(reason.c_str());
@@ -641,13 +792,16 @@ Json PeekEligible(const Json& doc, const Json& group, int64_t now, int weekday, 
 // `minutes` (the effective length L) and `cost` (ceil(L/5)).
 Json BonusPeekEligible(const Json& doc, const Json& group, int64_t now, int weekday, int minute) {
     auto result = PeekEligible(doc, group, now, weekday, minute, false);
+    // During downtime a bonus peek is offered even where the regular peek is unused, behind a passage.
+    const bool downtime = PeekDowntimeUntil(doc, now, weekday, minute) != 0;
     if (result.at("ok").get<bool>()) {
-        if (PeekAvailableAt(doc, group.at("id").get<std::string>(), now) == 0) result = Eligibility("Your regular peek is available.");
+        if (!downtime && PeekAvailableAt(doc, group.at("id").get<std::string>(), now) == 0) result = Eligibility("Your regular peek is available.");
         else if (PeekEffectiveMinutes(doc, now) - PeekBonusCost(PeekEffectiveMinutes(doc, now)) < 1) result = Eligibility("Peeks are already at 1 minute.");
         else if (doc.contains("peekPenalties") && doc.at("peekPenalties").size() >= kPeekPenaltiesLimit) result = Eligibility("Too many bonus peek costs are recorded.");
     }
     const int minutes = PeekEffectiveMinutes(doc, now);
     result["minutes"] = minutes; result["cost"] = PeekBonusCost(minutes);
+    if (downtime) result["passageWords"] = kPeekDowntimePassageWords;
     return result;
 }
 // Why no group can be peeked on this device at all, in the host's words; empty otherwise.
@@ -662,7 +816,15 @@ void NormalizePeek(Json& doc, int64_t now) {
         const int minutes = doc.at("peekPending").at("minutes").get<int>(), hours = doc.at("peekPending").at("intervalHours").get<int>();
         doc["peekMinutes"] = minutes; doc["peekIntervalHours"] = hours;
         if (doc.at("peekPending").contains("bonusPenaltyDays")) doc["peekBonusPenaltyDays"] = doc.at("peekPending").at("bonusPenaltyDays");
+        if (doc.at("peekPending").contains("downtime")) doc["peekDowntime"] = doc.at("peekPending").at("downtime");
         doc.erase("peekPending");
+    }
+    if (doc.contains("peekDowntime") && doc.at("peekDowntime").empty()) doc.erase("peekDowntime");
+    if (doc.contains("peekZoneOffsets")) {
+        Json kept = Json::array();
+        if (PeekDowntimeConfigured(doc)) for (const auto& zone : doc.at("peekZoneOffsets"))
+            if (now - kPeekZoneRetention - kPeekZoneRefresh < zone.at("seenAt").get<int64_t>()) kept.push_back(zone);
+        if (kept.empty()) doc.erase("peekZoneOffsets"); else doc["peekZoneOffsets"] = std::move(kept);
     }
     MigratePeek(doc);
     // Costs are saved as clamped (so a start far ahead is fixed once, not re-clamped forever) and
@@ -734,6 +896,16 @@ Json PeekSnapshot(const Json& doc, int64_t now, int weekday, int minute) {
         if (now < effectiveAt && pending.value("bonusPenaltyDays", settings.bonusPenaltyDays) != settings.bonusPenaltyDays)
             result["pendingBonusPenaltyDays"] = {{"value", pending.at("bonusPenaltyDays")}, {"effectiveAt", ISOTime(effectiveAt)}};
     }
+    const Json downtime = PeekDowntime(doc, now);
+    result["downtime"] = downtime;
+    if (doc.contains("peekPending") && doc.at("peekPending").contains("downtime")) {
+        const auto& pending = doc.at("peekPending");
+        const int64_t effectiveAt = pending.at("effectiveAt").get<int64_t>();
+        // Reported only while it would uncover something that is covered now.
+        if (now < effectiveAt && !CoversAll(DowntimeCoverage(pending.at("downtime")), DowntimeCoverage(downtime)))
+            result["pendingDowntime"] = {{"windows", pending.at("downtime")}, {"effectiveAt", ISOTime(effectiveAt)}};
+    }
+    if (const int64_t until = PeekDowntimeUntil(doc, now, weekday, minute); until != 0) result["inDowntimeUntil"] = ISOTime(until);
     // Every peek running now on a group that still exists, each with its own end.
     if (doc.contains("peekActives")) for (const auto& active : doc.at("peekActives")) {
         if (!PeekRunning(active, now)) continue;
@@ -745,6 +917,84 @@ Json PeekSnapshot(const Json& doc, int64_t now, int weekday, int minute) {
         activePeeks.push_back(std::move(entry));
     }
     if (!activePeeks.empty()) result["activePeeks"] = std::move(activePeeks);
+    return result;
+}
+// Starts the bonus peek `eligible` (an ok BonusPeekEligible) describes, in `next`, with its cost and its
+// bypass entry. Returns the end and the cost's expiry.
+std::pair<int64_t, int64_t> StartBonusPeek(Json& next, const Json& doc, const Json& group, const Json& eligible, int64_t now) {
+    const auto groupID = group.at("id").get<std::string>();
+    const int minutes = eligible.at("minutes").get<int>(), cost = eligible.at("cost").get<int>();
+    const int64_t endsAt = now + static_cast<int64_t>(minutes) * 60;
+    const int64_t expiresAt = now + static_cast<int64_t>(PeekInForce(doc, now).bonusPenaltyDays) * 86400;
+    if (!next.contains("peekActives")) next["peekActives"] = Json::array();
+    next["peekActives"].push_back({{"groupID", groupID}, {"startedAt", now}, {"endsAt", endsAt}, {"minutes", minutes}, {"bonus", true}});
+    if (!next.contains("peekPenalties")) next["peekPenalties"] = Json::array();
+    next["peekPenalties"].push_back({{"id", NewIdentifier()}, {"startedAt", now}, {"minutes", cost}, {"expiresAt", expiresAt}});
+    next["history"].push_back({{"id", NewIdentifier()}, {"groupID", groupID}, {"groupName", group.at("name")},
+        {"startedAt", ISOTime(now)}, {"endsAt", ISOTime(endsAt)}, {"reason", "bonusPeek"}, {"bonusCostMinutes", cost}});
+    return {endsAt, expiresAt};
+}
+// One grant's entry in a group's backoff history, exactly as every temporary-access grant records it.
+void RecordBackoff(Json& next, const Json& group, int64_t now) {
+    const auto& reset = group.at("temporaryPolicy").at("resetDays");
+    if (reset.is_null()) return;
+    const auto groupID = group.at("id").get<std::string>();
+    auto history = next["backoff"].value(groupID, Json{{"started", now}, {"grants", 0}});
+    if (now >= history.at("started").get<int64_t>() + reset.get<int64_t>() * 86400) history = {{"started", now}, {"grants", 0}};
+    history["grants"] = std::min(38400, history.at("grants").get<int>() + 1); next["backoff"][groupID] = history;
+}
+// Batch temporary access. `batches` ({anchorGroupID: {words, wait, policy, added: [{id, until}]}}) is
+// device-local: an anchor is a group whose temporary-access challenge was performed here, with the
+// passage words and wait that group itself needed then, a copy of its policy (a later change to it ends
+// adding), and the groups added to its access since with the end each was given. Added groups never
+// get a record, so nothing can be added against them (no chaining).
+bool BatchRecordValid(const Json& record) {
+    if (!record.is_object() || !record.contains("words") || !Integer(record.at("words"), 1, kMaximumPassageWords)
+        || !record.contains("wait") || !Integer(record.at("wait"), 0, 1440) || !record.contains("policy") || !record.at("policy").is_object()
+        || !record.contains("added") || !record.at("added").is_array() || record.at("added").size() > 256) return false;
+    for (const auto& added : record.at("added"))
+        if (!added.is_object() || !added.contains("id") || !PeekGroupID(added.at("id")) || !added.contains("until") || !added.at("until").is_number_integer()) return false;
+    return true;
+}
+// Whether `added` (an entry of a record's list) still has the pause it was given.
+bool AddedLive(const Json& doc, const Json& added, int64_t now) {
+    const auto id = added.at("id").get<std::string>();
+    return PauseLive(doc, id, now) && PauseUntil(doc, id) == added.at("until").get<int64_t>();
+}
+// Ends an anchor's batch in `next`: every added group that still has the pause it was given is closed
+// with it, and the record goes. Also takes `id` out of any other anchor's added list.
+bool EndBatch(Json& next, const std::string& id, int64_t now) {
+    if (!next.contains("batches")) return false;
+    bool ended = false;
+    if (next.at("batches").contains(id)) {
+        for (const auto& added : next.at("batches").at(id).at("added"))
+            if (AddedLive(next, added, now)) { next["pauses"].erase(added.at("id").get<std::string>()); ended = true; }
+        next["batches"].erase(id);
+    }
+    for (auto& record : next["batches"]) {
+        Json kept = Json::array();
+        for (const auto& added : record.at("added")) if (added.at("id") != id) kept.push_back(added);
+        record["added"] = std::move(kept);
+    }
+    return ended;
+}
+// Tidied before every commit: a record goes with its anchor's pause or group, an added entry with its pause.
+void NormalizeBatches(Json& doc, int64_t now) {
+    if (!doc.contains("batches")) return;
+    std::set<std::string> ids;
+    for (const auto& group : doc.at("groups")) ids.insert(group.at("id").get<std::string>());
+    Json kept = Json::object();
+    for (auto it = doc.at("batches").begin(); it != doc.at("batches").end(); ++it) {
+        if (!ids.contains(it.key()) || !PauseLive(doc, it.key(), now)) continue;
+        Json record = it.value(), added = Json::array();
+        for (const auto& entry : record.at("added")) if (ids.contains(entry.at("id").get<std::string>()) && AddedLive(doc, entry, now)) added.push_back(entry);
+        record["added"] = std::move(added); kept[it.key()] = std::move(record);
+    }
+    if (kept.empty()) doc.erase("batches"); else doc["batches"] = std::move(kept);
+}
+std::string JoinedNames(const std::vector<std::string>& names) {
+    std::string result;
+    for (size_t i = 0; i < names.size(); ++i) result += (i == 0 ? "" : i + 1 == names.size() ? " and " : ", ") + names[i];
     return result;
 }
 }
@@ -790,6 +1040,28 @@ Workspace::Workspace(Json document, Save save) : document_(std::move(document)),
     for (const auto* key : {"pauses", "unlocks", "backoff"}) Require(document_.at(key).is_object(), "Invalid saved authorization state.");
     Require(document_.at("history").is_array() && document_.at("history").size() <= 10000, "Invalid saved history.");
     ValidateHallPassState(document_);
+    // Damaged downtime is read the stricter way, never refused or dropped (see RepairDowntime). A waiting
+    // change that does not read cleanly asks for nothing new: it keeps the windows in force.
+    if (document_.contains("peekDowntime")) document_["peekDowntime"] = RepairDowntime(document_.at("peekDowntime"));
+    if (document_.contains("peekPending") && document_.at("peekPending").is_object() && document_.at("peekPending").contains("downtime")) {
+        try { document_["peekPending"]["downtime"] = CleanDowntime(document_.at("peekPending").at("downtime")); }
+        catch (const std::exception&) { document_["peekPending"]["downtime"] = document_.value("peekDowntime", Json::array()); }
+    }
+    if (document_.contains("peekZoneOffsets")) {
+        Json kept = Json::array();
+        if (document_.at("peekZoneOffsets").is_array()) for (const auto& zone : document_.at("peekZoneOffsets"))
+            if (kept.size() < kPeekZoneLimit && zone.is_object() && zone.contains("offset") && Integer(zone.at("offset"), -kWeekMinutes, kWeekMinutes)
+                && zone.contains("seenAt") && zone.at("seenAt").is_number_integer())
+                kept.push_back({{"offset", zone.at("offset").get<int>()}, {"seenAt", Saturated(zone.at("seenAt"))}});
+        document_["peekZoneOffsets"] = std::move(kept);
+    }
+    // A batch record that does not read cleanly is dropped: without it nothing can be added to an access.
+    if (document_.contains("batches")) {
+        Json kept = Json::object();
+        if (document_.at("batches").is_object()) for (auto it = document_.at("batches").begin(); it != document_.at("batches").end(); ++it)
+            if (BatchRecordValid(it.value())) kept[it.key()] = it.value();
+        document_["batches"] = std::move(kept);
+    }
     ValidatePeekState(document_);
     // A legacy shared peek becomes one running peek per group; saved at the next commit.
     MigratePeek(document_);
@@ -797,7 +1069,7 @@ Workspace::Workspace(Json document, Save save) : document_(std::move(document)),
     ValidatePeekState(document_);
 }
 void Workspace::Commit(Json next, int64_t now) {
-    NormalizeHallPass(next, now); NormalizePeek(next, now);
+    NormalizeHallPass(next, now); NormalizePeek(next, now); NormalizeBatches(next, now);
     std::set<std::string> applications;
     for (const auto& group : next.at("groups")) for (const auto& path : group.at("applications")) applications.insert(Fold(path.get<std::string>()));
     Require(applications.size() <= ED_GUARD_MAX_RULES, "A workspace supports at most 256 distinct application paths.");
@@ -873,7 +1145,65 @@ Json Workspace::Challenge(const Json& command, int words, int64_t now, const std
     return {{"challenge", {{"id", id}, {"title", title}, {"passage", passage}, {"expiresAt", ISOTime(now + lifetime)},
         {"detail", detail.empty() ? standard : detail + " " + standard}}}};
 }
-Json Workspace::ApplyChallenge(const Json& command, int64_t now) {
+// Records the UTC offset the host's local time implies (see PeekDowntimeReadings), only while some
+// downtime is configured. Saved without a new revision: it changes no setting, so open dialogs and
+// passages stay valid. Refreshed at most hourly.
+void Workspace::ObserveZone(int64_t now, int weekday, int minute) {
+    if (weekday < 1 || weekday > 7 || minute < 0 || minute > 1439 || !PeekDowntimeConfigured(document_)) return;
+    const int offset = LocalOffsetMinutes(now, weekday, minute);
+    Json zones = document_.value("peekZoneOffsets", Json::array());
+    bool found = false;
+    for (auto& zone : zones) if (zone.at("offset") == offset) {
+        found = true;
+        if (now - zone.at("seenAt").get<int64_t>() < kPeekZoneRefresh) return; // Fresh enough, or dated ahead: keep it.
+        zone["seenAt"] = now;
+    }
+    if (!found) zones.push_back({{"offset", offset}, {"seenAt", now}});
+    while (zones.size() > kPeekZoneLimit) {
+        size_t oldest = 0;
+        for (size_t i = 1; i < zones.size(); ++i) if (zones[i].at("seenAt").get<int64_t>() < zones[oldest].at("seenAt").get<int64_t>()) oldest = i;
+        zones.erase(zones.begin() + static_cast<Json::difference_type>(oldest));
+    }
+    auto next = document_; next["peekZoneOffsets"] = std::move(zones);
+    try { save_(next); } catch (const std::exception&) {} // Kept in memory either way; the next commit saves it.
+    document_ = std::move(next);
+}
+// The anchor's record while its access is open (not merely pending) and the record still describes it.
+const Json* Workspace::OpenAnchor(const std::string& anchorID, int64_t now) const {
+    if (!document_.contains("batches") || !document_.at("batches").contains(anchorID) || !PauseOpen(document_, anchorID, now)) return nullptr;
+    const auto& record = document_.at("batches").at(anchorID);
+    for (const auto& group : document_.at("groups"))
+        if (group.at("id") == anchorID) return group.at("temporaryPolicy") == record.at("policy") ? &record : nullptr;
+    return nullptr;
+}
+// Whether `group` can join the open anchor's access with no new challenge. It must be STRICTLY weaker
+// than the anchor: the passage it would need now for the time that is left no longer than the one the
+// anchor itself needed, its wait no longer than the anchor's own, and at least one of the two less.
+// It ends with the anchor, or sooner where its own session maximum leaves less. Nothing a request of
+// its own would be refused for is allowed here: temporary access off, or access already open or scheduled.
+Workspace::AddOffer Workspace::Addable(const std::string& anchorID, const Json& group, int64_t now) const {
+    AddOffer offer;
+    const Json* record = OpenAnchor(anchorID, now);
+    if (record == nullptr) { offer.reason = "That temporary access is no longer open."; return offer; }
+    const auto id = group.at("id").get<std::string>(); const auto& policy = group.at("temporaryPolicy");
+    const std::string anchorName = Group(anchorID).at("name").get<std::string>();
+    const int64_t anchorUntil = PauseUntil(document_, anchorID);
+    const int remaining = static_cast<int>(std::min<int64_t>(480, (anchorUntil - now + 59) / 60));
+    const int charged = std::max(1, std::min(remaining, policy.at("maximumMinutes").get<int>()));
+    offer.until = std::min(anchorUntil, now + static_cast<int64_t>(charged) * 60); offer.minutes = charged;
+    const int words = PassageWords(group, now, remaining), wait = WaitMinutes(policy);
+    const int anchorWords = record->at("words").get<int>(), anchorWait = record->at("wait").get<int>();
+    if (id == anchorID) offer.reason = "This is the group the access was opened with.";
+    else if (PauseOpen(document_, id, now)) offer.reason = "Already open.";
+    else if (PauseLive(document_, id, now)) offer.reason = "Access is already scheduled.";
+    else if (!policy.at("allowed").get<bool>()) offer.reason = "Temporary access is off for this group.";
+    else if (words > anchorWords) offer.reason = "Needs a " + std::to_string(words) + "-word passage; " + anchorName + " took " + std::to_string(anchorWords) + ".";
+    else if (wait > anchorWait) offer.reason = "Waits " + std::to_string(wait) + " min; " + anchorName + " waited " + std::to_string(anchorWait) + ".";
+    else if (words == anchorWords && wait == anchorWait) offer.reason = "Same requirement as " + anchorName + ". Only weaker groups can be added.";
+    else offer.ok = true;
+    return offer;
+}
+Json Workspace::ApplyChallenge(const Json& command, int64_t now, int weekday, int minute) {
     const auto id = Text(command.at("challengeID"), 80);
     RequireChallengeActive(challenges_.contains(id), "This passage expired or was already used. Request a new one.");
     const auto challenge = challenges_.at(id);
@@ -920,40 +1250,78 @@ Json Workspace::ApplyChallenge(const Json& command, int64_t now) {
         const bool unlockedNow = days == 0 || (policy.at("kind") == "checkpoints" && unlock.at("confirmations").get<int>() >= days);
         message = unlockedNow ? "Editing is unlocked for 24 hours." : "Unlock request recorded. Blocking continues during the waiting period; daily policies require their checkpoints.";
     } else if (type == "requestTemporaryAccess") {
-        const auto groupID = action.at("groupID").get<std::string>(); const auto& group = Group(groupID);
-        RequireChallengeActive(group.at("temporaryPolicy").at("allowed").get<bool>(), "Temporary access is no longer allowed.");
         const int minutes = action.at("minutes");
-        // Accept passages that are at least as long as currently required (e.g. if a live pause expired while typing).
-        RequireChallengeActive(challenge.at("words").get<int>() >= PassageWords(group, now, minutes), "Passage length changed. Request a new passage.");
-        const int wait = WaitMinutes(group.at("temporaryPolicy"));
-        const auto existing = next["pauses"].value(groupID, Json::object()); const bool continuing = PauseLive(document_, groupID, now);
-        // Time passes while typing: re-check that the wait would not leave a gap after the scheduled access.
-        const int64_t previous = PauseUntil(document_, groupID), opening = now + static_cast<int64_t>(wait) * 60;
-        if (continuing && opening > previous) throw ChallengeEndedError(AlreadyScheduled(previous, now));
-        const int total = (continuing ? existing.at("total").get<int>() : 0) + minutes;
-        RequireChallengeActive(total <= group.at("temporaryPolicy").at("maximumMinutes").get<int>(), "This allowance session would exceed its saved maximum.");
-        // Stacking never opens earlier: a live pause keeps its opensAt and only extends its end.
-        const int64_t opensAt = continuing ? PauseOpensAt(document_, groupID) : opening;
-        const int64_t until = (continuing ? previous : opening) + static_cast<int64_t>(minutes) * 60;
-        next["pauses"][groupID] = {{"opensAt", opensAt}, {"until", until}, {"total", total}, {"grants", continuing ? existing.at("grants").get<int>() + 1 : 1}};
-        const auto& reset = group.at("temporaryPolicy").at("resetDays");
-        if (!reset.is_null()) {
-            auto history = next["backoff"].value(groupID, Json{{"started", now}, {"grants", 0}});
-            if (now >= history.at("started").get<int64_t>() + reset.get<int64_t>() * 86400) history = {{"started", now}, {"grants", 0}};
-            history["grants"] = std::min(38400, history.at("grants").get<int>() + 1); next["backoff"][groupID] = history;
+        // A batch names every group; one passage, as long as the longest any of them needs, opens them all
+        // after the longest of their waits. Each group is still checked and recorded exactly as on its own,
+        // and nothing is granted unless every group passes (an exception leaves `next` uncommitted).
+        const bool batch = action.contains("groupIDs");
+        const Json ids = batch ? action.at("groupIDs") : Json::array({action.at("groupID")});
+        int wait = 0;
+        for (const auto& item : ids) wait = std::max(wait, WaitMinutes(Group(item.get<std::string>()).at("temporaryPolicy")));
+        std::string anchorID; int anchorWords = 0, anchorWait = 0;
+        for (const auto& item : ids) {
+            const auto groupID = item.get<std::string>(); const auto& group = Group(groupID);
+            const std::string prefix = batch ? group.at("name").get<std::string>() + ": " : std::string();
+            const auto ended = [&](bool condition, const char* text) { if (!condition) throw ChallengeEndedError(prefix + text); };
+            ended(group.at("temporaryPolicy").at("allowed").get<bool>(), "Temporary access is no longer allowed.");
+            // Accept passages that are at least as long as currently required (e.g. if a live pause expired while typing).
+            const int words = PassageWords(group, now, minutes), ownWait = WaitMinutes(group.at("temporaryPolicy"));
+            ended(challenge.at("words").get<int>() >= words, "Passage length changed. Request a new passage.");
+            const auto existing = next["pauses"].value(groupID, Json::object()); const bool continuing = PauseLive(document_, groupID, now);
+            // Time passes while typing: re-check that the wait would not leave a gap after the scheduled access.
+            const int64_t previous = PauseUntil(document_, groupID), opening = now + static_cast<int64_t>(wait) * 60;
+            if (continuing && opening > previous) throw ChallengeEndedError(prefix + AlreadyScheduled(previous, now));
+            const int total = (continuing ? existing.at("total").get<int>() : 0) + minutes;
+            ended(total <= group.at("temporaryPolicy").at("maximumMinutes").get<int>(), "This allowance session would exceed its saved maximum.");
+            // Stacking never opens earlier: a live pause keeps its opensAt and only extends its end.
+            const int64_t opensAt = continuing ? PauseOpensAt(document_, groupID) : opening;
+            const int64_t until = (continuing ? previous : opening) + static_cast<int64_t>(minutes) * 60;
+            // An access that began as an add-on stays marked however it is extended: it never becomes an anchor.
+            const bool addOn = continuing && existing.contains("added");
+            next["pauses"][groupID] = {{"opensAt", opensAt}, {"until", until}, {"total", total}, {"grants", continuing ? existing.at("grants").get<int>() + 1 : 1}};
+            if (addOn) next["pauses"][groupID]["added"] = true;
+            RecordBackoff(next, group, now);
+            next["history"].push_back({{"id", NewIdentifier()}, {"groupID", groupID}, {"groupName", group.at("name")},
+                {"startedAt", ISOTime(std::max(now, opensAt))}, {"endsAt", ISOTime(until)}, {"reason", action.at("reason")}, {"reflection", action.at("reflection")}});
+            // The anchor: the group that itself needed the most words (then the longest wait, then the first named).
+            if (!addOn && (anchorID.empty() || words > anchorWords || (words == anchorWords && ownWait > anchorWait))) { anchorID = groupID; anchorWords = words; anchorWait = ownWait; }
+            // A group that starts a new access here is no longer whatever it was before: not an anchor, not added.
+            if (!continuing) EndBatch(next, groupID, now);
         }
-        next["history"].push_back({{"id", NewIdentifier()}, {"groupID", groupID}, {"groupName", group.at("name")},
-            {"startedAt", ISOTime(std::max(now, opensAt))}, {"endsAt", ISOTime(until)}, {"reason", action.at("reason")}, {"reflection", action.at("reflection")}});
-        message = wait > 0 ? "Temporary access opens in " + Minutes(wait) + " and lasts " + Minutes(minutes) + "."
-            : "Temporary access granted for " + Minutes(minutes) + ".";
+        // What can later be added is judged against what the anchor group ITSELF needed, never the
+        // batch's combined maximum, and never more than an earlier challenge in the same access proved.
+        if (!anchorID.empty()) {
+            Json record{{"words", anchorWords}, {"wait", anchorWait}, {"policy", Group(anchorID).at("temporaryPolicy")}, {"added", Json::array()}};
+            if (next.contains("batches") && next.at("batches").contains(anchorID)) {
+                const auto& old = next.at("batches").at(anchorID);
+                record["words"] = std::min(anchorWords, old.at("words").get<int>()); record["wait"] = std::min(anchorWait, old.at("wait").get<int>());
+                record["added"] = old.at("added");
+            }
+            next["batches"][anchorID] = std::move(record);
+        }
+        const std::string scope = batch ? " for " + std::to_string(ids.size()) + " groups" : std::string();
+        message = wait > 0 ? "Temporary access opens in " + Minutes(wait) + " and lasts " + Minutes(minutes) + scope + "."
+            : "Temporary access granted for " + Minutes(minutes) + scope + ".";
+    } else if (type == "useBonusPeek") {
+        // The downtime passage was typed: everything is checked again now, and only then does the bonus
+        // peek start and its cost count.
+        const auto& group = Group(action.at("groupID").get<std::string>());
+        const auto unavailable = PeekUnavailable(document_);
+        if (!unavailable.empty()) throw ChallengeEndedError(unavailable);
+        const Json eligible = BonusPeekEligible(document_, group, now, weekday, minute);
+        if (!eligible.at("ok").get<bool>()) throw ChallengeEndedError(group.at("name").get<std::string>() + ": " + eligible.at("reason").get<std::string>());
+        const auto [endsAt, expiresAt] = StartBonusPeek(next, document_, group, eligible, now);
+        message = "Bonus peek: " + group.at("name").get<std::string>() + " open on this device until " + ISOTime(endsAt) + ". These "
+            + Minutes(eligible.at("cost").get<int>()) + " come back at " + ISOTime(expiresAt) + ".";
     } else throw std::runtime_error("Unknown passage action.");
     Commit(std::move(next), now); return {{"message", message}};
 }
 Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute) {
     const auto type = Text(command.at("type"));
+    ObserveZone(now, weekday, minute);
     if (type == "snapshot") return {{"snapshot", Snapshot(now, weekday, minute)}};
     Json reply;
-    if (type == "submitChallenge") reply = ApplyChallenge(command, now);
+    if (type == "submitChallenge") reply = ApplyChallenge(command, now, weekday, minute);
     else {
         Require(command.at("revision") == std::to_string(document_.at("revision").get<uint64_t>()), "Settings changed. Close this dialog and refresh before saving.");
         // The groups a hall pass names: a non-empty list of distinct existing groups, each eligible now.
@@ -983,6 +1351,7 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
             Require(Unlocked(group, now), "Unlock this group before deleting it.");
             auto next = document_;
             auto& groups = next["groups"]; groups.erase(std::remove_if(groups.begin(), groups.end(), [&](const auto& g){ return g.at("id") == id; }), groups.end());
+            EndBatch(next, id, now);
             next["pauses"].erase(id); next["unlocks"].erase(id); Commit(std::move(next), now); reply["message"] = "Blocking group deleted.";
         } else if (type == "setEnforcement") {
             Require(command.at("enabled").is_boolean(), "Invalid enforcement value.");
@@ -996,29 +1365,93 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
             }
             auto next = document_; next["enabled"] = command.at("enabled"); Commit(std::move(next), now); reply["message"] = "Application enforcement setting saved. Check the filter status for acknowledgement.";
         } else if (type == "requestTemporaryAccess") {
-            const auto& group = Group(Text(command.at("groupID"))); const auto& policy = group.at("temporaryPolicy");
-            Require(policy.at("allowed").get<bool>(), "This group's saved policy does not allow temporary access.");
+            const auto primary = Group(Text(command.at("groupID"))).at("id").get<std::string>();
+            // With `groupIDs`: every group to open with this one request, `groupID` included.
+            const bool batch = command.contains("groupIDs");
+            Json ids = Json::array({primary});
+            if (batch) {
+                const auto& requested = command.at("groupIDs");
+                Require(requested.is_array() && requested.size() >= 2 && requested.size() <= kBatchGroupsLimit, "Choose 2 to 16 blocking groups to open together.");
+                ids = Json::array(); std::set<std::string> seen;
+                for (const auto& item : requested) {
+                    const auto id = Group(Text(item, 80)).at("id").get<std::string>();
+                    Require(seen.insert(id).second, "Each blocking group can be chosen once.");
+                    ids.push_back(id);
+                }
+                Require(seen.contains(primary), "The groups to open must include the one this request is for.");
+            }
+            Require(command.at("minutes").is_number_integer(), "Choose an allowed duration.");
             const int minutes = command.at("minutes").get<int>();
-            Require(std::find(std::begin(kDurations), std::end(kDurations), minutes) != std::end(kDurations)
-                && minutes <= policy.at("maximumMinutes").get<int>(), "Choose an allowed duration.");
+            Require(std::find(std::begin(kDurations), std::end(kDurations), minutes) != std::end(kDurations), "Choose an allowed duration.");
             Require(command.at("reason") == "conscious" || command.at("reason") == "edulgence", "Choose the reason for this exception.");
             const auto reflectionText = Text(command.at("reflection"), 1120);
             std::istringstream reflection(reflectionText);
             std::string word; int count = 0; while (reflection >> word) ++count;
             Require(count >= 4, "Describe what this time is for in at least four words.");
-            const auto id = group.at("id").get<std::string>(); const int wait = WaitMinutes(policy);
-            const int64_t scheduled = PauseUntil(document_, id), opening = now + static_cast<int64_t>(wait) * 60;
-            const bool live = PauseLive(document_, id, now);
-            const int used = live ? document_.at("pauses").at(id).value("total", 0) : 0;
-            Require(used + minutes <= policy.at("maximumMinutes").get<int>(), "This allowance session would exceed its saved maximum.");
-            if (live && opening > scheduled) throw std::runtime_error(AlreadyScheduled(scheduled, now));
+            // The one challenge: the longest passage any group needs for these minutes now, and the longest wait.
+            int words = 0, wait = 0; std::string wordsSetBy, waitSetBy; bool anyLive = false;
+            for (const auto& item : ids) {
+                const auto& group = Group(item.get<std::string>());
+                const int own = WaitMinutes(group.at("temporaryPolicy"));
+                if (own > wait) { wait = own; waitSetBy = item.get<std::string>(); }
+            }
+            for (const auto& item : ids) {
+                const auto id = item.get<std::string>(); const auto& group = Group(id); const auto& policy = group.at("temporaryPolicy");
+                // Each group passes exactly what its own request would have to, with the batch's wait.
+                const std::string prefix = batch ? group.at("name").get<std::string>() + ": " : std::string();
+                const auto require = [&](bool condition, const char* text) { if (!condition) throw std::runtime_error(prefix + text); };
+                require(policy.at("allowed").get<bool>(), "This group's saved policy does not allow temporary access.");
+                require(minutes <= policy.at("maximumMinutes").get<int>(), "Choose an allowed duration.");
+                const int64_t scheduled = PauseUntil(document_, id), opening = now + static_cast<int64_t>(wait) * 60;
+                const bool live = PauseLive(document_, id, now); anyLive = anyLive || live;
+                const int used = live ? document_.at("pauses").at(id).value("total", 0) : 0;
+                require(used + minutes <= policy.at("maximumMinutes").get<int>(), "This allowance session would exceed its saved maximum.");
+                if (live && opening > scheduled) throw std::runtime_error(prefix + AlreadyScheduled(scheduled, now));
+                if (const int own = PassageWords(group, now, minutes); own > words) { words = own; wordsSetBy = id; }
+            }
             // Only validated fields are kept with the passage.
-            const Json action{{"type", "requestTemporaryAccess"}, {"groupID", id}, {"minutes", minutes},
+            Json action{{"type", "requestTemporaryAccess"}, {"groupID", primary}, {"minutes", minutes},
                 {"reason", command.at("reason").get<std::string>()}, {"reflection", reflectionText}};
             std::string detail;
-            if (wait > 0) detail = live ? "These " + Minutes(minutes) + " extend your scheduled temporary access."
-                : "Access opens " + Minutes(wait) + " after you finish the passage, then lasts " + Minutes(minutes) + ".";
-            return Challenge(action, PassageWords(group, now, minutes), now, "Temporary access: " + group.at("name").get<std::string>(), detail);
+            if (!batch) {
+                if (wait > 0) detail = anyLive ? "These " + Minutes(minutes) + " extend your scheduled temporary access."
+                    : "Access opens " + Minutes(wait) + " after you finish the passage, then lasts " + Minutes(minutes) + ".";
+                return Challenge(action, words, now, "Temporary access: " + Group(primary).at("name").get<std::string>(), detail);
+            }
+            action["groupIDs"] = ids;
+            detail = "One " + std::to_string(words) + "-word passage opens " + std::to_string(ids.size()) + " groups for " + Minutes(minutes)
+                + " (the passage is set by " + Group(wordsSetBy).at("name").get<std::string>() + ").";
+            if (wait > 0) detail += " Access opens " + Minutes(wait) + " after you finish the passage (the wait is set by "
+                + Group(waitSetBy).at("name").get<std::string>() + "); blocking continues until then.";
+            auto issued = Challenge(action, words, now, "Temporary access: " + std::to_string(ids.size()) + " groups", detail);
+            Json summary{{"groupIDs", ids}, {"minutes", minutes}, {"words", words}, {"waitMinutes", wait}, {"wordsSetBy", wordsSetBy}};
+            if (wait > 0) summary["waitSetBy"] = waitSetBy;
+            issued["challenge"]["batch"] = std::move(summary);
+            return issued;
+        } else if (type == "addToTemporaryAccess") {
+            // No challenge: every group must be strictly weaker than the anchor whose challenge was performed
+            // (Addable), and none outlasts it. Each uses its own budget and records its own backoff and history.
+            const auto anchorID = Text(command.at("anchorGroupID"), 80); const auto anchorName = Group(anchorID).at("name").get<std::string>();
+            Require(OpenAnchor(anchorID, now) != nullptr, "That temporary access is no longer open. Nothing was added.");
+            const auto& requested = command.at("groupIDs");
+            Require(requested.is_array() && !requested.empty() && requested.size() <= kBatchGroupsLimit, "Choose 1 to 16 blocking groups to add.");
+            auto next = document_; std::set<std::string> seen; std::vector<std::string> names; int64_t latest = 0;
+            for (const auto& item : requested) {
+                const auto id = Text(item, 80); const auto& group = Group(id);
+                Require(seen.insert(id).second, "Each blocking group can be chosen once.");
+                const auto offer = Addable(anchorID, group, now);
+                if (!offer.ok) throw std::runtime_error(group.at("name").get<std::string>() + ": " + offer.reason);
+                next["pauses"][id] = {{"opensAt", now}, {"until", offer.until}, {"total", offer.minutes}, {"grants", 1}, {"added", true}};
+                RecordBackoff(next, group, now);
+                next["history"].push_back({{"id", NewIdentifier()}, {"groupID", id}, {"groupName", group.at("name")},
+                    {"startedAt", ISOTime(now)}, {"endsAt", ISOTime(offer.until)}, {"reason", "unspecified"}});
+                // An added group is never an anchor: anything left from an earlier access of its own goes.
+                EndBatch(next, id, now);
+                next["batches"][anchorID]["added"].push_back({{"id", id}, {"until", offer.until}});
+                names.push_back(group.at("name").get<std::string>()); latest = std::max(latest, offer.until);
+            }
+            Commit(std::move(next), now);
+            reply["message"] = "Added " + JoinedNames(names) + " to " + anchorName + "'s temporary access until " + ISOTime(latest) + ".";
         } else if (type == "requestGroupUnlock") {
             const auto& group = Group(Text(command.at("groupID")));
             if (Unlocked(group, now)) reply["message"] = "This group is already unlocked for editing.";
@@ -1042,8 +1475,10 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
             const auto id = Text(command.at("groupID")); Group(id);
             // Cancelling only strengthens, so a pending (not yet open) grant is cancelled without a passage. Counters are not refunded.
             const bool pending = PauseLive(document_, id, now) && !PauseOpen(document_, id, now);
-            auto next = document_; next["pauses"].erase(id); Commit(std::move(next), now);
+            // Ending the access other groups were added to ends them too; they were never to outlast it.
+            auto next = document_; const bool added = EndBatch(next, id, now); next["pauses"].erase(id); Commit(std::move(next), now);
             reply["message"] = pending ? "Scheduled temporary access cancelled. Blocking continues." : "Temporary access ended. The normal schedule applies again.";
+            if (added) reply["message"] = reply.at("message").get<std::string>() + " The groups added to it ended too.";
         } else if (type == "useHallPass") {
             // No passage and no wait: the allowance, the groups' settings and the explanation are the whole check.
             const auto unavailable = HallPassUnavailable(document_, now);
@@ -1148,16 +1583,15 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
             const auto groupName = group.at("name").get<std::string>();
             const Json eligible = BonusPeekEligible(document_, group, now, weekday, minute);
             if (!eligible.at("ok").get<bool>()) throw std::runtime_error(groupName + ": " + eligible.at("reason").get<std::string>());
-            const int minutes = eligible.at("minutes").get<int>(), cost = eligible.at("cost").get<int>();
-            const int64_t endsAt = now + static_cast<int64_t>(minutes) * 60;
-            const int64_t expiresAt = now + static_cast<int64_t>(PeekInForce(document_, now).bonusPenaltyDays) * 86400;
+            const int cost = eligible.at("cost").get<int>();
+            // During downtime the passage comes first: nothing starts and no cost is taken until it is accepted.
+            if (eligible.contains("passageWords")) {
+                return Challenge({{"type", "useBonusPeek"}, {"groupID", groupID}}, eligible.at("passageWords").get<int>(), now, "Bonus peek: " + groupName,
+                    "Peek downtime is on, so a bonus peek needs this passage first. It lasts " + Minutes(eligible.at("minutes").get<int>()) + " and costs "
+                    + Minutes(cost) + " off every peek for " + std::to_string(PeekInForce(document_, now).bonusPenaltyDays) + " day(s).");
+            }
             auto next = document_;
-            if (!next.contains("peekActives")) next["peekActives"] = Json::array();
-            next["peekActives"].push_back({{"groupID", groupID}, {"startedAt", now}, {"endsAt", endsAt}, {"minutes", minutes}, {"bonus", true}});
-            if (!next.contains("peekPenalties")) next["peekPenalties"] = Json::array();
-            next["peekPenalties"].push_back({{"id", NewIdentifier()}, {"startedAt", now}, {"minutes", cost}, {"expiresAt", expiresAt}});
-            next["history"].push_back({{"id", NewIdentifier()}, {"groupID", groupID}, {"groupName", groupName},
-                {"startedAt", ISOTime(now)}, {"endsAt", ISOTime(endsAt)}, {"reason", "bonusPeek"}, {"bonusCostMinutes", cost}});
+            const auto [endsAt, expiresAt] = StartBonusPeek(next, document_, group, eligible, now);
             Commit(std::move(next), now);
             reply["message"] = "Bonus peek: " + groupName + " open on this device until " + ISOTime(endsAt) + ". Peeks are "
                 + Minutes(PeekEffectiveMinutes(document_, now)) + " now; these " + Minutes(cost) + " come back at " + ISOTime(expiresAt) + ".";
@@ -1168,7 +1602,23 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
                 "Choose a bonus peek cost lasting 1 to 14 days.");
             const int minutes = command.at("minutes").get<int>(), hours = command.at("intervalHours").get<int>();
             const auto current = PeekInForce(document_, now);
+            const Json currentDowntime = PeekDowntime(document_, now);
             auto next = document_; NormalizePeek(next, now);
+            // Absent: keep the downtime currently requested, the waiting one if any, else the one in force.
+            const Json downtime = command.contains("downtime") ? CleanDowntime(command.at("downtime"))
+                : next.contains("peekPending") ? next.at("peekPending").value("downtime", currentDowntime) : currentDowntime;
+            // What the request adds to the covered week applies at once; what it would uncover waits with the
+            // rest. Until then the windows in force cover both.
+            const auto covered = DowntimeCoverage(currentDowntime), wanted = DowntimeCoverage(downtime);
+            const bool downtimeTightens = CoversAll(wanted, covered);
+            Json tightDowntime = downtimeTightens ? downtime : currentDowntime;
+            if (!downtimeTightens && !CoversAll(covered, wanted)) {
+                tightDowntime = currentDowntime; for (const auto& window : downtime) tightDowntime.push_back(window);
+                if (tightDowntime.size() > kPeekDowntimeWindowsLimit) tightDowntime = WindowsFromCoverage(covered | wanted);
+                Require(tightDowntime.size() <= kPeekDowntimeWindowsLimit,
+                    "That change needs more than 16 windows while the removed hours wait. Change fewer windows at a time.");
+            }
+            if (tightDowntime.empty()) next.erase("peekDowntime"); else next["peekDowntime"] = tightDowntime;
             // Absent: keep the cost duration currently requested, the waiting one if any, else the one in force.
             const int days = command.contains("bonusPenaltyDays") ? command.at("bonusPenaltyDays").get<int>()
                 : next.contains("peekPending") ? next.at("peekPending").value("bonusPenaltyDays", current.bonusPenaltyDays) : current.bonusPenaltyDays;
@@ -1176,21 +1626,25 @@ Json Workspace::Handle(const Json& command, int64_t now, int weekday, int minute
             const PeekSettings tight{std::min(current.minutes, minutes), std::max(current.intervalHours, hours), std::max(current.bonusPenaltyDays, days)};
             next["peekMinutes"] = tight.minutes; next["peekIntervalHours"] = tight.intervalHours; next["peekBonusPenaltyDays"] = tight.bonusPenaltyDays;
             const PeekSettings requested{minutes, hours, days};
-            if (minutes <= current.minutes && hours >= current.intervalHours && days >= current.bonusPenaltyDays) {
+            const std::string downtimeText = downtime.empty() && currentDowntime.empty() ? std::string()
+                : " Peek downtime: " + std::to_string(downtime.size()) + (downtime.size() == 1 ? " window." : " windows.");
+            if (minutes <= current.minutes && hours >= current.intervalHours && days >= current.bonusPenaltyDays && downtimeTightens) {
                 next.erase("peekPending");
-                reply["message"] = "Peek set to " + PeekDescription(requested) + ".";
+                reply["message"] = "Peek set to " + PeekDescription(requested) + "." + downtimeText;
             } else if (next.contains("peekPending") && next.at("peekPending").at("minutes") == minutes && next.at("peekPending").at("intervalHours") == hours
-                && next.at("peekPending").value("bonusPenaltyDays", current.bonusPenaltyDays) == days) {
+                && next.at("peekPending").value("bonusPenaltyDays", current.bonusPenaltyDays) == days
+                && next.at("peekPending").value("downtime", currentDowntime) == downtime) {
                 reply["message"] = "This peek change already applies at " + ISOTime(next.at("peekPending").at("effectiveAt").get<int64_t>()) + ".";
             } else {
                 // A longer or more frequent peek, or a shorter-lasting cost, loosens, so the whole request waits
                 // 4 days; a newer one starts over. Costs already taken keep their recorded expiry.
                 const int64_t effectiveAt = now + kPeekLooseningDelay;
-                next["peekPending"] = {{"minutes", minutes}, {"intervalHours", hours}, {"bonusPenaltyDays", days}, {"effectiveAt", effectiveAt}};
+                next["peekPending"] = {{"minutes", minutes}, {"intervalHours", hours}, {"bonusPenaltyDays", days}, {"downtime", downtime}, {"effectiveAt", effectiveAt}};
                 reply["message"] = "Peeks of " + PeekDescription(requested) + " apply at " + ISOTime(effectiveAt) + ". Until then: "
-                    + PeekDescription(tight) + ".";
+                    + PeekDescription(tight) + "." + (downtimeTightens ? downtimeText : " The peek downtime hours being removed stay until then too.");
             }
             if (next != document_) Commit(std::move(next), now);
+            ObserveZone(now, weekday, minute); // Downtime may be new with this command: the offset it was set under counts from now.
         } else if (type == "cancelPeekChange") {
             const bool waiting = document_.contains("peekPending") && now < document_.at("peekPending").at("effectiveAt").get<int64_t>();
             if (!waiting) reply["message"] = "No peek change is waiting.";
@@ -1253,17 +1707,45 @@ Json Workspace::Snapshot(int64_t now, int weekday, int minute) const {
             if (active && scheduled && !hallPass && !peek) g["now"] = {{"state", "waiting"}, {"changesAt", ISOTime(opensAt)},
                 {"headline", "Access opens in " + DurationText(opensAt - now) + " \xC2\xB7 blocking until then"}};
         }
+        // While an anchor is open: whether this group can be added to its access. The first anchor that
+        // would take it, else the one ending last (with its reason). Never for a group that is an open anchor itself.
+        if (document_.contains("batches") && OpenAnchor(id, now) == nullptr) {
+            std::optional<std::pair<std::string, AddOffer>> chosen;
+            for (const auto& anchor : document_.at("groups")) {
+                const auto anchorID = anchor.at("id").get<std::string>();
+                if (OpenAnchor(anchorID, now) == nullptr) continue;
+                const auto offer = Addable(anchorID, g, now);
+                if (offer.ok) { chosen = {anchorID, offer}; break; }
+                if (!chosen || PauseUntil(document_, anchorID) > PauseUntil(document_, chosen->first)) chosen = {anchorID, offer};
+            }
+            if (chosen) {
+                Json addable{{"ok", chosen->second.ok}, {"anchorGroupID", chosen->first}, {"untilAt", ISOTime(chosen->second.until)}};
+                if (!chosen->second.ok) addable["reason"] = chosen->second.reason;
+                g["batchAddable"] = std::move(addable);
+            }
+        }
         g["canEdit"] = Unlocked(g, now);
         // The one-hour passage; longer durations need twice it (the UI multiplies).
         g["temporaryPassageWords"] = PassageWords(g, now);
         groups.push_back(std::move(g));
     }
-    return {{"schema", 1}, {"platform", "windows"}, {"revision", std::to_string(document_.at("revision").get<uint64_t>())},
-        {"capabilities", {"editGroups", "temporaryAccess", "pickApplications", "enforcementControl", "hallPass", "peek", "bonusPeek"}},
+    // The anchors open now, each with the groups added to it that still have the pause they were given.
+    Json batches = Json::array();
+    if (document_.contains("batches")) for (const auto& group : document_.at("groups")) {
+        const auto id = group.at("id").get<std::string>(); const Json* record = OpenAnchor(id, now);
+        if (record == nullptr) continue;
+        Json added = Json::array();
+        for (const auto& entry : record->at("added")) if (AddedLive(document_, entry, now)) added.push_back(entry.at("id"));
+        batches.push_back({{"anchorGroupID", id}, {"untilAt", ISOTime(PauseUntil(document_, id))}, {"groupIDs", std::move(added)}});
+    }
+    Json result{{"schema", 1}, {"platform", "windows"}, {"revision", std::to_string(document_.at("revision").get<uint64_t>())},
+        {"capabilities", {"editGroups", "temporaryAccess", "pickApplications", "enforcementControl", "hallPass", "peek", "bonusPeek", "peekDowntime", "batchAccess"}},
         {"enforcementEnabled", document_.at("enabled")},
         {"enforcement", {{"state", "unknown"}, {"title", "Waiting for filter acknowledgement"}, {"detail", "Application-network enforcement only. Website filtering and all-device sync are not available on Windows yet."}}},
         {"sync", {{"state", "unavailable"}, {"detail", "Stored securely on this Windows device. All-device lockdowns and retreats are unavailable until sync is connected."}}},
         {"groups", groups}, {"retreats", Json::array()}, {"bypasses", document_.at("history")}, {"lockdown", nullptr},
         {"hallPass", HallPassSnapshot(document_, now)}, {"peek", PeekSnapshot(document_, now, weekday, minute)}};
+    if (!batches.empty()) result["accessBatches"] = std::move(batches);
+    return result;
 }
 }

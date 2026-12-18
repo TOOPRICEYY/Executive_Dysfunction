@@ -38,7 +38,8 @@ untrusted; the UI also checks that the pipe server is the running service.
 Request: `{"version":1,"id":"<36 characters>","command":{"type":…}}`, at most
 512 KiB and at most 16 levels of nesting. Reply: `{"version":1,"id":…,"ok":bool,
 "result"|"error":…}`. Commands: `snapshot`, `saveGroup`, `deleteGroup`,
-`setEnforcement`, `requestTemporaryAccess`, `cancelTemporaryAccess`,
+`setEnforcement`, `requestTemporaryAccess`, `addToTemporaryAccess`,
+`cancelTemporaryAccess`,
 `requestGroupUnlock`, `submitChallenge`, `useHallPass`, `endHallPass`,
 `setHallPassesPerWeek`, `cancelHallPassChange`, `usePeek`, `useBonusPeek`,
 `setPeekSettings`, `cancelPeekChange`. Loosening a lock, turning enforcement
@@ -121,6 +122,60 @@ bypass history is trimmed oldest-first to about 1 MiB.
   value currently requested (the waiting one, else the one in force). Turning `hallPassAllowed` back on is a loosening. Neither touches
   temporary-access pauses, budget or backoff, and all of it stays in the local
   `workspace.json`.
+- Peek downtime (capability `peekDowntime`): `peekDowntime` is a list of at
+  most 16 windows `{days, start, end}` (`days` 1-7, Sunday = 1, the days a
+  window starts on; `start`/`end` minutes after local midnight, 0-1439; an end
+  at or before the start crosses midnight, equal is 24 hours). It is local to
+  this PC and not synced. While the local time is inside a window no regular
+  peek can start on any group (`peekEligible` and `usePeek` answer
+  `Peek downtime until <time>.`); one already running runs to its end. A bonus
+  peek is then offered even where the regular peek is unused, with
+  `bonusPeek.passageWords: 20`: `useBonusPeek` returns a 20-word challenge, and
+  the peek starts and its cost is recorded only when `submitChallenge` accepts
+  it, after every condition is checked again. `setPeekSettings` takes an
+  optional `downtime` (absent keeps what was last asked for); malformed
+  windows are refused. Minutes of the week a change adds apply at once;
+  minutes it removes stay for 4 days (`peekPending.downtime`, same
+  `effectiveAt` and `cancelPeekChange` as the other peek settings), and a
+  change that does both keeps the union in force meanwhile (refused if that
+  cannot be written in 16 windows). Saved windows that do not read cleanly
+  are read the stricter way (unreadable days: every day; unreadable times: 24
+  hours; not a list or over 16: the whole week). Clock and zone changes:
+  while any downtime is set, the service records each UTC offset its local
+  time implies (`peekZoneOffsets`, `[{offset, seenAt}]`, 15-minute steps,
+  refreshed hourly without a new revision, at most 8); every offset seen in
+  the last 4 days is also read, and downtime is in force if any reading is
+  inside a window. The snapshot's `peek` adds `downtime` (always),
+  `pendingDowntime` (`{windows, effectiveAt}`, only while a waiting change
+  would uncover time) and `inDowntimeUntil`.
+- Batch temporary access (capability `batchAccess`, passage/wait policies
+  only). `requestTemporaryAccess` may add `groupIDs` (2-16 distinct existing
+  groups, `groupID` among them). Each group must pass exactly what its own
+  request would; the one challenge is the longest passage any of them needs
+  for those minutes and all open after the longest of their waits
+  (`challenge.batch`: `groupIDs`, `minutes`, `words`, `waitMinutes`,
+  `wordsSetBy`, `waitSetBy` when a wait applies). `submitChallenge` checks
+  every group again and grants all or none; each group records its own pause,
+  backoff and history entry as on its own. Every accepted temporary-access
+  challenge records an anchor in `batches`
+  (`{anchorID: {words, wait, policy, added: [{id, until}]}}`): the group that
+  itself needed the most words (then the longest wait, then the first named),
+  with that group's own words and wait. While an anchor is open (not waiting)
+  and its `temporaryPolicy` is unchanged, `addToTemporaryAccess`
+  (`anchorGroupID`, `groupIDs` 1-16) opens other groups with no challenge
+  when each is strictly weaker: the passage it would need now for the
+  minutes left is no longer than the anchor's, its wait is no longer, and one
+  of the two is strictly less; it must allow temporary access and have no
+  access open or scheduled. An added group ends with the anchor, or sooner
+  at its own session maximum, and gets its own pause (marked `added`), backoff
+  grant and history entry (reason `unspecified`). The whole command is
+  refused, naming the group, if any group fails. Added groups never become
+  anchors (no chaining), even if later extended by their own challenge.
+  `cancelTemporaryAccess` on an anchor also ends the groups added to it;
+  deleting the anchor does too. Each group in a snapshot carries
+  `batchAddable` (`{ok, reason?, anchorGroupID, untilAt}`) while an anchor is
+  open (not the anchor itself), and the snapshot lists open anchors
+  in `accessBatches` (`[{anchorGroupID, untilAt, groupIDs}]`).
 - Turning enforcement off needs a passage of at least 80 words, and at least
   the longest change passage among enabled groups, and is recorded in bypass
   history.
