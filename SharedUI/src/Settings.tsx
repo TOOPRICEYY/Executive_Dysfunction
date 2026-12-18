@@ -25,6 +25,22 @@ import {
   peekPendingText,
   peekStricterConfirmation,
 } from "./peek.ts";
+import {
+  downtimePendingText,
+  downtimeProblem,
+  downtimeText,
+  downtimeUntilText,
+  downtimeWindowNote,
+  downtimeWindowText,
+  newDowntimeWindow,
+} from "./downtime.ts";
+import {
+  peekDowntimeMaximumWindows,
+  peekDowntimePassageWords,
+  type PeekDowntimeWindow,
+} from "./contract.ts";
+import { days as weekdayChoices } from "./presentation.ts";
+import { fromTimeInput, timeInput } from "./schedule.ts";
 
 type Send = (command: Command) => Promise<Reply | null>;
 
@@ -122,6 +138,7 @@ export function Settings({
           snapshot={snapshot}
           peek={snapshot.peek}
           bonus={supports("bonusPeek")}
+          downtime={supports("peekDowntime")}
           send={send}
           busy={busy}
         />
@@ -409,18 +426,23 @@ function PeekSettings({
   snapshot,
   peek,
   bonus,
+  downtime = false,
   send,
   busy,
 }: {
   snapshot: Snapshot;
   peek: NonNullable<Snapshot["peek"]>;
   bonus: boolean;
+  /** The host has peek downtime (`peek.downtime` is then always sent). */
+  downtime?: boolean;
   send?: Send;
   busy: boolean;
 }) {
   const revision = snapshot.revision;
   const pending = peekPendingText(peek);
   const daysPending = bonus ? bonusDaysPendingText(peek) : null;
+  const showDowntime = downtime && peek.downtime !== undefined;
+  const downtimePending = showDowntime ? downtimePendingText(peek) : null;
   const next = nextPeekText(peek);
   const back = bonus ? peekPenaltiesText(peek) : null;
   const effective = effectivePeekMinutes(peek);
@@ -434,6 +456,7 @@ function PeekSettings({
     minutes: number;
     intervalHours: number;
     bonusPenaltyDays?: number;
+    downtime?: PeekDowntimeWindow[];
   };
   const [confirming, setConfirming] = useState<{
     value: Request;
@@ -527,9 +550,22 @@ function PeekSettings({
         {next ? ` · ${next.charAt(0).toLowerCase()}${next.slice(1)}` : ""}
       </p>
       {back && <p data-peek-penalties>Bonus peek cost: {back}</p>}
-      {(pending || daysPending) && (
+      {showDowntime && (
+        <DowntimeEditor
+          peek={peek}
+          busy={busy || !send}
+          onSave={(windows) =>
+            save({ minutes, intervalHours, downtime: windows })
+          }
+        />
+      )}
+      {(pending || daysPending || downtimePending) && (
         <div className="hall-pass-pending" data-peek-pending>
-          <span>{[pending, daysPending].filter(Boolean).join(" · ")}</span>
+          <span>
+            {[pending, daysPending, downtimePending]
+              .filter(Boolean)
+              .join(" · ")}
+          </span>
           <button
             type="button"
             disabled={busy || !send}
@@ -560,6 +596,163 @@ function PeekSettings({
         />
       )}
     </section>
+  );
+}
+
+/**
+ * Peek downtime: hours in which no regular peek can start. The windows are
+ * edited as a draft and sent together with Save; the host decides what
+ * applies now (anything that adds covered time) and what waits 4 days.
+ */
+function DowntimeEditor({
+  peek,
+  busy,
+  onSave,
+}: {
+  peek: NonNullable<Snapshot["peek"]>;
+  busy: boolean;
+  onSave(windows: PeekDowntimeWindow[]): void;
+}) {
+  // What was last asked for: a waiting change, else what is in force.
+  const saved = peek.pendingDowntime?.windows ?? peek.downtime ?? [];
+  const savedKey = JSON.stringify(saved);
+  const [draft, setDraft] = useState<PeekDowntimeWindow[]>(saved);
+  // The host's answer (or another device's change) replaces the draft.
+  useEffect(() => {
+    setDraft(JSON.parse(savedKey) as PeekDowntimeWindow[]);
+  }, [savedKey]);
+  const dirty = JSON.stringify(draft) !== savedKey;
+  const problem = downtimeProblem(draft);
+  const until = downtimeUntilText(peek);
+  const change = (index: number, next: Partial<PeekDowntimeWindow>) =>
+    setDraft((old) =>
+      old.map((w, i) => (i === index ? { ...w, ...next } : w)),
+    );
+  return (
+    <fieldset className="downtime-editor" data-peek-downtime-editor>
+      <legend>Peek downtime</legend>
+      <p>
+        During downtime regular peeks are off for every group. A bonus peek
+        still works, at its usual cost, after a {peekDowntimePassageWords}
+        -word passage. Adding or widening downtime applies now; removing or
+        shrinking it applies 4 days later.
+      </p>
+      <p data-peek-downtime-now>
+        In force now: {downtimeText(peek.downtime ?? [])}
+        {until ? ` · ${until.charAt(0).toLowerCase()}${until.slice(1)}` : ""}
+      </p>
+      {draft.length === 0 && (
+        <p className="quiet-note" data-peek-downtime-empty>
+          No downtime windows.
+        </p>
+      )}
+      {draft.map((w, index) => {
+        const note = downtimeWindowNote(w);
+        return (
+          <div
+            className="downtime-window"
+            key={index}
+            data-downtime-window={index}
+            role="group"
+            aria-label={`Downtime window ${index + 1}: ${downtimeWindowText(w)}`}
+          >
+            <div className="weekdays" role="group" aria-label="Days">
+              {weekdayChoices.map((d) => (
+                <label key={d.id} className="day-toggle">
+                  <input
+                    type="checkbox"
+                    disabled={busy}
+                    checked={w.days.includes(d.id)}
+                    onChange={(ev) =>
+                      change(index, {
+                        days: ev.target.checked
+                          ? [...w.days, d.id].sort((a, b) => a - b)
+                          : w.days.filter((v) => v !== d.id),
+                      })
+                    }
+                  />
+                  <span>{d.name}</span>
+                </label>
+              ))}
+            </div>
+            <div className="time-row">
+              <label>
+                Starts
+                <input
+                  type="time"
+                  disabled={busy}
+                  value={timeInput(w.start)}
+                  onChange={(ev) => {
+                    const m = fromTimeInput(ev.target.value);
+                    if (m !== null) change(index, { start: m });
+                  }}
+                />
+              </label>
+              <label>
+                Ends
+                <input
+                  type="time"
+                  disabled={busy}
+                  value={timeInput(w.end)}
+                  onChange={(ev) => {
+                    const m = fromTimeInput(ev.target.value);
+                    if (m !== null) change(index, { end: m });
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                disabled={busy}
+                aria-label={`Remove downtime window ${index + 1}`}
+                onClick={() =>
+                  setDraft((old) => old.filter((_, i) => i !== index))
+                }
+              >
+                Remove
+              </button>
+            </div>
+            {note && <small role="status">{note}</small>}
+          </div>
+        );
+      })}
+      <div className="downtime-actions">
+        <button
+          type="button"
+          disabled={busy || draft.length >= peekDowntimeMaximumWindows}
+          onClick={() =>
+            setDraft((old) => [...old, structuredClone(newDowntimeWindow)])
+          }
+        >
+          Add window
+        </button>
+        {dirty && (
+          <>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                setDraft(JSON.parse(savedKey) as PeekDowntimeWindow[])
+              }
+            >
+              Discard
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={busy || !!problem}
+              onClick={() => onSave(draft)}
+            >
+              Save downtime
+            </button>
+          </>
+        )}
+      </div>
+      {(problem || draft.length >= peekDowntimeMaximumWindows) && (
+        <small role="status" data-peek-downtime-problem>
+          {problem || `At most ${peekDowntimeMaximumWindows} windows.`}
+        </small>
+      )}
+    </fieldset>
   );
 }
 

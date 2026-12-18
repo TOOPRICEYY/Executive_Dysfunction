@@ -11,6 +11,7 @@ import { isDiagnosticsReport, isDomainCategories } from "./contract.ts";
 import { ConfirmDialog } from "./components.tsx";
 import { GroupEditor, newGroup } from "./GroupEditor.tsx";
 import { AccessDialog } from "./AccessDialog.tsx";
+import { AddGroupsDialog } from "./AddGroupsDialog.tsx";
 import { HallPassDialog } from "./HallPassDialog.tsx";
 import { BonusPeekDialog, PeekDialog } from "./PeekDialog.tsx";
 import { ChallengeDialog } from "./ChallengeDialog.tsx";
@@ -168,6 +169,8 @@ export function App({ connection }: { connection: Adapter | null }) {
   const [peekOpen, setPeekOpen] = useState(false);
   /** The group whose bonus peek is waiting on its confirm step. */
   const [bonusFor, setBonusFor] = useState<string | null>(null);
+  /** The anchor whose "Add groups" dialog is open. */
+  const [addTo, setAddTo] = useState<string | null>(null);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [retreatForm, setRetreatForm] = useState<{
     form: RetreatForm;
@@ -334,6 +337,7 @@ export function App({ connection }: { connection: Adapter | null }) {
     diagnosticsOpen ||
     hallPassOpen ||
     peekOpen ||
+    !!addTo ||
     !!retreatForm ||
     !!presetAsk ||
     !!accessRequestOpen;
@@ -535,6 +539,11 @@ export function App({ connection }: { connection: Adapter | null }) {
                     ? (g) => open(setAccess)(g.id)
                     : undefined
                 }
+                onAddGroups={
+                  supports("batchAccess") && supports("temporaryAccess")
+                    ? (anchorID) => open(setAddTo)(anchorID)
+                    : undefined
+                }
                 onRetreatAccess={
                   supports("temporaryAccess")
                     ? (r) => open(setAccess)(r.id)
@@ -711,12 +720,20 @@ export function App({ connection }: { connection: Adapter | null }) {
           error={error}
           notice={notice}
           onClose={() => setAccess(null)}
-          onSubmit={async (minutes, reason, reflection) => {
+          // Batch only for a Blocking Group of this device, never a Retreat copy.
+          others={
+            supports("batchAccess") &&
+            snapshot.groups.some((g) => g.id === accessGroup.id)
+              ? snapshot.groups
+              : undefined
+          }
+          onSubmit={async (minutes, reason, reflection, _id, groupIDs) => {
             if (
               await request({
                 type: "requestTemporaryAccess",
                 revision,
                 groupID: accessGroup.id,
+                ...(groupIDs ? { groupIDs } : {}),
                 minutes,
                 reason,
                 reflection,
@@ -778,6 +795,26 @@ export function App({ connection }: { connection: Adapter | null }) {
           onConfirm={async (groupID) => {
             if (await request({ type: "useBonusPeek", revision, groupID }))
               setBonusFor(null);
+          }}
+        />
+      )}
+      {addTo && snapshot && supports("batchAccess") && (
+        <AddGroupsDialog
+          snapshot={snapshot}
+          anchorGroupID={addTo}
+          busy={busy}
+          error={error}
+          onClose={() => setAddTo(null)}
+          onSubmit={async (groupIDs) => {
+            if (
+              await request({
+                type: "addToTemporaryAccess",
+                revision,
+                anchorGroupID: addTo,
+                groupIDs,
+              })
+            )
+              setAddTo(null);
           }}
         />
       )}
@@ -969,6 +1006,7 @@ export function App({ connection }: { connection: Adapter | null }) {
       {challenge && (
         <ChallengeDialog
           challenge={challenge}
+          groups={snapshot?.groups}
           busy={busy}
           error={error}
           ended={host.challengeEnded}

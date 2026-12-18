@@ -72,7 +72,30 @@ export type Capability =
    * group's regular peek is used; it costs ceil(length / 5) minutes off every
    * peek for `bonusPenaltyDays` days.
    */
-  | "bonusPeek";
+  | "bonusPeek"
+  /**
+   * With `peek` and `bonusPeek`: peek downtime. `peek` carries `downtime`
+   * (always sent then, possibly empty), `pendingDowntime` and
+   * `inDowntimeUntil`; a group's `bonusPeek` carries `passageWords` while
+   * downtime is in force; `setPeekSettings` accepts `downtime`. During
+   * downtime no regular peek can start on any group (one already running
+   * runs to its end); a bonus peek can, even where the regular peek is
+   * unused, at its usual cost, after a typed passage: `useBonusPeek` then
+   * answers with a `challenge` instead of opening at once.
+   */
+  | "peekDowntime"
+  /**
+   * Batch temporary access (the passage/wait kind; never peeks or hall
+   * passes). `requestTemporaryAccess` accepts `groupIDs` to open several
+   * groups with one challenge equal to the strongest requirement among them
+   * (the reply's `challenge.batch` says what that is and which group sets
+   * it). While a group whose challenge was performed on this device (an
+   * "anchor") is open, groups strictly weaker than it carry `batchAddable`
+   * and can be added with `addToTemporaryAccess`, with no new challenge, never
+   * past the anchor's end. `accessBatches` lists the running anchors. The
+   * host decides all of it.
+   */
+  | "batchAccess";
 /** Fewest characters (after trimming, counted as characters, not words) a hall-pass explanation needs. */
 export const hallPassMinimumReason = 20;
 /** The durations a hall pass may last, in minutes. Never longer than 8 hours. */
@@ -135,6 +158,21 @@ export const peekMinutesRange = [1, 30];
 export const peekIntervalHoursRange = [1, 24];
 /** How long a bonus peek's cost lasts, in days: [fewest, most]. */
 export const bonusPenaltyDaysRange = [1, 14];
+/**
+ * One peek-downtime window, in the device's local civil time. `days` are the
+ * days it starts on (1–7, Sunday = 1, distinct, at least one); `start` and
+ * `end` are minutes after local midnight, 0–1439. An `end` at or before
+ * `start` crosses midnight into the next day; equal means 24 hours.
+ */
+export interface PeekDowntimeWindow {
+  days: number[];
+  start: number;
+  end: number;
+}
+/** Most downtime windows the setting holds. */
+export const peekDowntimeMaximumWindows = 16;
+/** Words in the passage a bonus peek needs during downtime. */
+export const peekDowntimePassageWords = 20;
 /** A peek running on this device: exactly one group. */
 export interface ActivePeek {
   groupID: string;
@@ -187,6 +225,24 @@ export interface Peek {
   bonusPenaltyDays?: number;
   /** With `bonusPeek`: a shorter cost duration waiting 4 days. Cancelled by `cancelPeekChange`. */
   pendingBonusPenaltyDays?: { value: number; effectiveAt: string };
+  /**
+   * With `peekDowntime` (always sent then, empty when none): the downtime
+   * windows in force now. Synced with the other peek settings (Windows keeps
+   * its own). Adding or widening applies at once; removing or shrinking
+   * waits 4 days.
+   */
+  downtime?: PeekDowntimeWindow[];
+  /**
+   * With `peekDowntime`: the windows asked for that cover less than
+   * `downtime` somewhere, waiting 4 days. Cancelled by `cancelPeekChange`.
+   */
+  pendingDowntime?: { windows: PeekDowntimeWindow[]; effectiveAt: string };
+  /**
+   * With `peekDowntime`: downtime is in force now, until about this instant
+   * (the host's stricter reading of its clocks and recent time zones). No
+   * regular peek can start meanwhile; every group's `peekEligible` says so.
+   */
+  inDowntimeUntil?: string;
 }
 /** A recovery step only the host can decide to offer, e.g. clearing a safety lock. */
 export interface EnforcementAction {
@@ -417,8 +473,45 @@ export interface Group {
    * lasts (`minutes`, the effective length) and what it costs (`cost`,
    * ceil(minutes / 5), taken off every peek for the cost duration).
    */
-  bonusPeek?: { ok: boolean; reason?: string; minutes: number; cost: number };
+  bonusPeek?: {
+    ok: boolean;
+    reason?: string;
+    minutes: number;
+    cost: number;
+    /**
+     * With `peekDowntime`, during downtime only: `useBonusPeek` first answers
+     * with a passage of this many words (20). Absent: it opens at once.
+     */
+    passageWords?: number;
+  };
+  /**
+   * With `batchAccess`, while an anchor is open on this device and this group
+   * is not itself open or scheduled: whether it can be added to that anchor's
+   * access with `addToTemporaryAccess` (it is strictly weaker than the anchor
+   * and nothing else forbids it), and if not why. `untilAt` is when its
+   * access would end: the anchor's end, or earlier where this group's own
+   * maximum leaves less.
+   */
+  batchAddable?: {
+    ok: boolean;
+    reason?: string;
+    anchorGroupID: string;
+    untilAt: string;
+  };
 }
+/**
+ * With `batchAccess`: an anchor open on this device (a group whose temporary
+ * access challenge was performed here) and the groups added to it since.
+ */
+export interface AccessBatch {
+  anchorGroupID: string;
+  /** When the anchor's access ends. Added groups never outlast it. */
+  untilAt: string;
+  /** Groups added with `addToTemporaryAccess`, still open. */
+  groupIDs: string[];
+}
+/** Most groups one batch request or one add may name. */
+export const batchAccessMaximumGroups = 16;
 /**
  * Which synced groups this device enforces. Device-local: it never changes
  * another device. Adding is always allowed. Removing weakens protection, so
@@ -579,6 +672,8 @@ export interface Snapshot {
   hallPass?: HallPass;
   /** With `peek`. */
   peek?: Peek;
+  /** With `batchAccess`: the anchors open on this device now. Omitted when none. */
+  accessBatches?: AccessBatch[];
 }
 export interface LockdownLock {
   kind: "passage" | "delay" | "checkpoints";
@@ -599,6 +694,13 @@ export type Command =
       type: "requestTemporaryAccess";
       revision: string;
       groupID: string;
+      /**
+       * With `batchAccess`: every group to open with this one request,
+       * `groupID` included, 2–16 distinct. One challenge is issued for all of
+       * them (see `Challenge.batch`); each must accept `minutes` on its own.
+       * Absent: `groupID` alone, as before.
+       */
+      groupIDs?: string[];
       minutes: number;
       reason: Exclude<Bypass["reason"], "unspecified">;
       reflection?: string;
@@ -676,14 +778,35 @@ export type Command =
   | { type: "cancelHallPassChange"; revision: string }
   /** With `peek`. Opens one group at once on this device only, for the peek length, from that group's own peek; the host validates everything. */
   | { type: "usePeek"; revision: string; groupID: string }
-  /** With `bonusPeek`. Opens one group whose regular peek is used, for the effective length, at its cost; the host validates everything. */
+  /**
+   * With `bonusPeek`. Opens one group whose regular peek is used, for the
+   * effective length, at its cost; the host validates everything. With
+   * `peekDowntime`, during downtime: the reply carries a `challenge` (the
+   * group's `bonusPeek.passageWords` words) and the bonus peek starts, and
+   * its cost is taken, only when `submitChallenge` is accepted.
+   */
   | { type: "useBonusPeek"; revision: string; groupID: string }
+  /**
+   * With `batchAccess`. Opens `groupIDs` (1–16 distinct, each with an ok
+   * `batchAddable` naming this anchor) until the anchor's access ends, with
+   * no new challenge. Each uses its own budget and records its own backoff
+   * and history. The host validates everything.
+   */
+  | {
+      type: "addToTemporaryAccess";
+      revision: string;
+      anchorGroupID: string;
+      groupIDs: string[];
+    }
   /**
    * Shorter or rarer applies at once; longer or more often applies 4 days
    * later. With `bonusPeek`, `bonusPenaltyDays` (1–14): longer applies at
    * once, shorter 4 days later; absent keeps what was last asked for. A
    * change already waiting keeps the date it was given. The interface
-   * confirms anything that gets stricter before sending it.
+   * confirms anything that gets stricter before sending it. With
+   * `peekDowntime`, `downtime` (at most 16 windows): what it adds to the
+   * covered time applies at once, what it removes 4 days later; absent keeps
+   * what was last asked for.
    */
   | {
       type: "setPeekSettings";
@@ -691,6 +814,7 @@ export type Command =
       minutes: number;
       intervalHours: number;
       bonusPenaltyDays?: number;
+      downtime?: PeekDowntimeWindow[];
     }
   /** Drops a peek-settings loosening that has not applied yet. */
   | { type: "cancelPeekChange"; revision: string };
@@ -726,6 +850,21 @@ export interface Challenge {
    * whitespace do not matter.
    */
   strict?: boolean;
+  /**
+   * With `batchAccess`, on a `requestTemporaryAccess` that named `groupIDs`:
+   * the one challenge that opens them all. `words` is the longest passage
+   * any of them needs for `minutes` now and `waitMinutes` the longest wait;
+   * every group opens after that wait. `wordsSetBy` / `waitSetBy` are the
+   * groups that set each (`waitSetBy` absent when no group waits).
+   */
+  batch?: {
+    groupIDs: string[];
+    minutes: number;
+    words: number;
+    waitMinutes: number;
+    wordsSetBy: string;
+    waitSetBy?: string;
+  };
 }
 export function isChallenge(value: unknown): value is Challenge {
   if (!value || typeof value !== "object") return false;
@@ -739,7 +878,19 @@ export function isChallenge(value: unknown): value is Challenge {
     c.passage.length <= 400000 &&
     typeof c.expiresAt === "string" &&
     Number.isFinite(Date.parse(c.expiresAt)) &&
-    (c.strict === undefined || typeof c.strict === "boolean")
+    (c.strict === undefined || typeof c.strict === "boolean") &&
+    (c.batch === undefined ||
+      (!!c.batch &&
+        typeof c.batch === "object" &&
+        strings(c.batch.groupIDs) &&
+        c.batch.groupIDs.length >= 2 &&
+        c.batch.groupIDs.length <= batchAccessMaximumGroups &&
+        integer(c.batch.minutes, 1, 1440) &&
+        integer(c.batch.words, 20, 38400) &&
+        integer(c.batch.waitMinutes, 0, 1440) &&
+        typeof c.batch.wordsSetBy === "string" &&
+        (c.batch.waitSetBy === undefined ||
+          typeof c.batch.waitSetBy === "string")))
   );
 }
 export function isDiagnosticsReport(
@@ -915,7 +1066,15 @@ export function isSnapshot(value: unknown): value is Snapshot {
     (s.deviceRules === undefined || isDeviceRules(s.deviceRules)) &&
     (s.hallPass === undefined || isHallPass(s.hallPass)) &&
     (s.peek === undefined ||
-      isPeek(s.peek, s.capabilities.includes("bonusPeek"))) &&
+      isPeek(
+        s.peek,
+        s.capabilities.includes("bonusPeek"),
+        s.capabilities.includes("peekDowntime"),
+      )) &&
+    (s.accessBatches === undefined ||
+      (Array.isArray(s.accessBatches) &&
+        s.accessBatches.length <= 64 &&
+        s.accessBatches.every(isAccessBatch))) &&
     (s.accessRequest === undefined ||
       (!!s.accessRequest &&
         typeof s.accessRequest.id === "string" &&
@@ -1120,6 +1279,39 @@ function isPenalty(x: unknown): x is BonusPeekPenalty {
   const v = x as BonusPeekPenalty;
   return peekLength(v.minutes) && isDate(v.expiresAt);
 }
+/** One downtime window: 1–7 distinct days (Sunday = 1), start and end minutes 0–1439. */
+export function isPeekDowntimeWindow(x: unknown): x is PeekDowntimeWindow {
+  if (!x || typeof x !== "object") return false;
+  const v = x as PeekDowntimeWindow;
+  return (
+    Array.isArray(v.days) &&
+    v.days.length >= 1 &&
+    v.days.length <= 7 &&
+    v.days.every((d) => integer(d, 1, 7)) &&
+    new Set(v.days).size === v.days.length &&
+    integer(v.start, 0, 1439) &&
+    integer(v.end, 0, 1439)
+  );
+}
+export function isPeekDowntime(x: unknown): x is PeekDowntimeWindow[] {
+  return (
+    Array.isArray(x) &&
+    // A host may briefly hold more than the 16 it accepts in one request
+    // (a mixed change keeps the old and the new windows until the wait ends).
+    x.length <= peekDowntimeMaximumWindows * 4 &&
+    x.every(isPeekDowntimeWindow)
+  );
+}
+export function isAccessBatch(x: unknown): x is AccessBatch {
+  if (!x || typeof x !== "object") return false;
+  const v = x as AccessBatch;
+  return (
+    typeof v.anchorGroupID === "string" &&
+    isDate(v.untilAt) &&
+    strings(v.groupIDs) &&
+    v.groupIDs.length <= 256
+  );
+}
 /** A group's `bonusPeek`: ok, the effective length and its cost (ceil(length / 5), at most 6). */
 export function isBonusPeekOffer(x: unknown): x is Group["bonusPeek"] {
   if (!x || typeof x !== "object") return false;
@@ -1128,16 +1320,22 @@ export function isBonusPeekOffer(x: unknown): x is Group["bonusPeek"] {
     typeof v.ok === "boolean" &&
     (v.reason === undefined || typeof v.reason === "string") &&
     peekLength(v.minutes) &&
-    integer(v.cost, 1, 6)
+    integer(v.cost, 1, 6) &&
+    (v.passageWords === undefined || integer(v.passageWords, 20, 300))
   );
 }
 /**
  * An older host's single `active` peek (before peeks were per group) is
  * ignored, not refused. `bonus` (the host has "bonusPeek") requires
  * `effectiveMinutes` and `bonusPenaltyDays`; without it they are optional,
- * so older hosts' snapshots still read, but checked when sent.
+ * so older hosts' snapshots still read, but checked when sent. `downtime`
+ * (the host has "peekDowntime") likewise requires `downtime`.
  */
-export function isPeek(p: unknown, bonus = false): p is Peek {
+export function isPeek(
+  p: unknown,
+  bonus = false,
+  downtime = false,
+): p is Peek {
   if (!p || typeof p !== "object") return false;
   const v = p as Peek;
   return (
@@ -1167,7 +1365,14 @@ export function isPeek(p: unknown, bonus = false): p is Peek {
       (!!v.pendingBonusPenaltyDays &&
         typeof v.pendingBonusPenaltyDays === "object" &&
         penaltyDays(v.pendingBonusPenaltyDays.value) &&
-        isDate(v.pendingBonusPenaltyDays.effectiveAt)))
+        isDate(v.pendingBonusPenaltyDays.effectiveAt))) &&
+    (v.downtime === undefined ? !downtime : isPeekDowntime(v.downtime)) &&
+    (v.pendingDowntime === undefined ||
+      (!!v.pendingDowntime &&
+        typeof v.pendingDowntime === "object" &&
+        isPeekDowntime(v.pendingDowntime.windows) &&
+        isDate(v.pendingDowntime.effectiveAt))) &&
+    (v.inDowntimeUntil === undefined || isDate(v.inDowntimeUntil))
   );
 }
 export function isHallPass(h: unknown): h is HallPass {
@@ -1297,6 +1502,14 @@ export function isGroup(g: unknown): g is Group {
     (v.peekAvailableAt === undefined || isDate(v.peekAvailableAt)) &&
     (v.peekUntil === undefined || isDate(v.peekUntil)) &&
     (v.bonusPeek === undefined || isBonusPeekOffer(v.bonusPeek)) &&
+    (v.batchAddable === undefined ||
+      (!!v.batchAddable &&
+        typeof v.batchAddable === "object" &&
+        typeof v.batchAddable.ok === "boolean" &&
+        (v.batchAddable.reason === undefined ||
+          typeof v.batchAddable.reason === "string") &&
+        typeof v.batchAddable.anchorGroupID === "string" &&
+        isDate(v.batchAddable.untilAt))) &&
     (v.budget === undefined ||
       (!!v.budget &&
         typeof v.budget === "object" &&

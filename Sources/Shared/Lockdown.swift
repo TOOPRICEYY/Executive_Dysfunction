@@ -437,6 +437,13 @@ enum TimeAllowancePolicy {
         return max(oneHour, min(maximumPassageWords, oneHour * longAccessPassageMultiplier))
     }
 
+    /// The same rule for a length in minutes that is not one of the fixed
+    /// choices (a batch add-on lasts whatever is left on its anchor).
+    static func passageWordCount(oneHour: Int, forMinutes minutes: Int) -> Int {
+        guard minutes > 60 else { return oneHour }
+        return max(oneHour, min(maximumPassageWords, oneHour * longAccessPassageMultiplier))
+    }
+
     /// The first grant uses the base passage. Every consecutive grant doubles it.
     static func passageWordCount(base: Int, incrementsAlreadyGranted: Int) -> Int {
         let multiplier = 1 << max(0, min(7, incrementsAlreadyGranted))

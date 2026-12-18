@@ -14,6 +14,7 @@ import {
   peekRuleText,
   runningPeeks,
 } from "./peek.ts";
+import { bonusPassageText, downtimeUntilText } from "./downtime.ts";
 
 /** The cost duration to show before the host's own (4 days by default). */
 const penaltyDays = (snapshot: Snapshot) =>
@@ -42,6 +43,9 @@ function BonusPeekConfirm({
   const offer = group.bonusPeek!;
   return (
     <div className="bonus-peek-confirm" data-bonus-confirm={group.id}>
+      {offer.passageWords !== undefined && (
+        <p data-bonus-passage>{bonusPassageText(offer.passageWords)}</p>
+      )}
       <p data-bonus-confirm-text>
         {bonusPeekConfirmText(offer, penaltyDays(snapshot), now)}
       </p>
@@ -59,7 +63,9 @@ function BonusPeekConfirm({
           disabled={busy || !offer.ok}
           onClick={onConfirm}
         >
-          Take bonus peek
+          {offer.passageWords !== undefined
+            ? "Continue to passage"
+            : "Take bonus peek"}
         </button>
       </div>
     </div>
@@ -147,6 +153,7 @@ export function PeekDialog({
   const groups = peekChooserGroups(snapshot.groups);
   const running = runningPeeks(peek, now);
   const minutes = effectivePeekMinutes(peek);
+  const downtime = downtimeUntilText(peek, now);
   return (
     <Modal title="Peeks" onClose={onClose} busy={busy}>
       <div className="dialog-content peek-dialog">
@@ -166,8 +173,14 @@ export function PeekDialog({
             </p>
           )}
         <p className="peek-chooser-summary" data-peek-chooser-summary>
-          {peekHeaderText(peek, now)}
+          {downtime ?? peekHeaderText(peek, now)}
         </p>
+        {downtime && (
+          <p className="quiet-note" data-peek-downtime-note>
+            No regular peeks during downtime. A bonus peek still works, at its
+            usual cost, after a typed passage.
+          </p>
+        )}
         {peek.unavailableReason && peek.availableCount === 0 && (
           <div className="banner warning" role="status" data-peek-none>
             {peek.unavailableReason}

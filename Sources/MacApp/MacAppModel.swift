@@ -1440,6 +1440,9 @@ final class MacAppModel: ObservableObject {
         verifiedWordCount: Int? = nil,
         intent: BypassEvent.Intent? = nil,
         reflection: String? = nil,
+        // A batch request: the longest wait among its groups. It can only
+        // lengthen this group's own wait.
+        minimumWaitMinutes: Int = 0,
         // Trusted time, so the expiry recorded for a pause granted under a
         // forward-moved clock does not outlast the grant once it is set back.
         at now: Date = ClockTamperGuard.shared.conservativeNow()
@@ -1468,7 +1471,8 @@ final class MacAppModel: ObservableObject {
         let previousBackoff = MacLockLedger.shared.data(forKey: TemporaryAllowanceBackoff.defaultsKey)
         switch MacTemporaryPauseStore.grant(
             duration, for: rule, at: now, defaults: MacLockLedger.shared,
-            otherDeviceMinutes: otherDeviceAllowanceMinutes(for: ruleID, at: now)
+            otherDeviceMinutes: otherDeviceAllowanceMinutes(for: ruleID, at: now),
+            minimumWaitMinutes: minimumWaitMinutes
         ) {
         case let .success(allowance):
             guard publishDesktopPolicy() else {
@@ -1494,6 +1498,91 @@ final class MacAppModel: ObservableObject {
         case let .failure(error):
             errorMessage = error.message
             return false
+        }
+    }
+
+    // MARK: Batch temporary access
+
+    /// Where the batch anchors are kept: protected, device-local.
+    var temporaryAccessBatchLedger: any KeyValueLedger { MacLockLedger.shared }
+
+    /// The passage a request of `minutes` on this group needs now.
+    func temporaryAccessWords(for ruleID: UUID, minutes: Int, at now: Date = Date()) -> Int? {
+        let oneHour = pausePassageWordCount(for: ruleID, at: now)
+        return oneHour > 0 ? TimeAllowancePolicy.passageWordCount(oneHour: oneHour, forMinutes: minutes) : nil
+    }
+
+    /// The saved temporary-access policy as one comparable string, or nil
+    /// when the group is not in the published policy.
+    func temporaryAccessPolicyFingerprint(for ruleID: UUID) -> String? {
+        guard let policy = desktopRule(for: ruleID)?.lockdown else { return nil }
+        return [policy.allowsTimeExtensions ? "1" : "0", "\(policy.effectiveTemporaryAccessPassageWordCount)",
+                "\(policy.effectiveTemporaryAccessWaitMinutes)", "\(policy.effectiveMaximumTemporaryAccessMinutes)",
+                policy.temporaryAllowanceResetDays.map(String.init) ?? "-"].joined(separator: "|")
+    }
+
+    /// Minutes left in the group's session maximum, every device counted.
+    func temporaryAccessRemainingMinutes(for ruleID: UUID, at now: Date = Date()) -> Int {
+        guard let rule = desktopRule(for: ruleID) else { return 0 }
+        return MacTemporaryPauseStore.remainingMinutes(for: rule, at: now, defaults: MacLockLedger.shared,
+            otherDeviceMinutes: otherDeviceAllowanceMinutes(for: ruleID, at: now))
+    }
+
+    /// The Mac has no monitor budget.
+    func temporaryAccessMonitorRefusal(adding count: Int) -> String? { nil }
+
+    /// Adds a group to an access already open on another group, until
+    /// `until` (that access's end) or the group's own session limit,
+    /// whichever is first. No passage: the host has checked the group is
+    /// strictly weaker than the anchor. Every gate a single request has
+    /// still applies here, and the grant is recorded like any other (session
+    /// spend, backoff, shared ledger, bypass history).
+    func grantBatchAddOn(
+        for ruleID: UUID,
+        until: Date,
+        anchorName: String,
+        at now: Date = ClockTamperGuard.shared.conservativeNow()
+    ) -> RuleTimeAllowance? {
+        guard !lockdownSessions.contains(where: { $0.isActive(at: now) && $0.ruleIDs.contains(ruleID) }) else {
+            errorMessage = "This group is held by a lockdown."
+            return nil
+        }
+        guard let rule = desktopRule(for: ruleID) else {
+            errorMessage = "This Blocking Group is no longer part of the published policy."
+            return nil
+        }
+        if let refusal = grantRefusal() {
+            errorMessage = refusal
+            return nil
+        }
+        let previousPauses = MacTemporaryPauseStore.load(defaults: MacLockLedger.shared)
+        let previousBackoff = MacLockLedger.shared.data(forKey: TemporaryAllowanceBackoff.defaultsKey)
+        switch MacTemporaryPauseStore.grantAddOn(
+            until: until, for: rule, at: now, defaults: MacLockLedger.shared,
+            otherDeviceMinutes: otherDeviceAllowanceMinutes(for: ruleID, at: now)
+        ) {
+        case let .success(allowance):
+            guard publishDesktopPolicy() else {
+                MacTemporaryPauseStore.save(previousPauses, defaults: MacLockLedger.shared)
+                MacLockLedger.shared.set(previousBackoff, forKey: TemporaryAllowanceBackoff.defaultsKey)
+                return nil
+            }
+            if !enforcement.isBlockingDisabled, let revision = lastPublishedPolicy?.revision {
+                openingPauses[ruleID] = revision
+            }
+            let minutes = TemporaryAccessBatch.remainingMinutes(until: allowance.expiresAt, now: now)
+            BypassHistoryStore.record([BypassEvent(id: UUID(), groupID: ruleID, groupName: rule.name,
+                grantedAt: now, expiresAt: allowance.expiresAt, grantedMinutes: minutes, source: .app, intent: nil,
+                reflection: "Added to \(anchorName)'s temporary access.")],
+                defaults: .standard, at: now)
+            DesktopDiagnosticTrace.record(component: "policy", event: "temporary_pause_added_to_batch",
+                                          fields: ["duration_minutes": minutes])
+            publishTemporaryAccessSpend(for: ruleID, at: now)
+            objectWillChange.send()
+            return allowance
+        case let .failure(error):
+            errorMessage = error.message
+            return nil
         }
     }
 

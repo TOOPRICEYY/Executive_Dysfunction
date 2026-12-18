@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { Challenge } from "./contract.ts";
 import { CancelButton, Modal } from "./components.tsx";
 import { passageDiff, type DiffToken } from "./passage-diff.ts";
+import { challengeBatchText } from "./batch-access.ts";
 
 const words = (text: string) => text.trim().split(/\s+/).filter(Boolean);
 
@@ -138,7 +139,10 @@ export function ChallengeDialog({
   onClose,
   onSubmit,
   onRequestNew,
+  groups = [],
 }: {
+  /** Names for a batch challenge's groups. */
+  groups?: { id: string; name: string }[];
   challenge: Challenge;
   busy: boolean;
   error: string;
@@ -165,6 +169,10 @@ export function ChallengeDialog({
     [challenge.passage],
   );
   const over = expired || ended;
+  // The host's own combined challenge for several groups: authoritative.
+  const batch = challenge.batch
+    ? challengeBatchText(challenge.batch, groups)
+    : null;
   return (
     <Modal
       title={challenge.title}
@@ -182,6 +190,12 @@ export function ChallengeDialog({
         }}
       >
         <div className="dialog-content">
+          {batch && (
+            <div className="combined-challenge" data-challenge-batch>
+              <div>{batch.opens}</div>
+              <div>{batch.challenge}</div>
+            </div>
+          )}
           <p>{challenge.detail}</p>
           {over ? (
             <div role="alert" className="banner error" data-challenge-over>

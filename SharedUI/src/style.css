@@ -1693,6 +1693,114 @@
   }
 }
 
+@layer components {
+  /* Peek downtime: a list of windows, each a row of day chips and two times. */
+  .downtime-editor {
+    display: grid;
+    gap: 12px;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  .downtime-editor legend {
+    padding: 0;
+    font-weight: 550;
+  }
+  .downtime-editor p {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  .downtime-window {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+    padding: 12px;
+    border-radius: 10px;
+    background: var(--well);
+  }
+  .downtime-window .weekdays {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 4px;
+    margin: 0;
+  }
+  .downtime-window .day-toggle span {
+    font-size: 12px;
+    padding: 0 2px;
+  }
+  .downtime-window .time-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 8px 12px;
+    min-width: 0;
+  }
+  .downtime-window .time-row label {
+    min-width: 0;
+  }
+  .downtime-window input[type="time"],
+  .downtime-window button,
+  .downtime-actions button {
+    min-height: 44px;
+  }
+  .downtime-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  /* Batch temporary access: the "Also open" checklist and the add dialog. */
+  .also-open {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  .also-open legend {
+    padding: 0;
+    font-weight: 550;
+  }
+  .also-open .check {
+    min-height: 44px;
+    align-items: center;
+  }
+  .also-open-copy {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .also-open-copy small {
+    color: var(--muted);
+  }
+  .combined-challenge {
+    margin: 0;
+    padding: 12px;
+    border-radius: var(--control-radius);
+    background: var(--well);
+    font-weight: 550;
+    overflow-wrap: anywhere;
+  }
+  .access-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+  }
+  .access-banner-copy {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .access-banner button {
+    min-height: 44px;
+  }
+}
+
 @layer responsive {
   @media (max-width: 1160px) {
     .dashboard-columns {

@@ -15,6 +15,14 @@ remote website, analytics or CDN is needed in the packaged app.
   preservation, no automatic mutation retry and explicit capability gates.
 - A clearly labeled, **in-memory-only** fixture available with `?preview=1` when
   there is no native host. A missing host never silently falls back to demo data.
+  The fixture also plays hall passes, peeks (with peek downtime and its 20-word
+  bonus passage) and temporary access with batches (one passage for several
+  groups, adding weaker groups to open access), so those screens can be tried
+  without a device. Its rules are a sketch; a real host decides everything.
+- Peek downtime (`peekDowntime`) and batch temporary access (`batchAccess`)
+  are capability-gated like every other feature: a host that does not announce
+  them sees none of their controls. Wording and estimates live in
+  `src/downtime.ts` and `src/batch-access.ts` and are display only.
 - Windows now has a trusted service-owned workspace: durable groups, weekly
   application-network schedules, independently checked change policies,
   passage unlocks, timed exceptions/backoff, intent/reflection history, and

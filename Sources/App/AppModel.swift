@@ -719,6 +719,9 @@ final class AppModel: ObservableObject {
         verifiedWordCount: Int? = nil,
         intent: BypassEvent.Intent? = nil,
         reflection: String? = nil,
+        // A batch request: the longest wait among its groups. It can only
+        // lengthen this group's own wait.
+        minimumWaitMinutes: Int = 0,
         now: Date = Date()
     ) -> Bool {
         guard TimedLockdownSession.expirations(SharedConfiguration.loadTimedLockdowns(), at: CloudTrustedTime.now())[ruleID] == nil else {
@@ -759,7 +762,7 @@ final class AppModel: ObservableObject {
         }
         let timing = TimeAllowancePolicy.timing(
             existing: existing, duration: duration,
-            waitMinutes: rule.lockdownPolicy.effectiveTemporaryAccessWaitMinutes, now: now)
+            waitMinutes: max(rule.lockdownPolicy.effectiveTemporaryAccessWaitMinutes, minimumWaitMinutes), now: now)
         guard case let .scheduled(opensAt, expiresAt) = timing else {
             if case let .refused(endsAt) = timing {
                 errorMessage = "Access is already scheduled. Request more after it ends at \(endsAt.formatted(date: .omitted, time: .shortened))."
@@ -811,6 +814,105 @@ final class AppModel: ObservableObject {
         return TimeAllowancePolicy.offeredDurations(
             afterMinutes: minutesGranted,
             maximumMinutes: rule.lockdownPolicy.effectiveMaximumTemporaryAccessMinutes)
+    }
+
+    // MARK: Batch temporary access
+
+    /// Where the batch anchors are kept: the app group, device-local.
+    var temporaryAccessBatchLedger: any KeyValueLedger { SharedConfiguration.bypassHistoryDefaults }
+
+    /// The passage a request of `minutes` on this group needs now.
+    func temporaryAccessWords(for ruleID: UUID, minutes: Int, at now: Date = Date()) -> Int? {
+        guard rules.contains(where: { $0.id == ruleID }) else { return nil }
+        return TimeAllowancePolicy.passageWordCount(
+            oneHour: timeAllowancePassageWordCount(for: ruleID, now: now), forMinutes: minutes)
+    }
+
+    /// The enforced temporary-access policy as one comparable string, or nil
+    /// when this iPhone has no such rule.
+    func temporaryAccessPolicyFingerprint(for ruleID: UUID) -> String? {
+        guard let rule = rules.first(where: { $0.id == ruleID }) else { return nil }
+        let policy = rule.lockdownPolicy
+        let base = policy.temporaryAccessPassageWordCount ?? ruleLockdownConfiguration(for: rule).passageWordCount
+        return [policy.allowsTimeExtensions ? "1" : "0", "\(base)",
+                "\(policy.effectiveTemporaryAccessWaitMinutes)", "\(policy.effectiveMaximumTemporaryAccessMinutes)",
+                policy.temporaryAllowanceResetDays.map(String.init) ?? "-"].joined(separator: "|")
+    }
+
+    /// Minutes left in the group's session maximum, every device counted.
+    func temporaryAccessRemainingMinutes(for ruleID: UUID, at now: Date = Date()) -> Int {
+        guard let rule = rules.first(where: { $0.id == ruleID }), rule.isEnabled,
+              rule.lockdownPolicy.allowsTimeExtensions else { return 0 }
+        let spent = (liveTimeAllowance(for: ruleID, now: now)?.totalMinutesGranted ?? 0)
+            + otherDeviceAllowanceMinutes(for: ruleID, now: now)
+        return max(0, rule.lockdownPolicy.effectiveMaximumTemporaryAccessMinutes - spent)
+    }
+
+    /// Each newly opened group needs a Screen Time monitor to close it
+    /// again. Why `count` more cannot be opened now, or nil when they can.
+    func temporaryAccessMonitorRefusal(adding count: Int) -> String? {
+        TemporaryAccessBatch.monitorRefusal(required: RuleScheduler.requiredActivityCount(for: rules),
+                                            adding: count, maximum: RuleScheduler.maximumConcurrentActivities)
+    }
+
+    /// Adds a group to an access already open on another group, until
+    /// `until` (that access's end) or the group's own session limit,
+    /// whichever is first. No passage: the host has checked the group is
+    /// strictly weaker than the anchor. Every gate a single request has
+    /// still applies here, and the grant is recorded like any other (session
+    /// spend, one grant, backoff, shared ledger, bypass history).
+    func grantBatchAddOn(for ruleID: UUID, until: Date, anchorName: String, at now: Date = Date()) -> RuleTimeAllowance? {
+        guard TimedLockdownSession.expirations(SharedConfiguration.loadTimedLockdowns(), at: CloudTrustedTime.now())[ruleID] == nil else {
+            errorMessage = "This group is held by a lockdown."
+            return nil
+        }
+        guard let rule = rules.first(where: { $0.id == ruleID }), rule.isEnabled,
+              rule.lockdownPolicy.allowsTimeExtensions else {
+            errorMessage = "Additional time is not enabled for this rule."
+            return nil
+        }
+        guard SharedConfiguration.liveTimeAllowance(for: ruleID, at: now) == nil,
+              liveTimeAllowance(for: ruleID, now: now) == nil else {
+            errorMessage = "\(rule.name) already has temporary access."
+            return nil
+        }
+        let sharedMinutes = otherDeviceAllowanceMinutes(for: ruleID, now: now)
+        let budget = max(0, rule.lockdownPolicy.effectiveMaximumTemporaryAccessMinutes - sharedMinutes)
+        let minutes = min(TemporaryAccessBatch.remainingMinutes(until: until, now: now), budget)
+        guard minutes >= 1 else {
+            errorMessage = "\(rule.name) can no longer be added: the access it would join has ended, or no time is left in its own session."
+            return nil
+        }
+        if let refusal = temporaryAccessMonitorRefusal(adding: 1) {
+            errorMessage = refusal
+            return nil
+        }
+        let allowance = RuleTimeAllowance(
+            ruleID: ruleID,
+            expiresAt: min(until, now.addingTimeInterval(TimeInterval(minutes) * 60)),
+            totalMinutesGranted: sharedMinutes + minutes,
+            grantCount: 1,
+            restoreUsageShield: EnforcementEngine.usageShieldIsConfigured(ruleID: ruleID)
+        )
+        var storedAllowances = SharedConfiguration.loadRuleTimeAllowances()
+        storedAllowances[ruleID] = allowance
+        ruleTimeAllowances = storedAllowances
+        SharedConfiguration.saveRuleTimeAllowances(storedAllowances)
+        synchronize()
+        // Rebuilding may reject the expiry monitor and revoke this grant.
+        guard let granted = SharedConfiguration.liveTimeAllowance(for: ruleID, at: now) else {
+            if errorMessage == nil { errorMessage = "\(rule.name) could not be added because Screen Time would not schedule its end." }
+            return nil
+        }
+        if let days = rule.lockdownPolicy.temporaryAllowanceResetDays {
+            SharedConfiguration.recordAllowanceBackoff(for: ruleID, resetDays: days, at: now)
+        }
+        publishTemporaryAccessSpend(for: ruleID, now: now)
+        BypassHistoryStore.record([BypassEvent(id: UUID(), groupID: ruleID, groupName: rule.name,
+            grantedAt: now, expiresAt: granted.expiresAt, grantedMinutes: minutes, source: .app, intent: nil,
+            reflection: "Added to \(anchorName)'s temporary access.")],
+            defaults: SharedConfiguration.bypassHistoryDefaults, at: now)
+        return granted
     }
 
     func refreshPendingTemporaryAccessRequest(now: Date = Date()) {

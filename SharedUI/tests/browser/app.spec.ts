@@ -118,9 +118,9 @@ test("single interface supports status, editor, policies and history without ove
   await expect(
     page.getByRole("button", { name: "Edit Careful social use", exact: true }),
   ).toBeVisible();
-  await expect(page.getByRole("status")).toContainText(
-    "No device settings changed",
-  );
+  await expect(
+    page.getByRole("status").filter({ hasText: "No device settings changed" }),
+  ).toBeVisible();
   const bypasses = page.getByRole("button", { name: /^Bypasses/ });
   if ((await bypasses.getAttribute("aria-expanded")) === "false")
     await bypasses.click();
@@ -255,9 +255,9 @@ test("dialogs open at the top, notices stay on their page and each page has one 
   await openSection(page, "What it blocks");
   await page.getByLabel("Name", { exact: true }).fill("Quiet evenings");
   await page.getByRole("button", { name: "Save group" }).click();
-  await expect(page.getByRole("status")).toContainText(
-    "No device settings changed",
-  );
+  await expect(
+    page.getByRole("status").filter({ hasText: "No device settings changed" }),
+  ).toBeVisible();
   // A saved-but-unenforced group must not read as blocking anywhere.
   await expect(page.getByText("Saved in this preview only")).toBeVisible();
   await page.getByRole("button", { name: "Settings", exact: true }).click();

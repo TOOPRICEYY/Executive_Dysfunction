@@ -185,33 +185,351 @@ struct HallPassCount: DelayedLooseningValue {
     }
 }
 
-/// Peek length, the time between peeks and how long a bonus peek's cost
-/// lasts: shorter peeks, longer gaps and longer-lasting costs are tighter.
+/// Peek length, the time between peeks, how long a bonus peek's cost lasts
+/// and peek downtime: shorter peeks, longer gaps, longer-lasting costs and
+/// more downtime are tighter.
 struct PeekTerms: DelayedLooseningValue {
     var minutes: Int
     var intervalHours: Int
     var bonusPenaltyDays: Int
-    init(minutes: Int, intervalHours: Int, bonusPenaltyDays: Int = Peek.defaultBonusPenaltyDays) {
+    /// Peek downtime windows. Nil only on a value decoded from a build before
+    /// downtime, which says nothing about it: the resolver then keeps what
+    /// this device last knew (`PeekDowntime.inheriting`). Everywhere else nil
+    /// reads as none.
+    var downtime: [PeekDowntimeWindow]?
+    var effectiveDowntime: [PeekDowntimeWindow] { downtime ?? [] }
+
+    init(minutes: Int, intervalHours: Int, bonusPenaltyDays: Int = Peek.defaultBonusPenaltyDays,
+         downtime: [PeekDowntimeWindow]? = []) {
         self.minutes = Peek.clamp(minutes, Peek.minutesRange)
         self.intervalHours = Peek.clamp(intervalHours, Peek.intervalHoursRange)
         self.bonusPenaltyDays = Peek.clamp(bonusPenaltyDays, Peek.bonusPenaltyDaysRange)
+        self.downtime = downtime.map(PeekDowntime.bounded)
     }
     /// A document from a build before bonus peeks has no days: the default.
     /// A device that knew a longer value keeps it for four days through
     /// `DelayedLooseningSetting.resolve`, as with any arriving loosening.
+    /// One from before downtime has no windows key at all, which is kept
+    /// apart from an empty list: only a build that knows downtime can remove
+    /// it. A key that is present but unreadable is the whole week, never none.
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        var windows: [PeekDowntimeWindow]?
+        if values.contains(.downtime) {
+            windows = (try? values.decode([PeekDowntimeWindow].self, forKey: .downtime)) ?? [.wholeWeek]
+        }
         self.init(minutes: try values.decodeIfPresent(Int.self, forKey: .minutes) ?? Peek.defaultMinutes,
                   intervalHours: try values.decodeIfPresent(Int.self, forKey: .intervalHours) ?? Peek.defaultIntervalHours,
-                  bonusPenaltyDays: (try? values.decodeIfPresent(Int.self, forKey: .bonusPenaltyDays)) ?? Peek.defaultBonusPenaltyDays)
+                  bonusPenaltyDays: (try? values.decodeIfPresent(Int.self, forKey: .bonusPenaltyDays)) ?? Peek.defaultBonusPenaltyDays,
+                  downtime: windows)
     }
-    private enum CodingKeys: String, CodingKey { case minutes, intervalHours, bonusPenaltyDays }
+    /// Always writes the windows, so a document from this build says "none"
+    /// in so many words.
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(minutes, forKey: .minutes)
+        try values.encode(intervalHours, forKey: .intervalHours)
+        try values.encode(bonusPenaltyDays, forKey: .bonusPenaltyDays)
+        try values.encode(effectiveDowntime, forKey: .downtime)
+    }
+    private enum CodingKeys: String, CodingKey { case minutes, intervalHours, bonusPenaltyDays, downtime }
+    /// "Not said" and "none" are the same setting.
+    static func == (lhs: PeekTerms, rhs: PeekTerms) -> Bool {
+        lhs.minutes == rhs.minutes && lhs.intervalHours == rhs.intervalHours
+            && lhs.bonusPenaltyDays == rhs.bonusPenaltyDays && lhs.effectiveDowntime == rhs.effectiveDowntime
+    }
     static var looseningDelay: TimeInterval { Peek.looseningDelay }
+    /// Downtime is compared as the minutes of the week it covers. Covering
+    /// everything in force (and maybe more) is a tightening and is taken as
+    /// written. Covering less keeps what is in force. Anything else (some
+    /// added, some removed) takes the union now, so the added part applies at
+    /// once and the removed part waits with the rest of the request.
     func tightened(toward requested: PeekTerms) -> PeekTerms {
-        PeekTerms(minutes: min(minutes, requested.minutes), intervalHours: max(intervalHours, requested.intervalHours),
-                  bonusPenaltyDays: max(bonusPenaltyDays, requested.bonusPenaltyDays))
+        let mine = PeekDowntime.coverage(effectiveDowntime), theirs = PeekDowntime.coverage(requested.effectiveDowntime)
+        let windows: [PeekDowntimeWindow]
+        if theirs.isSuperset(of: mine) { windows = requested.effectiveDowntime }
+        else if mine.isSuperset(of: theirs) { windows = effectiveDowntime }
+        else { windows = PeekDowntime.union(effectiveDowntime, requested.effectiveDowntime) }
+        return PeekTerms(minutes: min(minutes, requested.minutes), intervalHours: max(intervalHours, requested.intervalHours),
+                         bonusPenaltyDays: max(bonusPenaltyDays, requested.bonusPenaltyDays), downtime: windows)
     }
     static let standard = PeekTerms(minutes: Peek.defaultMinutes, intervalHours: Peek.defaultIntervalHours)
+}
+
+// MARK: - Peek downtime
+
+/// One window of peek downtime, in local civil time. `days` are the days it
+/// starts on (1...7, Sunday = 1); `start` and `end` are minutes after local
+/// midnight. An end at or before the start crosses midnight into the next
+/// day; equal means 24 hours.
+struct PeekDowntimeWindow: Codable, Equatable, Hashable, Sendable {
+    var days: [Int]
+    var start: Int
+    var end: Int
+
+    static let minuteRange = 0...1_439
+    static let wholeWeek = PeekDowntimeWindow(days: Array(1...7), start: 0, end: 0)
+
+    init(days: [Int], start: Int, end: Int) {
+        self.days = Array(Set(days.filter { (1...7).contains($0) })).sorted()
+        self.start = Peek.clamp(start, Self.minuteRange)
+        self.end = Peek.clamp(end, Self.minuteRange)
+    }
+
+    private enum CodingKeys: String, CodingKey { case days, start, end }
+
+    /// A stored window anyone could have edited is read toward the stricter
+    /// side, never dropped: unreadable or empty days are every day, and
+    /// unreadable times are the whole day.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let days = (try? values.decode([Int].self, forKey: .days)) ?? []
+        let start = try? values.decode(Int.self, forKey: .start)
+        let end = try? values.decode(Int.self, forKey: .end)
+        self.init(days: days, start: start ?? 0, end: start == nil || end == nil ? (start ?? 0) : end!)
+        if self.days.isEmpty { self.days = Array(1...7) }
+    }
+
+    /// Minutes the window lasts on each of its days: 1...1440.
+    var length: Int { end > start ? end - start : end + 1_440 - start }
+}
+
+enum PeekDowntime {
+    /// Most windows the setting holds when it is saved.
+    static let maximumWindows = 16
+    /// Words in the passage a bonus peek needs during downtime.
+    static let passageWords = 20
+    static let minutesPerWeek = 10_080
+    /// A time zone this device used keeps counting for this long after it was
+    /// last seen: as long as any other loosening of peeks waits.
+    static let zoneRetention: TimeInterval = Peek.looseningDelay
+    static let maximumZones = 8
+
+    /// The minutes of the week (Sunday 00:00 = 0) a set of windows covers.
+    struct Coverage: Equatable, Sendable {
+        fileprivate var words = [UInt64](repeating: 0, count: (PeekDowntime.minutesPerWeek + 63) / 64)
+
+        func contains(_ minuteOfWeek: Int) -> Bool {
+            let index = ((minuteOfWeek % PeekDowntime.minutesPerWeek) + PeekDowntime.minutesPerWeek) % PeekDowntime.minutesPerWeek
+            return words[index / 64] & (1 << UInt64(index % 64)) != 0
+        }
+        fileprivate mutating func insert(_ minuteOfWeek: Int) {
+            let index = minuteOfWeek % PeekDowntime.minutesPerWeek
+            words[index / 64] |= 1 << UInt64(index % 64)
+        }
+        var count: Int { words.reduce(0) { $0 + $1.nonzeroBitCount } }
+        var isEmpty: Bool { words.allSatisfy { $0 == 0 } }
+        func isSuperset(of other: Coverage) -> Bool { zip(words, other.words).allSatisfy { $0 & $1 == $1 } }
+        func union(_ other: Coverage) -> Coverage {
+            var result = self
+            for index in result.words.indices { result.words[index] |= other.words[index] }
+            return result
+        }
+    }
+
+    static func coverage(_ windows: [PeekDowntimeWindow]) -> Coverage {
+        var result = Coverage()
+        for window in windows {
+            for day in window.days where (1...7).contains(day) {
+                let first = (day - 1) * 1_440 + window.start
+                for offset in 0..<window.length { result.insert(first + offset) }
+            }
+        }
+        return result
+    }
+
+    /// At most 64 windows are kept as written; more can only be damage, and
+    /// is read as the whole week rather than cut short.
+    static func bounded(_ windows: [PeekDowntimeWindow]) -> [PeekDowntimeWindow] {
+        windows.count > 64 ? [.wholeWeek] : windows
+    }
+
+    /// Both lists together: `current`, then what `added` has that is new.
+    /// Past `maximumWindows` it is rewritten as the fewest windows covering
+    /// the same minutes.
+    static func union(_ current: [PeekDowntimeWindow], _ added: [PeekDowntimeWindow]) -> [PeekDowntimeWindow] {
+        var result = current
+        for window in added where !result.contains(window) { result.append(window) }
+        return result.count > maximumWindows ? canonical(coverage(result)) : result
+    }
+
+    /// Windows covering exactly `coverage`: each covered run of a day becomes
+    /// a window (a run through midnight belongs to the day it starts on), and
+    /// days with the same times share one.
+    static func canonical(_ coverage: Coverage) -> [PeekDowntimeWindow] {
+        if coverage.count == minutesPerWeek { return [.wholeWeek] }
+        var byTimes: [[Int]: [Int]] = [:]
+        var order: [[Int]] = []
+        var minute = 0
+        // Start at a minute that is not covered, so no run is cut in two.
+        while coverage.contains(minute) { minute += 1 }
+        let origin = minute
+        while minute < origin + minutesPerWeek {
+            guard coverage.contains(minute) else { minute += 1; continue }
+            var end = minute
+            while coverage.contains(end) && end - minute < 1_440 { end += 1 }
+            let day = (minute % minutesPerWeek) / 1_440 + 1
+            let times = [minute % 1_440, end % 1_440]
+            if byTimes[times] == nil { order.append(times) }
+            byTimes[times, default: []].append(day)
+            minute = end
+        }
+        return order.map { PeekDowntimeWindow(days: byTimes[$0] ?? [], start: $0[0], end: $0[1]) }
+    }
+
+    /// One reading of "now": an instant and the zone its local time is read in.
+    struct Reading: Equatable, Sendable {
+        var date: Date
+        var zone: TimeZone
+    }
+
+    static func minuteOfWeek(_ date: Date, in zone: TimeZone) -> Int {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let parts = calendar.dateComponents([.weekday, .hour, .minute], from: date)
+        return ((parts.weekday ?? 1) - 1) * 1_440 + (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
+    }
+
+    /// Downtime is in force when ANY reading falls inside it. The callers
+    /// pass every clock they have (wall and trusted) in every zone this
+    /// device recently used, so neither moving the clock nor changing the
+    /// time zone can open regular peeks.
+    static func isActive(_ windows: [PeekDowntimeWindow], readings: [Reading]) -> Bool {
+        guard !windows.isEmpty else { return false }
+        let covered = coverage(windows)
+        return readings.contains { covered.contains(minuteOfWeek($0.date, in: $0.zone)) }
+    }
+
+    /// While downtime is in force: when it ends by every reading, as an
+    /// instant on `reference`'s clock (normally the wall clock). Nil outside
+    /// downtime. Shown to the person; enforcement asks `isActive` each time.
+    /// At most seven days ahead (a week that is all downtime never ends).
+    static func activeUntil(_ windows: [PeekDowntimeWindow], readings: [Reading], reference: Date) -> Date? {
+        guard !windows.isEmpty else { return nil }
+        let covered = coverage(windows)
+        func remaining(_ reading: Reading, after seconds: TimeInterval) -> TimeInterval {
+            let date = reading.date.addingTimeInterval(seconds)
+            let start = minuteOfWeek(date, in: reading.zone)
+            guard covered.contains(start) else { return 0 }
+            var run = 1
+            while run < minutesPerWeek, covered.contains(start + run) { run += 1 }
+            let intoMinute = date.timeIntervalSince1970 - (date.timeIntervalSince1970 / 60).rounded(.down) * 60
+            return TimeInterval(run) * 60 - intoMinute
+        }
+        var ahead: TimeInterval = 0
+        let limit = TimeInterval(minutesPerWeek) * 60
+        // Leaving one reading's downtime may land inside another's.
+        for _ in 0..<(readings.count * 16 + 1) {
+            let step = readings.map { remaining($0, after: ahead) }.max() ?? 0
+            if step == 0 { break }
+            ahead += step
+            if ahead >= limit { ahead = limit; break }
+        }
+        return ahead > 0 ? reference.addingTimeInterval(ahead) : nil
+    }
+
+    /// "Peek downtime until 7:00 AM."
+    static func refusal(until: Date, format: (Date) -> String) -> String {
+        "Peek downtime until \(format(until))."
+    }
+
+    /// The windows a `setPeekSettings` names, checked in full: nothing a
+    /// screen sends is trusted.
+    static func requested(_ value: Any?) throws -> [PeekDowntimeWindow] {
+        let invalid = HallPassRequest.Refusal(message: "A downtime window is not valid. Choose its days, a start and an end.")
+        guard let list = value as? [[String: Any]] else { throw invalid }
+        guard list.count <= maximumWindows else {
+            throw HallPassRequest.Refusal(message: "Peek downtime holds at most \(maximumWindows) windows.")
+        }
+        return try list.map { entry in
+            guard let days = entry["days"] as? [Int], !days.isEmpty, days.count <= 7, Set(days).count == days.count,
+                  days.allSatisfy({ (1...7).contains($0) }),
+                  let start = entry["start"] as? Int, PeekDowntimeWindow.minuteRange.contains(start),
+                  let end = entry["end"] as? Int, PeekDowntimeWindow.minuteRange.contains(end) else { throw invalid }
+            return PeekDowntimeWindow(days: days, start: start, end: end)
+        }
+    }
+
+    /// What a device carries when the settings that arrive were written by a
+    /// build before downtime (no windows key): its own last known downtime,
+    /// in force and waiting, untouched. Such a build can neither add nor
+    /// remove downtime, so re-saving the document never erases it. Settings
+    /// from a build that knows downtime are returned as they are.
+    static func inheriting(_ incoming: CloudPeekSettings, from known: CloudPeekSettings?) -> CloudPeekSettings {
+        var result = incoming
+        guard incoming.current.downtime == nil else {
+            if result.pending?.value.downtime == nil { result.pending?.value.downtime = result.current.effectiveDowntime }
+            return result
+        }
+        let inForce = known?.current.effectiveDowntime ?? []
+        result.current.downtime = inForce
+        let waiting = known?.pending.flatMap { pending -> DelayedLooseningSetting<PeekTerms>.Pending? in
+            coverage(pending.value.effectiveDowntime) == coverage(inForce) ? nil : pending
+        }
+        if var pending = result.pending {
+            pending.value.downtime = waiting?.value.effectiveDowntime ?? inForce
+            // One date holds the whole waiting change: the later of the two.
+            if let waiting { pending.effectiveAt = max(pending.effectiveAt, waiting.effectiveAt) }
+            result.pending = pending
+        } else if let waiting {
+            var value = result.current
+            value.downtime = waiting.value.effectiveDowntime
+            result.pending = .init(value: value, effectiveAt: waiting.effectiveAt)
+        }
+        return result
+    }
+}
+
+/// The time zones this device recently used, in its protected storage (never
+/// synced). Downtime is judged in every one of them, so changing the zone
+/// cannot open regular peeks: the old zone keeps counting until it has not
+/// been seen for `PeekDowntime.zoneRetention` (four days, the wait every
+/// other loosening of peeks has). After real travel that means downtime
+/// follows both the old and the new local time for four days.
+struct PeekDowntimeZones {
+    static let key = "peek.downtime.zones.v1"
+    /// A zone still in use is re-stamped at most this often.
+    static let refreshInterval: TimeInterval = 3_600
+
+    struct Seen: Codable, Equatable {
+        var identifier: String
+        var secondsFromGMT: Int
+        var lastSeenAt: Date
+        var zone: TimeZone? { TimeZone(identifier: identifier) ?? TimeZone(secondsFromGMT: secondsFromGMT) }
+    }
+
+    let storage: any KeyValueLedger
+
+    func stored() -> [Seen] {
+        storage.data(forKey: Self.key).flatMap { try? JSONDecoder().decode([Seen].self, from: $0) } ?? []
+    }
+
+    /// Notes `zone` as in use at `now` (the conservative clock, so entries
+    /// age no faster than real time) and returns every zone to judge by:
+    /// `zone` first, then the others seen within the retention. An entry
+    /// stamped in the future (the clock was moved back) still counts.
+    @discardableResult
+    func observe(_ zone: TimeZone, at now: Date) -> [TimeZone] {
+        let before = stored()
+        var entries = before.filter { now < $0.lastSeenAt.addingTimeInterval(PeekDowntime.zoneRetention) }
+        if let index = entries.firstIndex(where: { $0.identifier == zone.identifier }) {
+            if now.timeIntervalSince(entries[index].lastSeenAt) >= Self.refreshInterval {
+                entries[index].lastSeenAt = now
+                entries[index].secondsFromGMT = zone.secondsFromGMT(for: now)
+            }
+        } else {
+            entries.append(Seen(identifier: zone.identifier, secondsFromGMT: zone.secondsFromGMT(for: now), lastSeenAt: now))
+        }
+        if entries.count > PeekDowntime.maximumZones {
+            entries = Array(entries.sorted { $0.lastSeenAt > $1.lastSeenAt }.prefix(PeekDowntime.maximumZones))
+        }
+        if entries != before { storage.set(try? JSONEncoder().encode(entries), forKey: Self.key) }
+        var zones = [zone]
+        for entry in entries where entry.identifier != zone.identifier {
+            if let other = entry.zone { zones.append(other) }
+        }
+        return zones
+    }
 }
 
 /// The value in force, and a loosening waiting to apply. Optional in the
@@ -372,7 +690,8 @@ enum PeekIntervalCorrection {
         let replacement = record?.effective(at: now).intervalHours ?? hours
         func corrected(_ terms: PeekTerms) -> PeekTerms {
             guard terms.intervalHours > hours else { return terms }
-            return PeekTerms(minutes: terms.minutes, intervalHours: replacement, bonusPenaltyDays: terms.bonusPenaltyDays)
+            return PeekTerms(minutes: terms.minutes, intervalHours: replacement, bonusPenaltyDays: terms.bonusPenaltyDays,
+                             downtime: terms.downtime)
         }
         let base = settings.normalized(at: now)
         return CloudPeekSettings(
@@ -403,7 +722,11 @@ enum PeekIntervalCorrection {
             let mine = decoded(defaults.data(forKey: correctedKey))
             let known = mine ?? decoded(defaults.data(forKey: LocalPassSettingsRetention.peekKey))
                 .map { correct($0, record: record, at: now) }
-            let arriving = isCorrected ? incoming : incoming.map { correct($0, record: record ?? mine, at: now) }
+            let corrected = isCorrected ? incoming : incoming.map { correct($0, record: record ?? mine, at: now) }
+            // A build before downtime says nothing about it: keep what this
+            // device knew (or, on a device that knows nothing yet, what a
+            // build with downtime last recorded in iCloud).
+            let arriving = corrected.map { PeekDowntime.inheriting($0, from: (known ?? record)?.normalized(at: now)) }
             let resolved = CloudPeekSettings.resolve(incoming: arriving, lastKnown: known, at: now)
             if let resolved, let data = encoded(resolved) {
                 // The old key too, so going back to an older build starts from here.
@@ -482,8 +805,13 @@ enum Peek {
         candidates: [HallPassRequest.Candidate],
         startedAt: Date,
         penaltyMinutes: Int = 0,
+        downtimeUntil: Date? = nil,
         format: (Date) -> String = { "\($0)" }
     ) throws -> LocalPass {
+        // Peek downtime: no regular peek starts, whatever else says it could.
+        if let downtimeUntil {
+            throw HallPassRequest.Refusal(message: PeekDowntime.refusal(until: downtimeUntil, format: format))
+        }
         try HallPassRequest.checkGroups([groupID], candidates: candidates, noun: "peek")
         let next = availableAt(for: groupID, uses: uses, intervalHours: terms.intervalHours, now: startedAt)
         if let refusal = unavailableReason(for: groupID, availableAt: next, active: active, now: startedAt, format: format) {
@@ -516,11 +844,13 @@ enum Peek {
     /// Whether a group can take a bonus peek now. `otherwise` is its
     /// regular-peek verdict judged without its own interval (eligible, not in
     /// the hall pass, no peek running, blocking now); `regularAvailableAt` is
-    /// when its regular peek comes back (nil: available now).
+    /// when its regular peek comes back (nil: available now). During peek
+    /// downtime the regular peek cannot be used, so a bonus peek is offered
+    /// whether or not it is still there.
     static func bonusVerdict(otherwise: HallPassEligibility.Verdict, regularAvailableAt: Date?,
-                             minutes: Int) -> HallPassEligibility.Verdict {
+                             minutes: Int, inDowntime: Bool = false) -> HallPassEligibility.Verdict {
         guard otherwise.ok else { return otherwise }
-        guard regularAvailableAt != nil else { return .init(ok: false, reason: "Your regular peek is available.") }
+        guard regularAvailableAt != nil || inDowntime else { return .init(ok: false, reason: "Your regular peek is available.") }
         guard lengthAfterBonus(minutes: minutes) != nil else { return .init(ok: false, reason: "Peeks are already at 1 minute.") }
         return .eligible
     }

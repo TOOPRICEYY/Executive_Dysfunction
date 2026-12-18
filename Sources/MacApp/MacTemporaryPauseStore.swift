@@ -15,6 +15,9 @@ enum MacTemporaryPauseStore {
         case exceedsSessionMaximum(maximumMinutes: Int)
         /// The new minutes' wait would end after the scheduled access does.
         case alreadyScheduled(endsAt: Date)
+        /// A batch add-on that no longer fits (the anchor ended, or no time
+        /// is left in the group's own session).
+        case addOnUnavailable
 
         var message: String {
             switch self {
@@ -24,6 +27,8 @@ enum MacTemporaryPauseStore {
                 "This pause would exceed the group's configured maximum of \(TimeAllowancePolicy.describeMaximum(minutes: maximumMinutes)) for the current session."
             case let .alreadyScheduled(endsAt):
                 "Access is already scheduled. Request more after it ends at \(endsAt.formatted(date: .omitted, time: .shortened))."
+            case .addOnUnavailable:
+                "This group can no longer be added: the access it would join has ended, or no time is left in its own session."
             }
         }
     }
@@ -184,7 +189,10 @@ enum MacTemporaryPauseStore {
         for rule: DesktopEnforcementRule,
         at now: Date,
         defaults: any KeyValueLedger,
-        otherDeviceMinutes: Int = 0
+        otherDeviceMinutes: Int = 0,
+        // A batch request opens every group after the longest wait among
+        // them. Only ever lengthens this group's own wait.
+        minimumWaitMinutes: Int = 0
     ) -> Result<RuleTimeAllowance, GrantError> {
         guard rule.lockdown.allowsTimeExtensions else { return .failure(.notPermitted) }
 
@@ -206,7 +214,7 @@ enum MacTemporaryPauseStore {
         // group's wait keeps a fresh grant closed until it has elapsed.
         let timing = TimeAllowancePolicy.timing(
             existing: existing, duration: duration,
-            waitMinutes: rule.lockdown.effectiveTemporaryAccessWaitMinutes, now: now)
+            waitMinutes: max(rule.lockdown.effectiveTemporaryAccessWaitMinutes, minimumWaitMinutes), now: now)
         guard case let .scheduled(opensAt, expiresAt) = timing else {
             if case let .refused(endsAt) = timing { return .failure(.alreadyScheduled(endsAt: endsAt)) }
             return .failure(.notPermitted)
@@ -218,6 +226,53 @@ enum MacTemporaryPauseStore {
             grantCount: (existing?.grantCount ?? 0) + 1,
             restoreUsageShield: existing?.restoreUsageShield ?? false,
             opensAt: opensAt > now ? opensAt : existing?.opensAt
+        )
+        var stored = load(defaults: defaults)
+        stored[rule.id] = granted
+        save(stored, defaults: defaults)
+        if let days = rule.lockdown.temporaryAllowanceResetDays {
+            TemporaryAllowanceBackoff.recordGrant(for: rule.id, resetDays: days, at: now, defaults: defaults)
+        }
+        return .success(granted)
+    }
+
+    /// Time left in the group's session maximum, counting what this Mac and
+    /// the other devices already hold.
+    static func remainingMinutes(
+        for rule: DesktopEnforcementRule, at now: Date, defaults: any KeyValueLedger, otherDeviceMinutes: Int = 0
+    ) -> Int {
+        guard rule.lockdown.allowsTimeExtensions else { return 0 }
+        let spent = (active(for: rule.id, at: now, defaults: defaults)?.totalMinutesGranted ?? 0) + max(0, otherDeviceMinutes)
+        return max(0, rule.lockdown.effectiveMaximumTemporaryAccessMinutes - spent)
+    }
+
+    /// A batch add-on: the group joins an access already open on another
+    /// group, with no challenge of its own, and ends when that one does
+    /// (`until`), or earlier when its own session has less left. It opens at
+    /// once (the caller has checked its wait is no longer than the one
+    /// performed) and is recorded exactly as a first grant of that many
+    /// minutes would be: its own session spend, one grant, its own backoff.
+    /// A group that already has a live pause is refused, never extended.
+    static func grantAddOn(
+        until: Date,
+        for rule: DesktopEnforcementRule,
+        at now: Date,
+        defaults: any KeyValueLedger,
+        otherDeviceMinutes: Int = 0
+    ) -> Result<RuleTimeAllowance, GrantError> {
+        guard rule.lockdown.allowsTimeExtensions else { return .failure(.notPermitted) }
+        if let existing = active(for: rule.id, at: now, defaults: defaults) {
+            return .failure(.alreadyScheduled(endsAt: existing.expiresAt))
+        }
+        let budget = remainingMinutes(for: rule, at: now, defaults: defaults, otherDeviceMinutes: otherDeviceMinutes)
+        let minutes = min(TemporaryAccessBatch.remainingMinutes(until: until, now: now), budget)
+        guard minutes >= 1 else { return .failure(.addOnUnavailable) }
+        let granted = RuleTimeAllowance(
+            ruleID: rule.id,
+            expiresAt: min(until, now.addingTimeInterval(TimeInterval(minutes) * 60)),
+            totalMinutesGranted: max(0, otherDeviceMinutes) + minutes,
+            grantCount: 1,
+            restoreUsageShield: false
         )
         var stored = load(defaults: defaults)
         stored[rule.id] = granted

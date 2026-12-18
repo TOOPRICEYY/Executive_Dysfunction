@@ -395,4 +395,40 @@ final class SharedInterfaceGroupTests: XCTestCase {
         dto.temporaryPolicy.waitMinutes = 0
         XCTAssertNil(try dto.merging(into: original).modificationPolicy.temporaryAccessWaitMinutes)
     }
+
+    /// A bonus peek during peek downtime: nothing starts and nothing is
+    /// charged until the host has checked the typed 20-word passage.
+    @MainActor
+    func testADowntimeBonusPeekStartsOnlyAfterItsTwentyWordPassage() async throws {
+        let passage = CommitmentPassage.generate(wordCount: PeekDowntime.passageWords)
+        XCTAssertEqual(passage.split(whereSeparator: \.isWhitespace).count, 20)
+        let now = Date(timeIntervalSince1970: 1_799_676_800)
+        let social = UUID(), device = UUID()
+        let terms = PeekTerms(minutes: 8, intervalHours: 8, bonusPenaltyDays: 4,
+                              downtime: [PeekDowntimeWindow(days: Array(1...7), start: 0, end: 0)])
+        let ledger = LocalPassLedger(storage: InMemoryKeyValueLedger(), kind: .peek)
+        var penalties: [PeekPenalty] = []
+        let store = SharedInterfaceChallengeStore()
+        let issued = store.issue(passage: passage, revision: "r1") { _ in
+            // What the host does on acceptance: validate again in full, then start.
+            let verdict = Peek.bonusVerdict(otherwise: .eligible, regularAvailableAt: nil, minutes: 8, inDowntime: true)
+            let started = try Peek.validateBonus(groupID: social, terms: terms, penaltyMinutes: 0,
+                active: ledger.activePasses(), candidates: [.init(id: social, name: "Social", verdict: verdict)],
+                startedAt: now, deviceID: device)
+            ledger.start(started.pass)
+            penalties.append(started.penalty)
+        }
+        do {
+            try await store.submit(id: issued.id, typed: "let me in", revision: "r1")
+            XCTFail("A wrong passage must be refused")
+        } catch let error as SharedInterfaceError { XCTAssertEqual(error.message, "The passage does not match.") }
+        XCTAssertTrue(ledger.activePasses().isEmpty, "Nothing opened")
+        XCTAssertTrue(penalties.isEmpty, "Nothing charged")
+        try await store.submit(id: issued.id, typed: passage, revision: "r1")
+        XCTAssertEqual(ledger.activePasses().count, 1)
+        XCTAssertEqual(ledger.activePasses().first?.bonus, true)
+        XCTAssertEqual(penalties.map(\.minutes), [2], "The usual cost: ceil(8 / 5)")
+        XCTAssertTrue(ledger.peekUses().isEmpty, "The regular peek is not used up")
+        XCTAssertFalse(store.isOpen(issued.id), "One passage, one bonus peek")
+    }
 }

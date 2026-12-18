@@ -1031,4 +1031,291 @@ final class PeekIntervalCorrectionTests: XCTestCase {
         XCTAssertEqual(written.peeks, fixed)
         XCTAssertEqual(written.peekIntervalCorrected, true)
     }
+
+    // MARK: Peek downtime through the store
+
+    private let nights = [PeekDowntimeWindow(days: [2, 3, 4, 5, 6], start: 22 * 60, end: 7 * 60)]
+
+    /// What a build before downtime writes: the same document with no
+    /// `downtime` key anywhere in the peek settings.
+    private func stripDowntime(_ cloud: FakeICloud) throws {
+        func strip(_ value: Any) -> Any {
+            if var object = value as? [String: Any] {
+                object.removeValue(forKey: "downtime")
+                return object.mapValues(strip)
+            }
+            return value
+        }
+        let data = try XCTUnwrap(cloud.stored[ICloudPreferencesStore.documentKey])
+        var document = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        document["peeks"] = strip(try XCTUnwrap(document["peeks"]))
+        cloud.stored[ICloudPreferencesStore.documentKey] = try JSONSerialization.data(withJSONObject: document)
+    }
+    private func choose(_ device: Device, downtime: [PeekDowntimeWindow]) throws {
+        var document = try device.store.load()
+        let terms = document.effectivePeeks.effective(at: device.now)
+        document.peeks = document.effectivePeeks.setting(
+            PeekTerms(minutes: terms.minutes, intervalHours: terms.intervalHours,
+                      bonusPenaltyDays: terms.bonusPenaltyDays, downtime: downtime), at: device.now)
+        try device.store.save(document)
+    }
+
+    func testDowntimeSyncsAndAnOldBuildSavingItBackCannotEraseIt() throws {
+        let shared = try cloud(fixed)
+        let phone = try Device(shared, now: start, lastSeen: fixed), mac = try Device(shared, now: start, lastSeen: fixed)
+        try choose(phone, downtime: nights)
+        XCTAssertEqual(try mac.peeks().effective(at: start).effectiveDowntime, nights, "Synced, in force at once")
+        _ = try phone.peeks()
+        // A build before downtime loads and saves: the key is gone from iCloud.
+        try stripDowntime(shared)
+        XCTAssertEqual(try phone.peeks().effective(at: start).effectiveDowntime, nights)
+        XCTAssertEqual(try mac.peeks().effective(at: start).effectiveDowntime, nights)
+        // The next save from a current build writes it back.
+        try phone.choose(hours: 8)
+        let written = try JSONDecoder().decode(CloudPreferencesDocument.self,
+                                               from: XCTUnwrap(shared.stored[ICloudPreferencesStore.documentKey]))
+        XCTAssertEqual(written.peeks?.current.effectiveDowntime, nights)
+    }
+
+    func testRemovingDowntimeWaitsFourDaysOnEveryDeviceEvenThroughAnOldBuild() throws {
+        let shared = try cloud(fixed)
+        let phone = try Device(shared, now: start, lastSeen: fixed), mac = try Device(shared, now: start, lastSeen: fixed)
+        try choose(phone, downtime: nights)
+        _ = try mac.peeks()
+        let later = start.addingTimeInterval(day)
+        phone.now = later; mac.now = later
+        try choose(phone, downtime: [])
+        XCTAssertEqual(try mac.peeks().effective(at: later).effectiveDowntime, nights, "Still in force")
+        XCTAssertEqual(try mac.peeks().waiting(at: later)?.effectiveAt, later.addingTimeInterval(4 * day))
+        try stripDowntime(shared)
+        XCTAssertEqual(try mac.peeks().effective(at: later).effectiveDowntime, nights, "An old build cannot hurry it")
+        XCTAssertEqual(try mac.peeks().waiting(at: later)?.effectiveAt, later.addingTimeInterval(4 * day))
+        let before = later.addingTimeInterval(4 * day - 1), after = later.addingTimeInterval(4 * day)
+        mac.now = before
+        XCTAssertEqual(try mac.peeks().effective(at: before).effectiveDowntime, nights)
+        mac.now = after
+        XCTAssertEqual(try mac.peeks().effective(at: after).effectiveDowntime, [])
+    }
+}
+
+/// Peek downtime: hours in which a regular peek cannot be started.
+final class PeekDowntimeTests: XCTestCase {
+    private let day: TimeInterval = 86_400
+    private let newYork = TimeZone(identifier: "America/New_York")!
+    private let losAngeles = TimeZone(identifier: "America/Los_Angeles")!
+    /// Friday night into Saturday morning.
+    private let friday = [PeekDowntimeWindow(days: [6], start: 22 * 60, end: 7 * 60)]
+
+    /// A local time in the week of Sunday 3 January 2027 (`weekday` 1 = Sunday).
+    private func at(_ weekday: Int, _ hour: Int, _ minute: Int = 0, in zone: TimeZone) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        return calendar.date(from: DateComponents(year: 2027, month: 1, day: 2 + weekday, hour: hour, minute: minute))!
+    }
+    private func active(_ windows: [PeekDowntimeWindow], _ date: Date, _ zone: TimeZone) -> Bool {
+        PeekDowntime.isActive(windows, readings: [.init(date: date, zone: zone)])
+    }
+
+    // MARK: Coverage
+
+    func testAWindowCrossesMidnightIntoTheNextDayOnlyFromItsOwnDays() {
+        XCTAssertFalse(active(friday, at(6, 21, 59, in: newYork), newYork))
+        XCTAssertTrue(active(friday, at(6, 22, in: newYork), newYork))
+        XCTAssertTrue(active(friday, at(7, 6, 59, in: newYork), newYork), "Saturday morning belongs to Friday's window")
+        XCTAssertFalse(active(friday, at(7, 7, in: newYork), newYork), "The end is exclusive")
+        XCTAssertFalse(active(friday, at(7, 23, in: newYork), newYork), "Saturday night is not a chosen day")
+        XCTAssertFalse(active(friday, at(6, 6, in: newYork), newYork), "Friday morning would be Thursday's window")
+        XCTAssertFalse(active(friday, at(5, 23, in: newYork), newYork))
+    }
+
+    func testSaturdayNightWrapsIntoSundayAndEqualTimesAreTwentyFourHours() {
+        let saturday = [PeekDowntimeWindow(days: [7], start: 23 * 60, end: 60)]
+        XCTAssertTrue(active(saturday, at(1, 0, 30, in: newYork), newYork), "Wraps around the end of the week")
+        XCTAssertFalse(active(saturday, at(1, 1, in: newYork), newYork))
+        XCTAssertEqual(PeekDowntime.coverage(saturday).count, 120)
+        let monday = [PeekDowntimeWindow(days: [2], start: 9 * 60, end: 9 * 60)]
+        XCTAssertEqual(PeekDowntime.coverage(monday).count, 1_440)
+        XCTAssertTrue(active(monday, at(3, 8, 59, in: newYork), newYork))
+        XCTAssertFalse(active(monday, at(3, 9, in: newYork), newYork))
+        XCTAssertEqual(PeekDowntime.coverage([.wholeWeek]).count, PeekDowntime.minutesPerWeek)
+        XCTAssertFalse(active([], at(6, 23, in: newYork), newYork), "Empty by default: never in downtime")
+    }
+
+    func testItNamesWhenDowntimeEnds() {
+        let now = at(6, 23, in: newYork)
+        XCTAssertEqual(PeekDowntime.activeUntil(friday, readings: [.init(date: now, zone: newYork)], reference: now),
+                       at(7, 7, in: newYork))
+        XCTAssertNil(PeekDowntime.activeUntil(friday, readings: [.init(date: at(7, 8, in: newYork), zone: newYork)], reference: now))
+        XCTAssertEqual(PeekDowntime.refusal(until: now) { _ in "7:00 AM" }, "Peek downtime until 7:00 AM.")
+        let all = PeekDowntime.activeUntil([.wholeWeek], readings: [.init(date: now, zone: newYork)], reference: now)
+        XCTAssertEqual(all, now.addingTimeInterval(7 * day), "A week that is all downtime is capped, not endless")
+    }
+
+    // MARK: Clocks and time zones
+
+    func testEitherClockInsideDowntimeKeepsItOn() {
+        let inside = at(6, 23, in: newYork), outside = at(7, 9, in: newYork)
+        // The wall clock was moved past the end; trusted time has not moved.
+        XCTAssertTrue(PeekDowntime.isActive(friday, readings: [.init(date: outside, zone: newYork), .init(date: inside, zone: newYork)]))
+        // The wall clock was moved back out of it; same answer.
+        XCTAssertTrue(PeekDowntime.isActive(friday, readings: [.init(date: inside, zone: newYork), .init(date: outside, zone: newYork)]))
+        XCTAssertFalse(PeekDowntime.isActive(friday, readings: [.init(date: outside, zone: newYork), .init(date: outside, zone: newYork)]))
+        // It ends only when it has ended by both.
+        let until = PeekDowntime.activeUntil(friday, readings: [.init(date: at(7, 6, in: newYork), zone: newYork),
+                                                               .init(date: inside, zone: newYork)], reference: inside)
+        XCTAssertEqual(until, at(7, 7, in: newYork))
+    }
+
+    func testChangingTheTimeZoneDoesNotOpenRegularPeeksForFourDays() {
+        let ledger = InMemoryKeyValueLedger()
+        let zones = PeekDowntimeZones(storage: ledger)
+        let home = at(6, 22, 30, in: newYork) // 7:30 PM in Los Angeles: outside the window there
+        XCTAssertEqual(zones.observe(newYork, at: home), [newYork])
+        let judged = zones.observe(losAngeles, at: home.addingTimeInterval(60))
+        XCTAssertEqual(judged.first, losAngeles)
+        XCTAssertEqual(Set(judged), [newYork, losAngeles], "The zone just left still counts")
+        XCTAssertFalse(active(friday, home, losAngeles))
+        XCTAssertTrue(PeekDowntime.isActive(friday, readings: judged.map { .init(date: home, zone: $0) }))
+        // Los Angeles' own Friday night counts as well: both local times apply.
+        let west = at(6, 23, in: losAngeles) // 2 AM Saturday in New York: inside there too
+        XCTAssertTrue(PeekDowntime.isActive(friday, readings: judged.map { .init(date: west, zone: $0) }))
+        let lateWest = at(7, 6, in: losAngeles) // 9 AM in New York
+        XCTAssertTrue(PeekDowntime.isActive(friday, readings: judged.map { .init(date: lateWest, zone: $0) }))
+        // Not seen for four days: forgotten, to the second.
+        XCTAssertEqual(Set(zones.observe(losAngeles, at: home.addingTimeInterval(4 * day - 1))), [newYork, losAngeles])
+        XCTAssertEqual(zones.observe(losAngeles, at: home.addingTimeInterval(4 * day)), [losAngeles])
+    }
+
+    func testMovingTheClockBackDoesNotForgetAZone() {
+        let ledger = InMemoryKeyValueLedger()
+        let zones = PeekDowntimeZones(storage: ledger)
+        let home = at(6, 22, 30, in: newYork)
+        zones.observe(newYork, at: home)
+        XCTAssertEqual(Set(zones.observe(losAngeles, at: home.addingTimeInterval(-30 * day))), [newYork, losAngeles])
+        // Unreadable storage reads as nothing seen; the current zone always counts.
+        ledger.set(Data("nonsense".utf8), forKey: PeekDowntimeZones.key)
+        XCTAssertEqual(zones.observe(losAngeles, at: home), [losAngeles])
+    }
+
+    // MARK: Tightening and loosening
+
+    private let start = Date(timeIntervalSince1970: 1_799_676_800)
+    private func terms(_ windows: [PeekDowntimeWindow]) -> PeekTerms {
+        PeekTerms(minutes: 5, intervalHours: 8, bonusPenaltyDays: 4, downtime: windows)
+    }
+
+    func testAddingOrWideningAppliesAtOnce() {
+        var settings = CloudPeekSettings(current: terms([])).setting(terms(friday), at: start)
+        XCTAssertEqual(settings.current.effectiveDowntime, friday)
+        XCTAssertNil(settings.pending)
+        let wider = [PeekDowntimeWindow(days: [6, 7], start: 21 * 60, end: 8 * 60)]
+        settings = settings.setting(terms(wider), at: start)
+        XCTAssertEqual(settings.current.effectiveDowntime, wider)
+        XCTAssertNil(settings.pending)
+        // The same coverage written differently is no change at all.
+        let split = [PeekDowntimeWindow(days: [6, 7], start: 21 * 60, end: 0), PeekDowntimeWindow(days: [7, 1], start: 0, end: 8 * 60)]
+        XCTAssertNil(settings.setting(terms(split), at: start).pending)
+    }
+
+    func testRemovingOrShrinkingWaitsFourDays() {
+        let settings = CloudPeekSettings(current: terms(friday))
+        let shorter = [PeekDowntimeWindow(days: [6], start: 23 * 60, end: 7 * 60)]
+        for requested in [[], shorter] {
+            let next = settings.setting(terms(requested), at: start)
+            XCTAssertEqual(next.current.effectiveDowntime, friday, "Still in force")
+            XCTAssertEqual(next.pending?.value.effectiveDowntime, requested)
+            XCTAssertEqual(next.pending?.effectiveAt, start.addingTimeInterval(4 * day))
+            XCTAssertEqual(next.effective(at: start.addingTimeInterval(4 * day - 1)).effectiveDowntime, friday)
+            XCTAssertEqual(next.effective(at: start.addingTimeInterval(4 * day)).effectiveDowntime, requested)
+        }
+    }
+
+    func testAMixedChangeAddsNowAndRemovesLater() {
+        let monday = [PeekDowntimeWindow(days: [2], start: 9 * 60, end: 17 * 60)]
+        let next = CloudPeekSettings(current: terms(friday)).setting(terms(monday), at: start)
+        let now = PeekDowntime.coverage(next.current.effectiveDowntime)
+        XCTAssertEqual(now, PeekDowntime.coverage(friday).union(PeekDowntime.coverage(monday)), "Both apply for now")
+        XCTAssertEqual(next.pending?.value.effectiveDowntime, monday)
+        XCTAssertEqual(next.pending?.effectiveAt, start.addingTimeInterval(4 * day))
+        XCTAssertEqual(PeekDowntime.coverage(next.effective(at: start.addingTimeInterval(4 * day)).effectiveDowntime),
+                       PeekDowntime.coverage(monday))
+        // Downtime tightening does not carry a loosening of something else.
+        let both = CloudPeekSettings(current: terms([])).setting(
+            PeekTerms(minutes: 9, intervalHours: 8, bonusPenaltyDays: 4, downtime: friday), at: start)
+        XCTAssertEqual(both.current.effectiveDowntime, friday)
+        XCTAssertEqual(both.current.minutes, 5)
+        XCTAssertEqual(both.pending?.value.minutes, 9)
+    }
+
+    // MARK: Stored and requested values
+
+    func testStoredValuesAreReadTowardTheStricterSide() throws {
+        func decode(_ json: String) throws -> PeekTerms { try JSONDecoder().decode(PeekTerms.self, from: Data(json.utf8)) }
+        let old = try decode(#"{"minutes":5,"intervalHours":8,"bonusPenaltyDays":4}"#)
+        XCTAssertNil(old.downtime, "A build before downtime says nothing about it")
+        XCTAssertEqual(old, terms([]))
+        XCTAssertEqual(try decode(#"{"minutes":5,"intervalHours":8,"downtime":"x"}"#).effectiveDowntime, [.wholeWeek])
+        let damaged = try decode(#"{"minutes":5,"intervalHours":8,"downtime":[{"days":"x","start":60,"end":120},{"days":[2]}]}"#)
+        XCTAssertEqual(damaged.effectiveDowntime, [PeekDowntimeWindow(days: Array(1...7), start: 60, end: 120),
+                                                   PeekDowntimeWindow(days: [2], start: 0, end: 0)])
+        let written = try JSONSerialization.jsonObject(with: JSONEncoder().encode(terms([]))) as? [String: Any]
+        XCTAssertNotNil(written?["downtime"], "Always written, so none is said in so many words")
+        XCTAssertEqual(try JSONDecoder().decode(PeekTerms.self, from: JSONEncoder().encode(terms(friday))).downtime, friday)
+    }
+
+    func testWhatAScreenSendsIsCheckedInFull() throws {
+        XCTAssertEqual(try PeekDowntime.requested([["days": [6], "start": 1_320, "end": 420]]), friday)
+        XCTAssertEqual(try PeekDowntime.requested([[String: Any]]()), [])
+        let bad: [Any?] = [nil, "x", [["days": [], "start": 0, "end": 60]], [["days": [8], "start": 0, "end": 60]],
+                           [["days": [2, 2], "start": 0, "end": 60]], [["days": [2], "start": -1, "end": 60]],
+                           [["days": [2], "start": 0, "end": 1_440]], [["days": [2], "start": 0]],
+                           Array(repeating: ["days": [2], "start": 0, "end": 60] as [String: Any], count: 17)]
+        for value in bad {
+            XCTAssertThrowsError(try PeekDowntime.requested(value), "\(String(describing: value))")
+        }
+    }
+
+    // MARK: Peeks during downtime
+
+    private let device = UUID()
+
+    func testARegularPeekIsRefusedOnEveryGroupDuringDowntime() throws {
+        let social = UUID(), until = start.addingTimeInterval(3_600)
+        let candidates = [HallPassRequest.Candidate(id: social, name: "Social", verdict: .eligible)]
+        XCTAssertNoThrow(try Peek.validate(groupID: social, terms: .standard, uses: [], active: [], candidates: candidates, startedAt: start))
+        XCTAssertThrowsError(try Peek.validate(groupID: social, terms: .standard, uses: [], active: [], candidates: candidates,
+                                               startedAt: start, downtimeUntil: until, format: { _ in "7:00 AM" })) {
+            XCTAssertEqual(($0 as? HallPassRequest.Refusal)?.message, "Peek downtime until 7:00 AM.")
+        }
+    }
+
+    func testABonusPeekIsOfferedDuringDowntimeEvenWithTheRegularOneUnusedAtItsUsualCost() throws {
+        XCTAssertEqual(Peek.bonusVerdict(otherwise: .eligible, regularAvailableAt: nil, minutes: 8, inDowntime: true), .eligible)
+        XCTAssertEqual(Peek.bonusVerdict(otherwise: .eligible, regularAvailableAt: nil, minutes: 8, inDowntime: false),
+                       .init(ok: false, reason: "Your regular peek is available."), "Outside downtime: as before")
+        XCTAssertEqual(Peek.bonusVerdict(otherwise: .eligible, regularAvailableAt: nil, minutes: 1, inDowntime: true),
+                       .init(ok: false, reason: "Peeks are already at 1 minute."), "Its other rules still apply")
+        let held = HallPassEligibility.Verdict(ok: false, reason: "Held by a lockdown.")
+        XCTAssertEqual(Peek.bonusVerdict(otherwise: held, regularAvailableAt: nil, minutes: 8, inDowntime: true), held)
+        let social = UUID()
+        let terms = PeekTerms(minutes: 8, intervalHours: 8, bonusPenaltyDays: 4, downtime: friday)
+        let bonus = try Peek.validateBonus(groupID: social, terms: terms, penaltyMinutes: 0, active: [],
+            candidates: [.init(id: social, name: "Social", verdict: .eligible)], startedAt: start, deviceID: device)
+        XCTAssertEqual(bonus.penalty.minutes, Peek.bonusCost(minutes: 8))
+        XCTAssertEqual(bonus.penalty.minutes, 2, "ceil(8 / 5), downtime or not")
+        XCTAssertEqual(bonus.penalty.expiresAt, start.addingTimeInterval(4 * day))
+        XCTAssertEqual(bonus.pass.boundedEnd, start.addingTimeInterval(8 * 60))
+    }
+
+    func testARunningRegularPeekRunsToItsEnd() throws {
+        let storage = InMemoryKeyValueLedger()
+        let ledger = LocalPassLedger(storage: storage, kind: .peek)
+        let social = UUID()
+        let pass = try Peek.validate(groupID: social, terms: .standard, uses: [], active: [],
+            candidates: [.init(id: social, name: "Social", verdict: .eligible)], startedAt: start)
+        ledger.start(pass)
+        // Downtime is asked only when a peek starts; nothing ends one.
+        XCTAssertEqual(ledger.activePasses().map(\.id), [pass.id])
+        XCTAssertEqual(ledger.activePasses().first?.boundedEnd, pass.boundedEnd)
+    }
 }

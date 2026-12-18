@@ -188,6 +188,27 @@ For a group with a 40-word base and backoff on:
 
 Grants in one session can never add up to more than the group's session maximum (1 to 480 minutes). Only durations that still fit are offered. Details: [Docs/TemporaryAllowanceBackoff.md](Docs/TemporaryAllowanceBackoff.md).
 
+### Opening several groups: batch access
+
+Temporary access is asked for one group at a time, with two exceptions. Both rest on one ordering of groups:
+
+```text
+W is strictly weaker than S  when  W's passage ≤ S's  and  W's wait ≤ S's,
+                                   and at least one of the two is smaller
+```
+
+The passage is the one each group would need right now for that length of time, so session doubling, backoff and the over-an-hour doubling all count. Equal groups are not weaker, and a group with a shorter passage but a longer wait is not weaker either.
+
+| | Start several at once | Add to access that is already open |
+| --- | --- | --- |
+| **Where** | "Also open" in the temporary-access dialog | "Add groups" on the open-access banner |
+| **Which groups** | Any that could each take that duration on their own | Only groups strictly weaker than the group whose passage you typed on this device (the anchor) |
+| **Challenge** | One: the longest passage and the longest wait among them | None |
+| **How long** | The duration you chose, for all of them, after the one wait | Until the anchor ends, or the added group's own session maximum if that is sooner. Never longer. |
+| **Accounting** | Each group spends its own session, counts its own grant and backoff, and gets its own history entry, exactly as if opened alone | Same |
+
+Added groups are always judged against the anchor's own challenge, never against each other, so adding cannot be chained. Ending the anchor early ends what was added to it. A group held by a lockdown or a running Retreat, a Retreat's copy, or a group with temporary access off is never part of either. On iPhone each opened group needs a Screen Time monitor; if too few are free the request is refused before anything opens. The block screen and the browser block page keep the one-group flow. Details: [Docs/TemporaryAllowanceBackoff.md](Docs/TemporaryAllowanceBackoff.md#batch-access).
+
 ### Bonus peeks
 
 When a group's own peek is used up, the group offers a bonus peek instead. It behaves like a peek, but it is paid for: every peek, regular or bonus, gets shorter for a while.
@@ -210,6 +231,17 @@ Starting from the default 8-minute peek, taking bonus peeks back to back:
 
 Each cost expires on its own, and the screen states the price before you confirm ("Lasts 8 min. Costs 2 min: your peeks become 6 min until Fri 9:40 AM."). Unlike peek *use*, which each device counts for itself, costs are shared between Apple devices through iCloud and are built so that deleting a record on one device cannot erase them. On Windows they stay on that PC. Exact rules: [Docs/HallPassesAndPeeks.md](Docs/HallPassesAndPeeks.md).
 
+### Peek downtime
+
+Settings can hold **peek downtime**: windows of days and hours (they may cross midnight) in which no regular peek can be started on any group. There are none by default.
+
+| During downtime | |
+| --- | --- |
+| Regular peek | Refused on every group: "Peek downtime until 7:00 AM." One already running runs to its end. |
+| Bonus peek | Offered even if the group's regular peek is unused. Same length, same cost, same rules, but you type a 20-word passage first. Nothing opens and nothing is charged until the passage is accepted. |
+
+Downtime is judged by the wall clock and by trusted time, and in every time zone the device has used in the last 4 days. If any of those readings is inside a window, downtime is on. Moving the clock or changing the time zone therefore cannot open regular peeks. After real travel, both the old and the new local time count for 4 days.
+
 ### Changing the allowances themselves
 
 Hall-pass and peek settings follow the same asymmetry as everything else.
@@ -220,6 +252,8 @@ Hall-pass and peek settings follow the same asymmetry as everything else.
 | More hall passes | 7 days later, and can be cancelled until then |
 | Shorter peeks, longer gap between peeks, bonus-peek costs that last longer | At once, after you confirm (undoing it takes 4 days) |
 | Longer peeks, shorter gap between peeks, bonus-peek costs that expire sooner | 4 days later, and can be cancelled until then |
+| Adding or widening peek downtime | At once, after the same confirmation |
+| Removing or shrinking peek downtime | 4 days later, and can be cancelled until then. A change that does both adds its new hours now and drops the old ones 4 days later. |
 
 The settings sync between Apple devices. Each device counts its own use.
 

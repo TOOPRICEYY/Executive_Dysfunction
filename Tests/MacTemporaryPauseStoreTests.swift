@@ -459,4 +459,101 @@ extension MacTemporaryPauseStoreTests {
         XCTAssertEqual(shares.map(\.eventID), [long.id],
             "The group's last-ending grant is shared; a group with a longer app pause keeps that record")
     }
+
+    // MARK: Batch access
+
+    func testAnAddedRuleIsPausedUntilItsAnchorEndsAndNeverLonger() throws {
+        let now = Date(timeIntervalSince1970: 1_790_000_000)
+        let anchor = rule(), added = rule()
+        guard case let .success(pause) = MacTemporaryPauseStore.grant(.thirtyMinutes, for: anchor, at: now, defaults: defaults)
+        else { return XCTFail("Expected grant") }
+        let later = now.addingTimeInterval(10 * 60 + 30)
+        guard case let .success(joined) = MacTemporaryPauseStore.grantAddOn(until: pause.expiresAt, for: added, at: later, defaults: defaults)
+        else { return XCTFail("Expected add-on") }
+        XCTAssertEqual(joined.expiresAt, pause.expiresAt, "The anchor's end, to the second")
+        XCTAssertNil(joined.opensAt, "Open at once")
+        // The per-rule fields the policy is built from.
+        let published = MacTemporaryPauseStore.activeExpirations(at: later, defaults: defaults)
+        XCTAssertEqual(published[added.id], pause.expiresAt)
+        XCTAssertEqual(published[anchor.id], pause.expiresAt)
+        XCTAssertTrue(MacTemporaryPauseStore.pendingIntervals(at: later, defaults: defaults).isEmpty)
+        XCTAssertTrue(MacTemporaryPauseStore.activeExpirations(at: pause.expiresAt, defaults: defaults).isEmpty, "Both close together")
+    }
+
+    func testAnAddedRulesOwnSessionLimitEndsItEarlier() throws {
+        let now = Date(timeIntervalSince1970: 1_790_000_000)
+        var added = rule(maximumHours: 1)
+        added.lockdown.maximumTemporaryAccessMinutes = 10
+        let end = now.addingTimeInterval(45 * 60)
+        guard case let .success(joined) = MacTemporaryPauseStore.grantAddOn(until: end, for: added, at: now, defaults: defaults)
+        else { return XCTFail("Expected add-on") }
+        XCTAssertEqual(joined.expiresAt, now.addingTimeInterval(TimeInterval(added.lockdown.effectiveMaximumTemporaryAccessMinutes) * 60))
+        XCTAssertLessThan(joined.expiresAt, end)
+        XCTAssertEqual(joined.totalMinutesGranted, added.lockdown.effectiveMaximumTemporaryAccessMinutes)
+        // Minutes another device already spent come off it too.
+        MacTemporaryPauseStore.cancel(ruleID: added.id, defaults: defaults)
+        let maximum = added.lockdown.effectiveMaximumTemporaryAccessMinutes
+        guard case .failure(.addOnUnavailable) = MacTemporaryPauseStore.grantAddOn(
+            until: end, for: added, at: now, defaults: defaults, otherDeviceMinutes: maximum)
+        else { return XCTFail("Nothing left in its own session") }
+        guard case .failure(.addOnUnavailable) = MacTemporaryPauseStore.grantAddOn(until: now, for: rule(), at: now, defaults: defaults)
+        else { return XCTFail("An anchor that has ended gives nothing") }
+    }
+
+    func testAnAddOnIsAccountedExactlyAsAGrantOfItsOwn() throws {
+        let now = Date(timeIntervalSince1970: 1_790_000_000)
+        var solo = rule(maximumHours: 2, passageWordCount: 30), added = rule(maximumHours: 2, passageWordCount: 30)
+        solo.lockdown.temporaryAllowanceResetDays = 2
+        added.lockdown.temporaryAllowanceResetDays = 2
+        guard case let .success(own) = MacTemporaryPauseStore.grant(.thirtyMinutes, for: solo, at: now, defaults: defaults),
+              case let .success(joined) = MacTemporaryPauseStore.grantAddOn(until: own.expiresAt, for: added, at: now, defaults: defaults)
+        else { return XCTFail("Expected both") }
+        XCTAssertEqual(joined.totalMinutesGranted, own.totalMinutesGranted)
+        XCTAssertEqual(joined.grantCount, own.grantCount)
+        XCTAssertEqual(joined.expiresAt, own.expiresAt)
+        // Same session spend, same doubling, same backoff afterwards.
+        for date in [now.addingTimeInterval(60), own.expiresAt.addingTimeInterval(60), now.addingTimeInterval(3 * 86_400)] {
+            MacTemporaryPauseStore.pruneExpired(at: date, defaults: defaults)
+            XCTAssertEqual(MacTemporaryPauseStore.passageWordCount(for: added, at: date, defaults: defaults),
+                           MacTemporaryPauseStore.passageWordCount(for: solo, at: date, defaults: defaults))
+            XCTAssertEqual(MacTemporaryPauseStore.remainingMinutes(for: added, at: date, defaults: defaults),
+                           MacTemporaryPauseStore.remainingMinutes(for: solo, at: date, defaults: defaults))
+        }
+        XCTAssertEqual(MacTemporaryPauseStore.passageWordCount(for: added, at: now.addingTimeInterval(60), defaults: defaults), 60,
+                       "30 doubled, as after any one grant")
+    }
+
+    func testAddingNeverExtendsOrReplacesAccessARuleAlreadyHas() {
+        let now = Date(timeIntervalSince1970: 1_790_000_000)
+        let open = rule(), waiting = waitedRule(10)
+        var off = rule()
+        off.lockdown.allowsTimeExtensions = false
+        guard case let .success(first) = MacTemporaryPauseStore.grant(.tenMinutes, for: open, at: now, defaults: defaults),
+              case .success = MacTemporaryPauseStore.grant(.tenMinutes, for: waiting, at: now, defaults: defaults)
+        else { return XCTFail("Expected grants") }
+        let end = now.addingTimeInterval(3_600)
+        for subject in [open, waiting] {
+            guard case .failure(.alreadyScheduled) = MacTemporaryPauseStore.grantAddOn(until: end, for: subject, at: now, defaults: defaults)
+            else { return XCTFail("A live or scheduled pause is never touched") }
+        }
+        XCTAssertEqual(MacTemporaryPauseStore.load(defaults: defaults)[open.id]?.expiresAt, first.expiresAt)
+        XCTAssertNotNil(MacTemporaryPauseStore.pendingIntervals(at: now, defaults: defaults)[waiting.id], "Its wait is not skipped")
+        guard case .failure(.notPermitted) = MacTemporaryPauseStore.grantAddOn(until: end, for: off, at: now, defaults: defaults)
+        else { return XCTFail("Temporary access is off") }
+    }
+
+    func testABatchWaitOnlyEverLengthensARulesOwnWait() throws {
+        let now = Date(timeIntervalSince1970: 1_790_000_000)
+        let none = rule(), ten = waitedRule(10), thirty = waitedRule(30)
+        guard case let .success(a) = MacTemporaryPauseStore.grant(.thirtyMinutes, for: none, at: now, defaults: defaults, minimumWaitMinutes: 10),
+              case let .success(b) = MacTemporaryPauseStore.grant(.thirtyMinutes, for: ten, at: now, defaults: defaults, minimumWaitMinutes: 10),
+              case let .success(c) = MacTemporaryPauseStore.grant(.thirtyMinutes, for: thirty, at: now, defaults: defaults, minimumWaitMinutes: 10)
+        else { return XCTFail("Expected grants") }
+        XCTAssertEqual(a.opensAt, b.opensAt, "Opened together after the longest wait asked of them")
+        XCTAssertEqual(try XCTUnwrap(a.opensAt).timeIntervalSince(now), 600, accuracy: 1)
+        XCTAssertEqual(a.expiresAt, try XCTUnwrap(a.opensAt).addingTimeInterval(1_800))
+        XCTAssertEqual(try XCTUnwrap(c.opensAt).timeIntervalSince(now), 1_800, accuracy: 1, "Its own longer wait is never shortened")
+        XCTAssertEqual(a.totalMinutesGranted, 30)
+        XCTAssertEqual(a.grantCount, 1)
+    }
 }

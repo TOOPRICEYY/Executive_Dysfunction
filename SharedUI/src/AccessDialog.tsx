@@ -5,6 +5,14 @@ import {
   type AccessChoice,
 } from "./presentation.ts";
 import { Modal } from "./components.tsx";
+import type { Group } from "./contract.ts";
+import {
+  alsoOpenChoices,
+  canSelectMore,
+  combinedChallenge,
+  combinedChallengeText,
+  sharedDurations,
+} from "./batch-access.ts";
 import {
   minutesText,
   offeredDurations,
@@ -16,6 +24,7 @@ export function AccessDialog({
   group: initialGroup,
   choices,
   fixedMinutes,
+  others,
   intro,
   busy,
   error,
@@ -28,6 +37,11 @@ export function AccessDialog({
   choices?: AccessChoice[];
   /** The duration the block screen already chose. */
   fixedMinutes?: number;
+  /**
+   * With `batchAccess`, in the app's own flow only: every Blocking Group, so
+   * others blocking now can be opened by the same request ("Also open").
+   */
+  others?: Group[];
   intro?: string;
   busy: boolean;
   error: string;
@@ -39,11 +53,24 @@ export function AccessDialog({
     reason: "conscious" | "edulgence",
     reflection: string,
     groupID: string,
+    /** With others ticked: every group of the request, `groupID` first. */
+    groupIDs?: string[],
   ): Promise<void>;
 }) {
   const [groupID, setGroupID] = useState(initialGroup.id);
   const group = choices?.find((g) => g.id === groupID) ?? initialGroup;
-  const offered = offeredDurations(group.temporaryPolicy);
+  // Batch: other groups the same request can open. Never on a block-screen
+  // request, which names its own group and duration.
+  const batching = !!others && !choices && !fixedMinutes;
+  const [also, setAlso] = useState<string[]>([]);
+  const requestable = batching ? alsoOpenChoices(group.id, others, undefined) : [];
+  // A ticked group the host no longer offers is dropped, never sent.
+  const selected = requestable
+    .filter((c) => also.includes(c.group.id))
+    .map((c) => c.group);
+  const offered = selected.length
+    ? sharedDurations([group, ...selected])
+    : offeredDurations(group.temporaryPolicy);
   // What other groups blocking now keep blocked through this access.
   const overlap = overlapDialogLines(group.alsoBlockedBy);
   // A block screen's own choice stands only while the host still offers it.
@@ -56,11 +83,17 @@ export function AccessDialog({
   // Another group, or a host update, can change what is offered: never keep
   // a choice that is no longer on the list.
   const offeredKey = `${group.id}:${durations.join(",")}`;
+  useEffect(() => setAlso([]), [group.id]);
   useEffect(() => {
     setMinutes((m) => (durations.includes(m) ? m : (durations[0] ?? 0)));
   }, [offeredKey]);
   const chosen = durations.includes(minutes) ? minutes : durations[0];
   const unavailable = !durations.length;
+  const alsoOpen = batching ? alsoOpenChoices(group.id, others, chosen) : [];
+  const combined =
+    selected.length && chosen !== undefined
+      ? combinedChallenge([group, ...selected], chosen)
+      : null;
   // No reason is chosen for the person: picking one is part of asking.
   const [reason, setReason] = useState<"conscious" | "edulgence" | null>(
     null,
@@ -78,7 +111,15 @@ export function AccessDialog({
         onSubmit={(e) => {
           e.preventDefault();
           if (chosen === undefined || !reason || wordCount < 4) return;
-          void onSubmit(chosen, reason, reflection.trim(), group.id);
+          void onSubmit(
+            chosen,
+            reason,
+            reflection.trim(),
+            group.id,
+            selected.length
+              ? [group.id, ...selected.map((g) => g.id)]
+              : undefined,
+          );
         }}
       >
         <div className="dialog-content">
@@ -121,7 +162,9 @@ export function AccessDialog({
             <div className="banner warning" role="status" data-access-none>
               {fixedMinutes
                 ? `${group.name} cannot grant the ${minutesText(fixedMinutes)} the block screen asked for right now.`
-                : `No time can be requested for ${group.name} right now.`}
+                : selected.length
+                  ? "The chosen groups have no duration in common right now. Untick one to continue."
+                  : `No time can be requested for ${group.name} right now.`}
               {group.temporaryPolicy.unavailableReason
                 ? ` ${group.temporaryPolicy.unavailableReason}`
                 : ""}
@@ -149,6 +192,50 @@ export function AccessDialog({
                 <p data-access-passage>{passageLengthText(group, chosen)}</p>
               )}
             </>
+          )}
+          {alsoOpen.length > 0 && (
+            <fieldset className="also-open" data-also-open>
+              <legend>Also open</legend>
+              <small>
+                One passage opens every ticked group: the longest passage and
+                the longest wait among them. Each group still uses its own
+                allowance.
+              </small>
+              {alsoOpen.map((c) => {
+                const ticked = also.includes(c.group.id);
+                const blocked =
+                  !ticked && (c.disabled || !canSelectMore(selected.length + 1));
+                return (
+                  <label
+                    className={`check${blocked ? " is-disabled" : ""}`}
+                    key={c.group.id}
+                    data-also-open-group={c.group.id}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={ticked}
+                      disabled={busy || blocked}
+                      onChange={(e) =>
+                        setAlso((old) =>
+                          e.target.checked
+                            ? [...old, c.group.id]
+                            : old.filter((id) => id !== c.group.id),
+                        )
+                      }
+                    />
+                    <span className="also-open-copy">
+                      <span>{c.group.name}</span>
+                      <small>{c.disabled && !ticked ? c.reason : c.text}</small>
+                    </span>
+                  </label>
+                );
+              })}
+            </fieldset>
+          )}
+          {combined && (
+            <p className="combined-challenge" data-combined-challenge>
+              Together: {combinedChallengeText(combined)}
+            </p>
           )}
           <fieldset disabled={unavailable}>
             <legend>Why now?</legend>

@@ -1,4 +1,10 @@
-import type { ActivePeek, Group, Peek, Snapshot } from "./contract.ts";
+import type {
+  ActivePeek,
+  Group,
+  Peek,
+  PeekDowntimeWindow,
+  Snapshot,
+} from "./contract.ts";
 import {
   bonusPenaltyDaysRange,
   peekIntervalHoursRange,
@@ -6,6 +12,7 @@ import {
 } from "./contract.ts";
 import { byNow, groupNow, moment } from "./presentation.ts";
 import { dayPhrase, deviceWord } from "./hall-pass.ts";
+import { downtimeChange, downtimeText } from "./downtime.ts";
 export { peekUntilText } from "./presentation.ts";
 
 /**
@@ -147,6 +154,10 @@ export function bonusPeekConfirmText(
 /** A row's line beside its bonus button: "Next peek at 9:40 PM · bonus costs 2 min". */
 export function bonusPeekHint(g: Group, now = new Date()): string {
   const cost = g.bonusPeek?.cost ?? 1;
+  // During downtime the host asks for a typed passage first.
+  const words = g.bonusPeek?.passageWords;
+  const passage = words ? ` after a ${words}-word passage` : "";
+  if (words) return `Peek downtime · bonus costs ${cost} min${passage}`;
   return g.peekAvailableAt && Date.parse(g.peekAvailableAt) > now.getTime()
     ? `Next peek ${moment(g.peekAvailableAt, now, true)} · bonus costs ${cost} min`
     : `Bonus peek costs ${cost} min`;
@@ -317,7 +328,9 @@ export interface PeekStricterConfirmation {
  * What a `setPeekSettings` request would make stricter at once, measured
  * against what is in force (not a waiting change), or null when nothing gets
  * stricter, so a loosening alone needs no confirmation. A request without
- * `bonusPenaltyDays` keeps the one last asked for, as the host does.
+ * `bonusPenaltyDays` or `downtime` keeps the one last asked for, as the host
+ * does. Downtime is compared by the hours it covers, not by how the windows
+ * are written.
  */
 export function peekStricterConfirmation(
   peek: Pick<
@@ -326,8 +339,14 @@ export function peekStricterConfirmation(
     | "intervalHours"
     | "bonusPenaltyDays"
     | "pendingBonusPenaltyDays"
-  >,
-  requested: { minutes: number; intervalHours: number; bonusPenaltyDays?: number },
+  > &
+    Pick<Peek, "downtime" | "pendingDowntime">,
+  requested: {
+    minutes: number;
+    intervalHours: number;
+    bonusPenaltyDays?: number;
+    downtime?: PeekDowntimeWindow[];
+  },
 ): PeekStricterConfirmation | null {
   const stricter: string[] = [];
   const waiting: string[] = [];
@@ -356,6 +375,21 @@ export function peekStricterConfirmation(
     else if (days < current)
       waiting.push(
         `Shorter-lasting bonus peek costs (${peekDaysText(days)}) wait ${wait}.`,
+      );
+  }
+  // Downtime: what the request adds to the covered hours is stricter now;
+  // what it uncovers waits. Without `downtime` it keeps what was last asked.
+  if (peek.downtime !== undefined) {
+    const windows =
+      requested.downtime ?? peek.pendingDowntime?.windows ?? peek.downtime;
+    const change = downtimeChange(peek.downtime, windows);
+    if (change.adds)
+      stricter.push(`Peek downtime adds ${downtimeText(change.added)}.`);
+    if (change.removes)
+      waiting.push(
+        change.adds
+          ? `The downtime this removes waits ${wait}.`
+          : `Less peek downtime waits ${wait}.`,
       );
   }
   if (stricter.length === 0) return null;

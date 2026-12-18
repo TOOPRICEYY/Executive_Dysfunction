@@ -521,7 +521,9 @@ final class SharedInterfaceSession: ObservableObject {
         let overlapGroups = accessOverlapGroups(liveRules: liveRules, baselineIDs: baselineIDs, usageShields: usageShields,
                                                 blockingConfirmed: blockingConfirmed, now: now)
         let peekPenalties = model.peekPenalties()
-        let localVerdicts = localPassVerdicts(now: now, penalties: peekPenalties)
+        let downtimeUntil = peekDowntimeUntil(now: now)
+        let localVerdicts = localPassVerdicts(now: now, penalties: peekPenalties, downtimeUntil: downtimeUntil)
+        let anchors = openAnchors(now: now)
         let groups: [[String: Any]] = try model.baseline.blockingGroups.map { original in
             let group = original.owningTargets(from: model.activityGroups, containerPolicy: model.baseline.modificationPolicy)
             var value = try object(SharedInterfaceGroup(group))
@@ -615,7 +617,19 @@ final class SharedInterfaceSession: ObservableObject {
                 var bonus = verdictObject(verdict.bonus)
                 bonus["minutes"] = verdict.peekMinutes
                 bonus["cost"] = Peek.bonusCost(minutes: verdict.peekMinutes)
+                // During peek downtime a bonus peek starts only after a passage.
+                if downtimeUntil != nil { bonus["passageWords"] = PeekDowntime.passageWords }
                 value["bonusPeek"] = bonus
+            }
+            // Batch access: whether this group can join an anchor open here.
+            if !anchors.isEmpty, !anchors.contains(where: { $0.record.groupID == group.id }) {
+                let offers = anchors.map { (anchor: $0, offer: addOnOffer(group.id, anchor: $0, now: now)) }
+                if let chosen = offers.first(where: { $0.offer.ok }) ?? offers.first {
+                    var addable: [String: Any] = ["ok": chosen.offer.ok, "anchorGroupID": chosen.anchor.record.groupID.uuidString,
+                                                  "untilAt": iso(chosen.offer.until)]
+                    if let reason = chosen.offer.reason { addable["reason"] = reason }
+                    value["batchAddable"] = addable
+                }
             }
             if onDevice, case .paused = state, let local = localPassUntil(group.id, now: now) {
                 let label = "\(local.bonus ? "Bonus peek" : local.kind.title) until \(Self.shortTime(local.until))"
@@ -711,7 +725,8 @@ final class SharedInterfaceSession: ObservableObject {
         let events = SharedInterfaceHistory.snapshotRows(BypassHistoryStore.read(defaults: historyDefaults).document.events, iso: iso)
         var capabilities = ["editGroups", "temporaryAccess", "pickApplications", "retreats", "lockdown", "diagnostics", "enforcementControl",
             "appearance", "presets", "lockdownForm", "diagnosticsReport", "retreatForm", "groupDetails", "cancelUnlock", "retreatChanges",
-            "recreateRetreat", "diagnosticsExport", "syncNow", "deviceRules", "hallPass", "peek", "bonusPeek"]
+            "recreateRetreat", "diagnosticsExport", "syncNow", "deviceRules", "hallPass", "peek", "bonusPeek",
+            "peekDowntime", "batchAccess"]
         #if os(macOS)
         capabilities += ["lockdownPolicy", "debugTrace", "otherTargets"]
         #else
@@ -728,7 +743,13 @@ final class SharedInterfaceSession: ObservableObject {
             result["errorMessage"] = message
         }
         result["hallPass"] = hallPassObject(now: now)
-        result["peek"] = peekObject(now: now, verdicts: localVerdicts, penalties: peekPenalties)
+        result["peek"] = peekObject(now: now, verdicts: localVerdicts, penalties: peekPenalties, downtimeUntil: downtimeUntil)
+        if !anchors.isEmpty {
+            result["accessBatches"] = anchors.map { anchor -> [String: Any] in
+                ["anchorGroupID": anchor.record.groupID.uuidString, "untilAt": iso(anchor.endsAt),
+                 "groupIDs": anchor.record.added.filter { livePause($0.groupID)?.expiresAt == $0.until }.map(\.groupID.uuidString)]
+            }
+        }
         let selection = model.deviceRules
         result["deviceRules"] = [
             "deviceName": Self.deviceName,
@@ -931,6 +952,8 @@ final class SharedInterfaceSession: ObservableObject {
         return try SharedInterfaceHistory.encodeReply(reply)
     }
     private func perform(_ type: String, _ c: [String: Any]) async throws -> [String: Any] {
+        // An anchor that ended early takes the groups added to it with it.
+        reconcileBatches()
         if type == "snapshot" { return ["snapshot": try snapshot()] }
         if type == "dismissError" {
             model.errorMessage = nil
@@ -1076,6 +1099,7 @@ final class SharedInterfaceSession: ObservableObject {
         model.errorMessage = nil
         if let reply = try performDeviceRules(type, c) { return reply }
         if let reply = try performLocalPass(type, c) { return reply }
+        if type == "addToTemporaryAccess" { return try addToTemporaryAccess(c) }
         if type == "saveRetreat" { return try saveRetreat(c["retreat"]) }
         if type == "startLockdown" {
             let texts = c["groupIDs"] as? [String] ?? [], hours = c["hours"] as? Int ?? 0
@@ -1328,6 +1352,8 @@ final class SharedInterfaceSession: ObservableObject {
                 throw SharedInterfaceError("This group no longer exists.")
             }
             try ensure(model.cancelTemporaryPause(for: id))
+            // Ending an anchor early ends the groups added to it.
+            reconcileBatches()
         } else if let reply = try await performProtection(type, c) {
             return reply
         } else {
@@ -1368,23 +1394,25 @@ final class SharedInterfaceSession: ObservableObject {
                       let reason = c["reason"] as? String, ["conscious", "edulgence"].contains(reason),
                       let reflection = c["reflection"] as? String, let answer = ReflectionPrompt.normalized(reflection) else { throw SharedInterfaceError("Choose a duration and briefly describe what this time is for (at least four words).") }
                 let intent: BypassEvent.Intent = reason == "conscious" ? .consciousIntervention : .eDulgance
+                // Several groups, one challenge.
+                if let ids = try batchRequestGroups(c, primary: id) {
+                    return try requestBatchAccess(ids, duration: duration, intent: intent, reflection: answer)
+                }
                 #if os(macOS)
                 guard model.allowsTemporaryPause(for: id), model.availablePauseDurations(for: id).contains(duration) else { throw SharedInterfaceError("This group cannot grant that temporary allowance.") }
-                let words = model.pausePassageWordCount(for: id, duration: duration)
                 #else
                 guard model.lockdownExpirations[id] == nil, model.availableTemporaryAccessDurations(for: id).contains(duration) else { throw SharedInterfaceError("This group cannot grant that temporary allowance.") }
-                let words = model.timeAllowancePassageWordCount(for: id, duration: duration)
                 #endif
+                let words = accessWords(id, duration)
+                let wait = model.temporaryAccessWaitMinutes(for: id)
                 let detail = try accessDetail(id, duration)
                 return try issue(title: "Temporary access", passage: CommitmentPassage.generate(wordCount: words), detail: detail) { [weak self] _ in
                     guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
-                    #if os(macOS)
-                    guard model.pausePassageWordCount(for: id, duration: duration) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
-                    try ensure(model.grantTemporaryPause(for: id, duration: duration, verifiedWordCount: words, intent: intent, reflection: answer))
-                    #else
-                    guard model.timeAllowancePassageWordCount(for: id, duration: duration) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
-                    try ensure(model.grantTimeAllowance(for: id, duration: duration, verifiedWordCount: words, intent: intent, reflection: answer))
-                    #endif
+                    guard accessWords(id, duration) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
+                    let previousEnd = livePause(id)?.expiresAt
+                    try ensure(grantAccess(id, duration, words: words, intent: intent, reflection: answer))
+                    // The challenge was performed here: weaker groups may join it.
+                    recordAnchor(id, requirement: .init(words: words, waitMinutes: wait), previousEndsAt: previousEnd)
                 }
             default: throw SharedInterfaceError("Unsupported native command.")
             }
@@ -1467,7 +1495,7 @@ final class SharedInterfaceSession: ObservableObject {
     /// never disagree. A peek's verdict includes the group's own peek: one per
     /// group per interval, so peeking one group never uses another's. A bonus
     /// peek needs everything a peek does except that its own peek is used.
-    private func localPassVerdicts(now: Date, penalties: [PeekPenalty]) -> LocalPassVerdicts {
+    private func localPassVerdicts(now: Date, penalties: [PeekPenalty], downtimeUntil: Date?) -> LocalPassVerdicts {
         let trusted = CloudTrustedTime.now()
         let hallPass = model.runningLocalPass(.hallPass)
         let peeks = model.runningLocalPasses(.peek)
@@ -1498,11 +1526,15 @@ final class SharedInterfaceSession: ObservableObject {
                 }
             }
             var peek = otherwise
-            if otherwise.ok, let reason = Peek.unavailableReason(for: group.id, availableAt: availableAt, active: peeks,
+            if otherwise.ok, let downtimeUntil {
+                // Peek downtime: no regular peek on any group, used or not.
+                peek = .init(ok: false, reason: PeekDowntime.refusal(until: downtimeUntil, format: Self.shortTime))
+            } else if otherwise.ok, let reason = Peek.unavailableReason(for: group.id, availableAt: availableAt, active: peeks,
                                                                now: trusted, format: Self.shortTime) {
                 peek = .init(ok: false, reason: reason)
             }
-            let bonus = Peek.bonusVerdict(otherwise: otherwise, regularAvailableAt: availableAt, minutes: minutes)
+            let bonus = Peek.bonusVerdict(otherwise: otherwise, regularAvailableAt: availableAt, minutes: minutes,
+                                          inDowntime: downtimeUntil != nil)
             result[group.id] = (group.name, hall, peek, model.deviceRules.enforces(group.id) ? availableAt : nil,
                                 bonus, minutes)
         }
@@ -1535,7 +1567,7 @@ final class SharedInterfaceSession: ObservableObject {
     /// This device's peeks: the settings, how many groups can peek now, when
     /// the next group's peek comes back, and every running peek (one group
     /// each).
-    private func peekObject(now: Date, verdicts: LocalPassVerdicts, penalties: [PeekPenalty]) -> [String: Any] {
+    private func peekObject(now: Date, verdicts: LocalPassVerdicts, penalties: [PeekPenalty], downtimeUntil: Date?) -> [String: Any] {
         let trusted = CloudTrustedTime.now()
         let settings = model.peekSettings
         let terms = settings.effective(at: trusted)
@@ -1550,7 +1582,13 @@ final class SharedInterfaceSession: ObservableObject {
         let comingBack = verdicts.values.filter { $0.hallPass.ok }.compactMap { $0.peekAvailableAt }
         if let next = comingBack.min() { value["nextAvailableAt"] = iso(next) }
         if let reason = model.localPassStorageProblem { value["unavailableReason"] = reason }
+        value["downtime"] = Self.downtimeObject(terms.effectiveDowntime)
+        if let downtimeUntil { value["inDowntimeUntil"] = iso(downtimeUntil) }
         if let waiting = settings.waiting(at: trusted) {
+            if PeekDowntime.coverage(waiting.value.effectiveDowntime) != PeekDowntime.coverage(terms.effectiveDowntime) {
+                value["pendingDowntime"] = ["windows": Self.downtimeObject(waiting.value.effectiveDowntime),
+                                            "effectiveAt": iso(waiting.effectiveAt)] as [String: Any]
+            }
             if waiting.value.minutes != terms.minutes || waiting.value.intervalHours != terms.intervalHours {
                 value["pending"] = ["minutes": waiting.value.minutes, "intervalHours": waiting.value.intervalHours,
                                     "effectiveAt": iso(waiting.effectiveAt)] as [String: Any]
@@ -1595,7 +1633,7 @@ final class SharedInterfaceSession: ObservableObject {
             guard let minutes = c["minutes"] as? Int, let reason = c["reason"] as? String else {
                 throw SharedInterfaceError("Choose how long, and explain what you are doing and why.")
             }
-            let verdicts = localPassVerdicts(now: now, penalties: model.peekPenalties())
+            let verdicts = localPassVerdicts(now: now, penalties: model.peekPenalties(), downtimeUntil: nil)
             let ledger = model.localPassLedger(.hallPass)
             let pass: LocalPass
             do {
@@ -1626,7 +1664,9 @@ final class SharedInterfaceSession: ObservableObject {
         case "usePeek":
             if let problem = model.localPassStorageProblem { throw SharedInterfaceError(problem) }
             let penalties = model.peekPenalties()
-            let verdicts = localPassVerdicts(now: now, penalties: penalties)
+            // During peek downtime no regular peek starts, on any group.
+            let downtimeUntil = peekDowntimeUntil(now: now)
+            let verdicts = localPassVerdicts(now: now, penalties: penalties, downtimeUntil: downtimeUntil)
             let pass: LocalPass
             do {
                 // One group per peek, from that group's own allowance, as
@@ -1635,7 +1675,8 @@ final class SharedInterfaceSession: ObservableObject {
                     groupID: try Peek.requestedGroupID(c), terms: model.peekSettings.effective(at: trusted),
                     uses: model.localPassLedger(.peek).peekUses(), active: model.runningLocalPasses(.peek),
                     candidates: verdicts.map { .init(id: $0.key, name: $0.value.name, verdict: $0.value.peek) },
-                    startedAt: trusted, penaltyMinutes: penalties.reduce(0) { $0 + $1.minutes }, format: Self.shortTime)
+                    startedAt: trusted, penaltyMinutes: penalties.reduce(0) { $0 + $1.minutes },
+                    downtimeUntil: downtimeUntil, format: Self.shortTime)
             } catch let refusal as HallPassRequest.Refusal { throw SharedInterfaceError(refusal.message) }
             model.errorMessage = nil
             try ensure(model.startLocalPass(pass))
@@ -1643,25 +1684,26 @@ final class SharedInterfaceSession: ObservableObject {
             message = isOpening(pass) ? "Opening \(HallPass.joinedNames(names)) on this \(Self.deviceName)…" : "Peek: \(HallPass.joinedNames(names)) open on this \(Self.deviceName) until \(Self.shortTime(pass.boundedEnd))."
         case "useBonusPeek":
             if let problem = model.localPassStorageProblem { throw SharedInterfaceError(problem) }
-            let penalties = model.peekPenalties()
-            let verdicts = localPassVerdicts(now: now, penalties: penalties)
-            let terms = model.peekSettings.effective(at: trusted)
-            let started: (pass: LocalPass, penalty: PeekPenalty)
-            do {
-                started = try Peek.validateBonus(
-                    groupID: try Peek.requestedGroupID(c), terms: terms,
-                    penaltyMinutes: penalties.reduce(0) { $0 + $1.minutes }, active: model.runningLocalPasses(.peek),
-                    candidates: verdicts.map { .init(id: $0.key, name: $0.value.name, verdict: $0.value.bonus) },
-                    startedAt: trusted, deviceID: model.peekPenaltyDeviceID)
-            } catch let refusal as HallPassRequest.Refusal { throw SharedInterfaceError(refusal.message) }
-            model.errorMessage = nil
-            try ensure(model.startBonusPeek(started.pass, penalty: started.penalty))
-            let names = started.pass.ruleIDs.compactMap { verdicts[$0]?.name }
-            let after = Peek.effectiveMinutes(configured: terms.minutes,
-                penaltyMinutes: penalties.reduce(0) { $0 + $1.minutes } + started.penalty.minutes)
-            let opened = isOpening(started.pass) ? "Opening \(HallPass.joinedNames(names)) on this \(Self.deviceName)…"
-                : "Bonus peek: \(HallPass.joinedNames(names)) open on this \(Self.deviceName) until \(Self.shortTime(started.pass.boundedEnd))."
-            message = "\(opened) Peeks are \(after) min until \(Self.shortTime(started.penalty.expiresAt))."
+            let groupID: UUID
+            do { groupID = try Peek.requestedGroupID(c) } catch let refusal as HallPassRequest.Refusal { throw SharedInterfaceError(refusal.message) }
+            if peekDowntimeUntil(now: now) != nil {
+                // Peek downtime: the same bonus peek, at its usual cost, after
+                // a typed passage. Checked now, so a refusal comes before the
+                // typing, and checked again in full when the passage is in.
+                let offer = try validatedBonusPeek(groupID)
+                let name = offer.verdicts[groupID]?.name ?? "this group"
+                let length = Int((offer.started.pass.boundedEnd.timeIntervalSince(offer.started.pass.startedAt) / 60).rounded())
+                return try issue(
+                    title: "Bonus peek · \(name)",
+                    passage: CommitmentPassage.generate(wordCount: PeekDowntime.passageWords),
+                    detail: "Peek downtime is on, so a bonus peek needs this passage first. It lasts \(length) min and costs \(offer.started.penalty.minutes) min off every peek for \(offer.terms.bonusPenaltyDays) day\(offer.terms.bonusPenaltyDays == 1 ? "" : "s"). Nothing opens and nothing is charged until the passage is accepted. You have 30 minutes."
+                ) { [weak self] _ in
+                    guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
+                    do { challengeResultMessage = try startBonusPeek(groupID) }
+                    catch let error as SharedInterfaceError { throw SharedInterfaceError(error.message, endsChallenge: true) }
+                }
+            }
+            message = try startBonusPeek(groupID)
         case "setPeekSettings":
             guard let minutes = c["minutes"] as? Int, Peek.minutesRange.contains(minutes),
                   let hours = c["intervalHours"] as? Int, Peek.intervalHoursRange.contains(hours) else {
@@ -1677,11 +1719,28 @@ final class SharedInterfaceSession: ObservableObject {
                 // Absent: keep what is asked for now (a waiting value, else the one in force).
                 requestedDays = (model.peekSettings.waiting(at: trusted)?.value ?? model.peekSettings.effective(at: trusted)).bonusPenaltyDays
             }
+            // Downtime: what the request adds to the covered time applies at
+            // once; what it removes waits with the other loosenings. Absent:
+            // keep what is asked for now.
+            let asked = model.peekSettings.waiting(at: trusted)?.value ?? model.peekSettings.effective(at: trusted)
+            let requestedDowntime: [PeekDowntimeWindow]
+            if let raw = c["downtime"] {
+                do { requestedDowntime = try PeekDowntime.requested(raw) }
+                catch let refusal as HallPassRequest.Refusal { throw SharedInterfaceError(refusal.message) }
+            } else {
+                requestedDowntime = asked.effectiveDowntime
+            }
+            let before = model.peekSettings.effective(at: trusted)
             let next = model.peekSettings.setting(PeekTerms(minutes: minutes, intervalHours: hours,
-                                                            bonusPenaltyDays: requestedDays), at: trusted)
+                bonusPenaltyDays: requestedDays, downtime: requestedDowntime), at: trusted)
             try ensure(model.updateLocalPassSettings { $0.peeks = next })
             message = next.pending.map { "Changes to \($0.value.minutes) min every \($0.value.intervalHours) h, bonus peek cost \($0.value.bonusPenaltyDays) days, on \(Self.shortTime($0.effectiveAt))." }
                 ?? "Peeks: \(minutes) min every \(hours) h; a bonus peek's cost lasts \(requestedDays) days."
+            let covered = PeekDowntime.coverage(next.current.effectiveDowntime)
+            if covered != PeekDowntime.coverage(before.effectiveDowntime) { message += " Peek downtime added: it applies now." }
+            if let pending = next.pending, PeekDowntime.coverage(pending.value.effectiveDowntime) != covered {
+                message += " The downtime this removes keeps applying until \(Self.shortTime(pending.effectiveAt))."
+            }
         case "cancelPeekChange":
             let next = model.peekSettings.cancellingPending(at: trusted)
             try ensure(model.updateLocalPassSettings { $0.peeks = next })
@@ -1692,6 +1751,311 @@ final class SharedInterfaceSession: ObservableObject {
         generation += 1; challenges.removeAll()
         return ["snapshot": try snapshot(), "message": message]
     }
+    // MARK: Peek downtime
+
+    private static func downtimeObject(_ windows: [PeekDowntimeWindow]) -> [[String: Any]] {
+        windows.prefix(64).map { ["days": $0.days, "start": $0.start, "end": $0.end] }
+    }
+    /// Every reading of "now" downtime is judged by: the wall clock, trusted
+    /// time and the other clock the tamper guard knows, each in the current
+    /// time zone and in every zone this device used in the last four days.
+    private func downtimeReadings() -> [PeekDowntime.Reading] {
+        let wall = Date(), trusted = CloudTrustedTime.now()
+        var dates = [wall, trusted]
+        if let other = ClockTamperGuard.shared.alternateDate(for: wall) { dates.append(other) }
+        let current = TimeZone(identifier: TimeZone.autoupdatingCurrent.identifier) ?? .current
+        let zones = PeekDowntimeZones(storage: model.localPassLedger(.peek).storage).observe(current, at: trusted)
+        return dates.flatMap { date in zones.map { PeekDowntime.Reading(date: date, zone: $0) } }
+    }
+    /// While peek downtime is in force (by any reading): about when it ends.
+    private func peekDowntimeUntil(now: Date) -> Date? {
+        let windows = model.peekSettings.effective(at: CloudTrustedTime.now()).effectiveDowntime
+        // Seen zones are noted even with no downtime set, so one added later
+        // already knows where this device has been.
+        let readings = downtimeReadings()
+        guard !windows.isEmpty, PeekDowntime.isActive(windows, readings: readings) else { return nil }
+        return PeekDowntime.activeUntil(windows, readings: readings, reference: now) ?? now
+    }
+    private typealias BonusPeekOffer = (started: (pass: LocalPass, penalty: PeekPenalty), verdicts: LocalPassVerdicts,
+                                        terms: PeekTerms, penaltyMinutes: Int)
+    /// The bonus peek `groupID` could start now and what it would cost, or
+    /// the refusal. Nothing is started or charged.
+    private func validatedBonusPeek(_ groupID: UUID) throws -> BonusPeekOffer {
+        let now = Date(), trusted = CloudTrustedTime.now()
+        let penalties = model.peekPenalties()
+        let verdicts = localPassVerdicts(now: now, penalties: penalties, downtimeUntil: peekDowntimeUntil(now: now))
+        let terms = model.peekSettings.effective(at: trusted)
+        let total = penalties.reduce(0) { $0 + $1.minutes }
+        do {
+            let started = try Peek.validateBonus(
+                groupID: groupID, terms: terms, penaltyMinutes: total, active: model.runningLocalPasses(.peek),
+                candidates: verdicts.map { .init(id: $0.key, name: $0.value.name, verdict: $0.value.bonus) },
+                startedAt: trusted, deviceID: model.peekPenaltyDeviceID)
+            return (started, verdicts, terms, total)
+        } catch let refusal as HallPassRequest.Refusal { throw SharedInterfaceError(refusal.message) }
+    }
+    /// Validates in full, starts the bonus peek and takes its cost. Returns
+    /// what to tell the person.
+    private func startBonusPeek(_ groupID: UUID) throws -> String {
+        if let problem = model.localPassStorageProblem { throw SharedInterfaceError(problem) }
+        let offer = try validatedBonusPeek(groupID)
+        model.errorMessage = nil
+        try ensure(model.startBonusPeek(offer.started.pass, penalty: offer.started.penalty))
+        let names = offer.started.pass.ruleIDs.compactMap { offer.verdicts[$0]?.name }
+        let after = Peek.effectiveMinutes(configured: offer.terms.minutes,
+                                          penaltyMinutes: offer.penaltyMinutes + offer.started.penalty.minutes)
+        let opened = isOpening(offer.started.pass) ? "Opening \(HallPass.joinedNames(names)) on this \(Self.deviceName)…"
+            : "Bonus peek: \(HallPass.joinedNames(names)) open on this \(Self.deviceName) until \(Self.shortTime(offer.started.pass.boundedEnd))."
+        return "\(opened) Peeks are \(after) min until \(Self.shortTime(offer.started.penalty.expiresAt))."
+    }
+
+    // MARK: Batch temporary access
+
+    private func accessWords(_ id: UUID, _ duration: TemporaryAccessDuration) -> Int {
+        #if os(macOS)
+        return model.pausePassageWordCount(for: id, duration: duration)
+        #else
+        return model.timeAllowancePassageWordCount(for: id, duration: duration)
+        #endif
+    }
+    private func grantAccess(_ id: UUID, _ duration: TemporaryAccessDuration, words: Int, intent: BypassEvent.Intent,
+                             reflection: String, minimumWait: Int = 0) -> Bool {
+        #if os(macOS)
+        return model.grantTemporaryPause(for: id, duration: duration, verifiedWordCount: words, intent: intent,
+                                         reflection: reflection, minimumWaitMinutes: minimumWait)
+        #else
+        return model.grantTimeAllowance(for: id, duration: duration, verifiedWordCount: words, intent: intent,
+                                        reflection: reflection, minimumWaitMinutes: minimumWait)
+        #endif
+    }
+    private func baselineName(_ id: UUID) -> String? { model.baseline.blockingGroups.first { $0.id == id }?.name }
+    /// Why batching leaves this group out, whatever its strength: only a
+    /// Blocking Group of this device that is on, allows temporary access and
+    /// is held by no lockdown and no running Retreat can take part. (A
+    /// Retreat's copies are not Blocking Groups, so they never can.)
+    private func accessGate(_ id: UUID) -> String? {
+        guard let group = model.baseline.blockingGroups.first(where: { $0.id == id }) else { return "This group no longer exists." }
+        if !model.deviceRules.enforces(id) { return "Not on this \(Self.deviceName)." }
+        if !group.isEnabled { return "This group is off." }
+        if model.lockdownExpirations[id] != nil { return "Held by a lockdown." }
+        if let retreat = runningRetreatName(holding: id) { return "Held by the running Retreat “\(retreat)”." }
+        #if os(macOS)
+        let allowed = model.allowsTemporaryPause(for: id)
+        #else
+        let allowed = model.rules.first { $0.id == id }.map { $0.isEnabled && $0.lockdownPolicy.allowsTimeExtensions } ?? false
+        #endif
+        return allowed ? nil : "Temporary access is off for this group."
+    }
+    private func liveAccess(_ id: UUID, now: Date) -> TemporaryAccessBatch.LiveAccess {
+        guard let live = livePause(id), live.isActive(at: now) else { return .none }
+        return live.isOpen(at: now) ? .open : .pending
+    }
+    private struct OpenAnchor {
+        let record: TemporaryAccessBatch.Anchor
+        let name: String
+        let endsAt: Date
+    }
+    /// The anchors groups can be added to now: a challenge performed on this
+    /// device, whose access is open (not merely scheduled), is still exactly
+    /// the access that challenge bought, and whose policy has not changed.
+    private func openAnchors(now: Date) -> [OpenAnchor] {
+        TemporaryAccessBatch.load(defaults: model.temporaryAccessBatchLedger).values.compactMap { record -> OpenAnchor? in
+            guard let live = livePause(record.groupID), live.isOpen(at: now),
+                  TemporaryAccessBatch.state(of: record, liveEndsAt: live.expiresAt, now: now) == .current,
+                  model.temporaryAccessPolicyFingerprint(for: record.groupID) == record.policy,
+                  accessGate(record.groupID) == nil, let name = baselineName(record.groupID) else { return nil }
+            return OpenAnchor(record: record, name: name, endsAt: live.expiresAt)
+        }.sorted { ($0.endsAt, $0.record.groupID.uuidString) > ($1.endsAt, $1.record.groupID.uuidString) }
+    }
+    /// Whether `id` can join `anchor` now. Its passage is the one it would
+    /// need for all the time left on the anchor, even when its own session
+    /// leaves it less: the stricter of the two readings.
+    private func addOnOffer(_ id: UUID, anchor: OpenAnchor, now: Date) -> TemporaryAccessBatch.AddOnOffer {
+        let left = TemporaryAccessBatch.remainingMinutes(until: anchor.endsAt, now: now)
+        return TemporaryAccessBatch.addOnOffer(
+            gate: accessGate(id), live: liveAccess(id, now: now),
+            requirement: .init(words: model.temporaryAccessWords(for: id, minutes: left, at: now),
+                               waitMinutes: model.temporaryAccessWaitMinutes(for: id)),
+            remainingBudgetMinutes: model.temporaryAccessRemainingMinutes(for: id, at: now),
+            anchorName: anchor.name, anchor: anchor.record.requirement, anchorEndsAt: anchor.endsAt, now: now)
+    }
+    /// Remembers that `id`'s challenge was performed here, so strictly weaker
+    /// groups can join it while it is open. Only for a Blocking Group no
+    /// running Retreat holds.
+    private func recordAnchor(_ id: UUID, requirement: TemporaryAccessBatch.Requirement, previousEndsAt: Date?) {
+        guard accessGate(id) == nil, let live = livePause(id),
+              let policy = model.temporaryAccessPolicyFingerprint(for: id) else { return }
+        let ledger = model.temporaryAccessBatchLedger
+        TemporaryAccessBatch.save(TemporaryAccessBatch.recordingChallenge(
+            in: TemporaryAccessBatch.load(defaults: ledger), groupID: id, requirement: requirement, policy: policy,
+            previousEndsAt: previousEndsAt, endsAt: live.expiresAt), defaults: ledger)
+    }
+    /// Drops anchors that are over and ends the groups added to one that
+    /// ended early (cancelled here or on another device, or taken by a
+    /// lockdown). Only ever closes access.
+    private func reconcileBatches(now: Date = Date()) {
+        let ledger = model.temporaryAccessBatchLedger
+        let anchors = TemporaryAccessBatch.load(defaults: ledger)
+        guard !anchors.isEmpty else { return }
+        let result = TemporaryAccessBatch.reconciled(anchors, liveEndsAt: { self.livePause($0)?.expiresAt }, now: now)
+        if result.anchors != anchors { TemporaryAccessBatch.save(result.anchors, defaults: ledger) }
+        for id in result.end { _ = model.cancelTemporaryPause(for: id) }
+    }
+    /// The groups a `requestTemporaryAccess` names in `groupIDs`, or nil when
+    /// it names only its own `groupID`.
+    private func batchRequestGroups(_ c: [String: Any], primary: UUID) throws -> [UUID]? {
+        guard let raw = c["groupIDs"] else { return nil }
+        guard let texts = raw as? [String], (1...TemporaryAccessBatch.maximumGroups).contains(texts.count) else {
+            throw SharedInterfaceError("Choose at most \(TemporaryAccessBatch.maximumGroups) groups to open together.")
+        }
+        let ids = texts.compactMap(UUID.init(uuidString:))
+        guard ids.count == texts.count, Set(ids).count == ids.count, ids.contains(primary) else {
+            throw SharedInterfaceError("The group list is not valid. Reopen temporary access and choose again.")
+        }
+        return ids.count > 1 ? ids : nil
+    }
+    private struct BatchPlan {
+        var combined: TemporaryAccessBatch.Combined
+        var members: [(id: UUID, name: String, words: Int)]
+    }
+    /// Everything a batch request must satisfy, checked when the passage is
+    /// issued and again when it is submitted: every group passes its own
+    /// gates and accepts the duration by itself, and the one wait all of
+    /// them share (the longest) fits each group's timing.
+    private func batchPlan(_ ids: [UUID], duration: TemporaryAccessDuration, now: Date) throws -> BatchPlan {
+        var members: [TemporaryAccessBatch.Member] = []
+        var named: [(id: UUID, name: String, words: Int)] = []
+        for id in ids {
+            guard let name = baselineName(id) else {
+                throw SharedInterfaceError("A chosen group no longer exists. Reopen temporary access and choose again.")
+            }
+            if let gate = accessGate(id) { throw SharedInterfaceError("\(name): \(gate)") }
+            let offer = acceptedDurations(id, now: now)
+            guard offer.minutes.contains(duration.rawValue) else {
+                throw SharedInterfaceError("\(name) cannot take \(duration.title) right now." + (offer.reason.map { " \($0)" } ?? ""))
+            }
+            let words = accessWords(id, duration)
+            members.append(.init(id: id, requirement: .init(words: words, waitMinutes: model.temporaryAccessWaitMinutes(for: id))))
+            named.append((id, name, words))
+        }
+        guard let combined = TemporaryAccessBatch.combined(members) else {
+            throw SharedInterfaceError("One of these groups has no passage requirement this device can read, so they cannot be opened together.")
+        }
+        for member in named {
+            if case let .refused(endsAt) = TimeAllowancePolicy.timing(existing: livePause(member.id), duration: duration,
+                                                                      waitMinutes: combined.waitMinutes, now: now) {
+                throw SharedInterfaceError("\(member.name): access is already scheduled and would end at \(endsAt.formatted(date: .omitted, time: .shortened)), before this request's wait is over. Open it separately.")
+            }
+        }
+        if let refusal = model.temporaryAccessMonitorRefusal(adding: ids.filter({ livePause($0) == nil }).count) {
+            throw SharedInterfaceError(refusal)
+        }
+        return BatchPlan(combined: combined, members: named)
+    }
+    private func requestBatchAccess(_ ids: [UUID], duration: TemporaryAccessDuration, intent: BypassEvent.Intent,
+                                    reflection: String) throws -> [String: Any] {
+        let plan = try batchPlan(ids, duration: duration, now: Date())
+        let combined = plan.combined
+        let names = HallPass.joinedNames(plan.members.map(\.name))
+        let wordsName = baselineName(combined.wordsSetBy) ?? "one group"
+        var detail = "One passage opens \(names). It is the longest any of them needs for \(duration.title): \(combined.words) words, set by \(wordsName)."
+        if combined.waitMinutes > 0 {
+            let waitName = combined.waitSetBy.flatMap(baselineName) ?? "one group"
+            detail += " All of them open \(TemporaryAccessWait.describe(minutes: combined.waitMinutes).lowercased()) after you finish it (the longest wait, set by \(waitName)); blocking continues until then."
+        }
+        detail += " Each group uses its own allowance and counts its own grant. Type the passage within 30 minutes. A policy change invalidates it."
+        var reply = try issue(title: "Temporary access · \(ids.count) groups",
+                              passage: CommitmentPassage.generate(wordCount: combined.words), detail: detail) { [weak self] _ in
+            guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
+            let current: BatchPlan
+            do { current = try batchPlan(ids, duration: duration, now: Date()) }
+            catch let error as SharedInterfaceError { throw SharedInterfaceError(error.message, endsChallenge: true) }
+            // The passage typed must still be the strongest requirement.
+            guard current.combined == combined else {
+                throw SharedInterfaceError("The required passage or wait changed. Request a new passage.", endsChallenge: true)
+            }
+            var opened: [String] = [], failed: [String] = []
+            for member in current.members {
+                let previousEnd = livePause(member.id)?.expiresAt
+                model.errorMessage = nil
+                if grantAccess(member.id, duration, words: member.words, intent: intent, reflection: reflection,
+                               minimumWait: combined.waitMinutes) {
+                    opened.append(member.name)
+                    // Only the strongest group becomes the anchor, judged by
+                    // its own requirement.
+                    if member.id == combined.anchorID {
+                        recordAnchor(member.id, requirement: combined.anchorRequirement, previousEndsAt: previousEnd)
+                    }
+                } else {
+                    failed.append("\(member.name): \(model.errorMessage ?? "could not be opened.")")
+                    model.errorMessage = nil
+                }
+            }
+            guard !opened.isEmpty else {
+                throw SharedInterfaceError("Nothing was opened. " + failed.joined(separator: " "), endsChallenge: true)
+            }
+            challengeResultMessage = (combined.waitMinutes > 0
+                ? "Passage accepted. \(HallPass.joinedNames(opened)) open\(opened.count == 1 ? "s" : "") \(TemporaryAccessWait.describe(minutes: combined.waitMinutes).lowercased()) from now for \(duration.title)."
+                : "Passage accepted. \(HallPass.joinedNames(opened)) \(opened.count == 1 ? "is" : "are") open for \(duration.title).")
+                + (failed.isEmpty ? "" : " Not opened: " + failed.joined(separator: " "))
+        }
+        if var challenge = reply["challenge"] as? [String: Any] {
+            var batch: [String: Any] = ["groupIDs": ids.map(\.uuidString), "minutes": duration.minutes,
+                                        "words": min(38_400, max(20, combined.words)), "waitMinutes": combined.waitMinutes,
+                                        "wordsSetBy": combined.wordsSetBy.uuidString]
+            if let waitSetBy = combined.waitSetBy { batch["waitSetBy"] = waitSetBy.uuidString }
+            challenge["batch"] = batch
+            reply["challenge"] = challenge
+        }
+        return reply
+    }
+    /// `addToTemporaryAccess`: adds strictly weaker groups to an anchor that
+    /// is open here, with no new challenge, until the anchor ends.
+    private func addToTemporaryAccess(_ c: [String: Any]) throws -> [String: Any] {
+        let now = Date()
+        guard let anchorText = c["anchorGroupID"] as? String, let anchorID = UUID(uuidString: anchorText),
+              let texts = c["groupIDs"] as? [String], (1...TemporaryAccessBatch.maximumGroups).contains(texts.count) else {
+            throw SharedInterfaceError("Choose up to \(TemporaryAccessBatch.maximumGroups) groups to add.")
+        }
+        let ids = texts.compactMap(UUID.init(uuidString:))
+        guard ids.count == texts.count, Set(ids).count == ids.count, !ids.contains(anchorID) else {
+            throw SharedInterfaceError("The group list is not valid. Reopen and choose again.")
+        }
+        guard let anchor = openAnchors(now: now).first(where: { $0.record.groupID == anchorID }) else {
+            throw SharedInterfaceError("That temporary access is no longer open, or its passage was not typed on this \(Self.deviceName), so nothing can be added to it.")
+        }
+        for id in ids {
+            guard let name = baselineName(id) else { throw SharedInterfaceError("A chosen group no longer exists. Reopen and choose again.") }
+            let offer = addOnOffer(id, anchor: anchor, now: now)
+            guard offer.ok else { throw SharedInterfaceError("\(name): \(offer.reason ?? "it cannot be added now.")") }
+        }
+        if let refusal = model.temporaryAccessMonitorRefusal(adding: ids.count) { throw SharedInterfaceError(refusal) }
+        let ledger = model.temporaryAccessBatchLedger
+        var added: [String] = [], failed: [String] = []
+        var latest = now
+        for id in ids {
+            let name = baselineName(id) ?? "A group"
+            model.errorMessage = nil
+            guard let granted = model.grantBatchAddOn(for: id, until: anchor.endsAt, anchorName: anchor.name) else {
+                failed.append("\(name): \(model.errorMessage ?? "could not be added.")")
+                model.errorMessage = nil
+                continue
+            }
+            let until = livePause(id)?.expiresAt ?? granted.expiresAt
+            var anchors = TemporaryAccessBatch.load(defaults: ledger)
+            anchors[anchorID]?.added.removeAll { $0.groupID == id }
+            anchors[anchorID]?.added.append(.init(groupID: id, until: until))
+            TemporaryAccessBatch.save(anchors, defaults: ledger)
+            added.append(name)
+            latest = max(latest, until)
+        }
+        guard !added.isEmpty else { throw SharedInterfaceError("Nothing was added. " + failed.joined(separator: " ")) }
+        generation += 1; challenges.removeAll()
+        let message = "Added \(HallPass.joinedNames(added)) to \(anchor.name)'s temporary access until \(Self.shortTime(latest)). Ending \(anchor.name) early ends \(added.count == 1 ? "it" : "them") too."
+            + (failed.isEmpty ? "" : " Not added: " + failed.joined(separator: " "))
+        return ["snapshot": try snapshot(), "message": message]
+    }
+
     /// Which groups this device enforces. Adding is free; removing is checked
     /// by the model against the group's own unlock. Nil when
     /// `type` is not one of these commands.
@@ -1831,8 +2195,11 @@ final class SharedInterfaceSession: ObservableObject {
                     throw SharedInterfaceError("The request expired or access is no longer available.", endsChallenge: true)
                 }
                 guard model.timeAllowancePassageWordCount(for: groupID, duration: duration) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
+                let previousEnd = livePause(groupID)?.expiresAt
+                let wait = model.temporaryAccessWaitMinutes(for: groupID)
                 try ensure(model.grantPendingTemporaryAccess(requestID: requestID, for: groupID, duration: duration,
                     verifiedWordCount: words, intent: intent, reflection: answer))
+                recordAnchor(groupID, requirement: .init(words: words, waitMinutes: wait), previousEndsAt: previousEnd)
             }
         default: return nil
         }

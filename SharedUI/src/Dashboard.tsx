@@ -53,6 +53,8 @@ import {
   peekTermsText,
   runningPeeks,
 } from "./peek.ts";
+import { downtimeUntilText } from "./downtime.ts";
+import { openAccess } from "./batch-access.ts";
 
 /** What the dashboard can do about peeks, when the host offers them. */
 export interface PeekActions {
@@ -114,6 +116,7 @@ export function Dashboard({
   onAccess,
   onRetreatAccess,
   onCancelAccess,
+  onAddGroups,
   hallPass,
   peek,
 }: {
@@ -134,6 +137,8 @@ export function Dashboard({
   /** Temporary access on a running Retreat's copy of a group. */
   onRetreatAccess?: (group: RetreatGroup) => void;
   onCancelAccess?: (groupID: string) => void;
+  /** With `batchAccess`: opens the "Add groups" dialog for this anchor. */
+  onAddGroups?: (anchorGroupID: string) => void;
   /** Absent: the host has no hall passes. Needs `snapshot.hallPass`. */
   hallPass?: HallPassActions;
   /** Absent: the host has no peeks. Needs `snapshot.peek`. */
@@ -205,6 +210,9 @@ export function Dashboard({
   // tooltip and in Settings.
   const peekPenalties = peeks ? peekPenaltySummaryText(peeks) : null;
   const peekPenaltyList = peeks ? peekPenaltiesText(peeks) : null;
+  const peekDowntime = peeks ? downtimeUntilText(peeks) : null;
+  // Every group with temporary access open, and the anchors that can take more.
+  const accessOpen = onAddGroups ? openAccess(snapshot) : null;
   const peekAction = peeks && peek && (
     <div className="action-group" data-peek-action>
       <button
@@ -217,6 +225,14 @@ export function Dashboard({
         <span data-peek-summary>{peekHeaderText(peeks)}</span>
       </button>
       <p className="action-note">
+        {peekDowntime && (
+          <span
+            data-peek-downtime
+            title="No regular peeks during downtime; a bonus peek needs a typed passage"
+          >
+            {peekDowntime}
+          </span>
+        )}
         <span data-peek-terms title="One peek per group in each interval">
           {peekTermsText(peeks)}
         </span>
@@ -421,6 +437,36 @@ export function Dashboard({
       )}
       {peeks && runningPeeks(peeks).length > 0 && (
         <PeekBanner peek={peeks} groups={snapshot.groups} />
+      )}
+      {accessOpen && (
+        <div
+          className="banner hall-pass-banner access-banner"
+          role="status"
+          data-access-open
+        >
+          <div className="access-banner-copy">
+            <strong>{accessOpen.text}</strong>
+            {accessOpen.notes.map((note) => (
+              <small key={note}>{note}</small>
+            ))}
+          </div>
+          {accessOpen.anchors
+            .filter((a) => a.addable > 0)
+            .map((a) => (
+              <button
+                key={a.id}
+                type="button"
+                disabled={busy}
+                data-add-groups={a.id}
+                aria-label={`Add groups to ${a.name}'s temporary access`}
+                onClick={() => onAddGroups?.(a.id)}
+              >
+                {accessOpen.anchors.length > 1
+                  ? `Add groups to ${a.name}…`
+                  : "Add groups…"}
+              </button>
+            ))}
+        </div>
       )}
       <header className="now-header">
         <div className="now-status">

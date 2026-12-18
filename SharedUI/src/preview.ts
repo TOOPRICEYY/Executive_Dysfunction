@@ -9,6 +9,9 @@ import type {
   Preset,
   ScheduleDay,
   Slot,
+  Challenge,
+  PeekDowntimeWindow,
+  Reply,
 } from "./contract.ts";
 import {
   hallPassDurations,
@@ -17,8 +20,59 @@ import {
   bonusPenaltyDaysRange,
   peekIntervalHoursRange,
   peekMinutesRange,
+  batchAccessMaximumGroups,
+  isPeekDowntime,
+  peekDowntimeMaximumWindows,
+  peekDowntimePassageWords,
 } from "./contract.ts";
 import { daySegments, moment } from "./presentation.ts";
+import { downtimeChange, downtimeEnd } from "./downtime.ts";
+import {
+  fallbackDurations,
+  maximumPassageWords,
+  minutesText,
+  passageWordsFor,
+} from "./temporary-passage.ts";
+
+/** A passage to type, issued by the fixture; `run` happens once it is typed. */
+interface PreviewChallenge {
+  challenge: Challenge;
+  revision: string;
+  run(state: Snapshot): string;
+}
+const passageWords = [
+  "steady", "river", "window", "paper", "garden", "quiet", "morning", "stone",
+  "letter", "bridge", "candle", "winter", "harbor", "meadow", "copper", "lantern",
+];
+function passage(words: number): string {
+  return Array.from(
+    { length: words },
+    () => passageWords[Math.floor(Math.random() * passageWords.length)],
+  ).join(" ");
+}
+const normalized = (text: string) =>
+  text.trim().split(/\s+/).join(" ").toLowerCase();
+/** Thrown to hand a passage back instead of acting at once. */
+class NeedsPassage {
+  readonly title: string;
+  readonly words: number;
+  readonly detail: string;
+  readonly run: (state: Snapshot) => string;
+  readonly batch?: Challenge["batch"];
+  constructor(
+    title: string,
+    words: number,
+    detail: string,
+    run: (state: Snapshot) => string,
+    batch?: Challenge["batch"],
+  ) {
+    this.title = title;
+    this.words = words;
+    this.detail = detail;
+    this.run = run;
+    this.batch = batch;
+  }
+}
 /** Explicit, in-memory UI fixture. Never imported by a native policy engine.
  * No localStorage persistence, native commands, iCloud or enforcement side effects.
  * The tiny schedule evaluator below exists only so the fixture can fill the same
@@ -615,6 +669,11 @@ class PreviewPeeks {
   /** Bonus-peek costs: minutes off every peek until `at`. */
   penalties: { minutes: number; at: number }[] = [];
   active: ActivePeek[] = [];
+  /** Downtime in force, and a change that uncovers time, waiting 4 days. */
+  downtime: PeekDowntimeWindow[] = [];
+  pendingDowntime: { windows: PeekDowntimeWindow[]; at: number } | null = null;
+  /** Set while a typed passage's bonus peek is being started. */
+  private passageDone = false;
   /** The length a regular or bonus peek has now. */
   private effective(): number {
     const off = this.penalties.reduce((n, p) => n + p.minutes, 0);
@@ -638,6 +697,11 @@ class PreviewPeeks {
       this.penaltyDays = this.pendingDays.value;
       this.pendingDays = null;
     }
+    if (this.pendingDowntime && this.pendingDowntime.at <= now) {
+      this.downtime = this.pendingDowntime.windows;
+      this.pendingDowntime = null;
+    }
+    const downtimeUntil = downtimeEnd(this.downtime, new Date(now));
     this.penalties = this.penalties
       .filter((p) => p.at > now)
       .sort((a, b) => a.at - b.at);
@@ -674,6 +738,18 @@ class PreviewPeeks {
           }
         : {}),
       ...(this.active.length ? { activePeeks: structuredClone(this.active) } : {}),
+      downtime: structuredClone(this.downtime),
+      ...(this.pendingDowntime
+        ? {
+            pendingDowntime: {
+              windows: structuredClone(this.pendingDowntime.windows),
+              effectiveAt: new Date(this.pendingDowntime.at).toISOString(),
+            },
+          }
+        : {}),
+      ...(downtimeUntil
+        ? { inDowntimeUntil: downtimeUntil.toISOString() }
+        : {}),
     };
     for (const g of state.groups) {
       const running = this.active.find((a) => a.groupID === g.id);
@@ -683,7 +759,7 @@ class PreviewPeeks {
       if (next !== null) g.peekAvailableAt = new Date(next).toISOString();
       else delete g.peekAvailableAt;
     }
-    for (const name of ["peek", "bonusPeek"] as const)
+    for (const name of ["peek", "bonusPeek", "peekDowntime"] as const)
       if (!state.capabilities.includes(name))
         state.capabilities = [...state.capabilities, name];
   }
@@ -713,11 +789,23 @@ class PreviewPeeks {
               : next !== null
                 ? { ok: false, reason: "Next peek later" }
                 : { ok: true };
+      // Downtime: no regular peek for any group; a bonus peek is offered
+      // even where the regular one is unused, after a passage.
+      const downtime = state.peek!.inDowntimeUntil;
+      const otherwiseFine =
+        g.peekEligible.ok || g.peekEligible.reason === "Next peek later";
+      if (downtime && otherwiseFine)
+        g.peekEligible = {
+          ok: false,
+          reason: `Peek downtime until ${moment(downtime, new Date(now))}.`,
+        };
       if (g.peekEligible.ok) count += 1;
       // A bonus peek: the same rules, but only once the regular one is used.
       const minutes = this.effective();
       const cost = Math.ceil(minutes / 5);
-      const regularUsedOnly = g.peekEligible.reason === "Next peek later";
+      const regularUsedOnly = downtime
+        ? otherwiseFine
+        : g.peekEligible.reason === "Next peek later";
       g.bonusPeek = {
         ok: regularUsedOnly && minutes - cost >= 1,
         minutes,
@@ -729,6 +817,7 @@ class PreviewPeeks {
             : minutes - cost < 1
               ? { reason: "Peeks are already at 1 minute." }
               : {}),
+        ...(downtime ? { passageWords: peekDowntimePassageWords } : {}),
       };
     }
     state.peek!.availableCount = count;
@@ -771,6 +860,25 @@ class PreviewPeeks {
           throw new Error(
             `${g.name}: ${g.bonusPeek?.reason ?? "no bonus peek now"}.`,
           );
+        // During downtime the passage comes first; the peek starts, and its
+        // cost is taken, only once it is typed.
+        if (g.bonusPeek.passageWords && !this.passageDone) {
+          const words = g.bonusPeek.passageWords;
+          throw new NeedsPassage(
+            `Bonus peek · ${g.name}`,
+            words,
+            `Peek downtime: type this ${words}-word passage to take the bonus peek. It costs ${g.bonusPeek.cost} min off every peek.`,
+            (live) => {
+              this.passageDone = true;
+              try {
+                this.judge(live);
+                return this.run(live, command);
+              } finally {
+                this.passageDone = false;
+              }
+            },
+          );
+        }
         const minutes = this.effective();
         const cost = Math.ceil(minutes / 5);
         const startedAt = new Date(now).toISOString();
@@ -792,6 +900,31 @@ class PreviewPeeks {
       }
       case "setPeekSettings": {
         const { minutes, intervalHours, bonusPenaltyDays } = command;
+        let downtimeWaits = false;
+        if (command.downtime !== undefined) {
+          if (
+            !isPeekDowntime(command.downtime) ||
+            command.downtime.length > peekDowntimeMaximumWindows
+          )
+            throw new Error(
+              "Each downtime window needs at least one day and a start and end time (at most 16 windows).",
+            );
+          const requested = structuredClone(command.downtime);
+          const change = downtimeChange(this.downtime, requested);
+          if (!change.removes) {
+            // Covers everything in force: applies at once.
+            this.downtime = requested;
+            this.pendingDowntime = null;
+          } else {
+            // What it adds applies now; what it uncovers waits 4 days.
+            this.downtime = [...this.downtime, ...change.added];
+            this.pendingDowntime = {
+              windows: requested,
+              at: now + PEEK_LOOSENING_DELAY,
+            };
+            downtimeWaits = true;
+          }
+        }
         if (bonusPenaltyDays !== undefined) {
           const [minD, maxD] = bonusPenaltyDaysRange;
           if (
@@ -831,16 +964,319 @@ class PreviewPeeks {
           : null;
         return looser
           ? "Longer or more frequent peeks apply in 4 days."
-          : this.pendingDays
+          : downtimeWaits
+            ? "Less peek downtime applies in 4 days."
+            : this.pendingDays
             ? "A shorter bonus peek cost applies in 4 days."
             : "Peek settings saved.";
       }
       case "cancelPeekChange":
         this.pending = null;
         this.pendingDays = null;
+        this.pendingDowntime = null;
         return "The change was cancelled.";
       default:
         throw new Error("Not a peek command.");
+    }
+  }
+}
+
+/**
+ * Fixture-only temporary access, with batches: one passage for several
+ * groups (the longest passage and the longest wait among them), and adding
+ * strictly weaker groups to access already open on an "anchor" (the group
+ * whose passage was typed). A real host owns all of this.
+ */
+class PreviewAccess {
+  /** Live grants: pending until `opensAt`, open until `until`. */
+  pauses = new Map<
+    string,
+    { opensAt: number; until: number; total: number; grants: number }
+  >();
+  /** Passages typed per group, which lengthen the next one. */
+  backoff = new Map<string, number>();
+  /** What was actually typed for each anchor, and what was added to it. */
+  anchors: {
+    id: string;
+    words: number;
+    wait: number;
+    until: number;
+    added: string[];
+  }[] = [];
+  constructor(state: Snapshot) {
+    // Access the fixture starts with: open, but no passage was typed here.
+    const now = Date.now();
+    for (const g of state.groups)
+      if (g.suspendedUntil && Date.parse(g.suspendedUntil) > now)
+        this.pauses.set(g.id, {
+          opensAt: now,
+          until: Date.parse(g.suspendedUntil),
+          total: Math.ceil((Date.parse(g.suspendedUntil) - now) / 60_000),
+          grants: 1,
+        });
+  }
+  private wait(g: Group) {
+    return g.temporaryPolicy.waitMinutes ?? 0;
+  }
+  /** The one-hour passage `g` needs now: its base, longer after each use. */
+  private oneHourWords(g: Group) {
+    const p = g.temporaryPolicy;
+    const session = p.words * 2 ** Math.min(7, this.pauses.get(g.id)?.grants ?? 0);
+    const across =
+      p.resetDays === null ? 0 : p.words * ((this.backoff.get(g.id) ?? 0) + 1);
+    return Math.min(maximumPassageWords, Math.max(session, across));
+  }
+  private left(g: Group) {
+    return g.temporaryPolicy.maximumMinutes - (this.pauses.get(g.id)?.total ?? 0);
+  }
+  private end(id: string) {
+    this.pauses.delete(id);
+    // Ending an anchor early ends what was added to it.
+    for (const a of this.anchors.filter((v) => v.id === id))
+      for (const added of a.added) this.pauses.delete(added);
+    this.anchors = this.anchors
+      .filter((a) => a.id !== id)
+      .map((a) => ({ ...a, added: a.added.filter((v) => v !== id) }));
+  }
+  /** Expires what has run out and fills the host's fields, before `refresh`. */
+  apply(state: Snapshot) {
+    const now = Date.now();
+    for (const [id, p] of this.pauses) if (p.until <= now) this.end(id);
+    this.anchors = this.anchors.filter(
+      (a) => a.until > now && this.pauses.has(a.id),
+    );
+    for (const g of state.groups) {
+      const p = this.pauses.get(g.id);
+      if (p && p.opensAt <= now) g.suspendedUntil = new Date(p.until).toISOString();
+      else delete g.suspendedUntil;
+      if (p && p.opensAt > now) g.accessOpensAt = new Date(p.opensAt).toISOString();
+      else delete g.accessOpensAt;
+      const locked = !!g.lockdownUntil && Date.parse(g.lockdownUntil) > now;
+      g.temporaryPolicy.durations =
+        g.temporaryPolicy.allowed && !locked
+          ? fallbackDurations.filter((m) => m <= this.left(g))
+          : [];
+      g.temporaryPassageWords = Math.max(20, this.oneHourWords(g));
+      delete g.batchAddable;
+    }
+    for (const name of ["temporaryAccess", "batchAccess"] as const)
+      if (!state.capabilities.includes(name))
+        state.capabilities = [...state.capabilities, name];
+  }
+  /** Which groups can join which anchor, after `refresh` said what blocks now. */
+  judge(state: Snapshot) {
+    const now = Date.now();
+    const open = this.anchors.filter(
+      (a) => (this.pauses.get(a.id)?.opensAt ?? Infinity) <= now,
+    );
+    if (open.length)
+      state.accessBatches = open.map((a) => ({
+        anchorGroupID: a.id,
+        untilAt: new Date(a.until).toISOString(),
+        groupIDs: a.added.filter((id) => this.pauses.has(id)),
+      }));
+    else delete state.accessBatches;
+    for (const g of state.groups) {
+      if (this.pauses.has(g.id)) continue;
+      // The first anchor that takes it; otherwise the one ending last, with why.
+      const verdicts = open
+        .filter((a) => a.id !== g.id)
+        .map((a) => this.verdict(state, g, a, now))
+        .sort((x, y) => Date.parse(y.untilAt) - Date.parse(x.untilAt));
+      const best = verdicts.find((v) => v.ok) ?? verdicts[0];
+      if (best) g.batchAddable = best;
+    }
+    return state;
+  }
+  /**
+   * Strictly weaker than the anchor: its passage for the time left and its
+   * wait are both no more than what was typed and waited for the anchor, and
+   * at least one is less. Never past the anchor's end or its own maximum.
+   */
+  private verdict(
+    state: Snapshot,
+    g: Group,
+    a: PreviewAccess["anchors"][number],
+    now: number,
+  ): NonNullable<Group["batchAddable"]> {
+    const anchor = state.groups.find((v) => v.id === a.id)?.name ?? "the anchor";
+    const remaining = Math.max(1, Math.ceil((a.until - now) / 60_000));
+    const minutes = Math.min(remaining, Math.max(0, this.left(g)));
+    const untilAt = new Date(
+      Math.min(a.until, now + minutes * 60_000),
+    ).toISOString();
+    const no = (reason: string) => ({
+      ok: false,
+      reason,
+      anchorGroupID: a.id,
+      untilAt,
+    });
+    if (!g.temporaryPolicy.allowed)
+      return no("Temporary access is off for this group.");
+    if (g.lockdownUntil && Date.parse(g.lockdownUntil) > now)
+      return no("Held by a lockdown.");
+    if (g.now?.state !== "blocking") return no("Not blocking right now.");
+    if (minutes < 1) return no("Its own maximum is used up.");
+    const words = passageWordsFor(remaining, this.oneHourWords(g));
+    const wait = this.wait(g);
+    if (words > a.words)
+      return no(
+        `Needs a longer passage than ${anchor} (${words} words against ${a.words}).`,
+      );
+    if (wait > a.wait)
+      return no(
+        `Waits longer than ${anchor} (${minutesText(wait)} against ${minutesText(a.wait)}).`,
+      );
+    if (words === a.words && wait === a.wait)
+      return no(`Its requirement is the same as ${anchor}'s, not weaker.`);
+    return { ok: true, anchorGroupID: a.id, untilAt };
+  }
+  private group(state: Snapshot, id: string): Group {
+    const g = state.groups.find((v) => v.id === id);
+    if (!g) throw new Error("A chosen group no longer exists.");
+    return g;
+  }
+  private grant(
+    state: Snapshot,
+    g: Group,
+    opensAt: number,
+    until: number,
+    minutes: number,
+    command: { reason?: string; reflection?: string },
+  ) {
+    const old = this.pauses.get(g.id);
+    this.pauses.set(g.id, {
+      opensAt: old ? old.opensAt : opensAt,
+      until,
+      total: (old?.total ?? 0) + minutes,
+      grants: (old?.grants ?? 0) + 1,
+    });
+    if (g.temporaryPolicy.resetDays !== null)
+      this.backoff.set(g.id, (this.backoff.get(g.id) ?? 0) + 1);
+    state.bypasses.push({
+      id: crypto.randomUUID(),
+      groupID: g.id,
+      groupName: g.name,
+      startedAt: new Date(old ? Date.now() : opensAt).toISOString(),
+      endsAt: new Date(until).toISOString(),
+      reason: command.reason === "edulgence" ? "edulgence" : "conscious",
+      ...(command.reflection ? { reflection: command.reflection } : {}),
+    });
+  }
+  run(state: Snapshot, command: Command): string {
+    const now = Date.now();
+    switch (command.type) {
+      case "requestTemporaryAccess": {
+        const ids = command.groupIDs ?? [command.groupID];
+        if (
+          !ids.includes(command.groupID) ||
+          new Set(ids).size !== ids.length ||
+          ids.length > batchAccessMaximumGroups ||
+          (command.groupIDs && ids.length < 2)
+        )
+          throw new Error("The group list is not valid. Reopen and choose again.");
+        if ((command.reflection ?? "").trim().split(/\s+/).filter(Boolean).length < 4)
+          throw new Error("Describe what this time is for in at least four words.");
+        const groups = ids.map((id) => this.group(state, id));
+        const minutes = command.minutes;
+        for (const g of groups) {
+          if (!g.temporaryPolicy.allowed)
+            throw new Error(`${g.name}: temporary access is off.`);
+          if (!g.temporaryPolicy.durations?.includes(minutes))
+            throw new Error(`${g.name} cannot take ${minutesText(minutes)} right now.`);
+        }
+        // One challenge: the longest passage and the longest wait.
+        const need = (g: Group) => passageWordsFor(minutes, this.oneHourWords(g));
+        const strongest = groups.reduce((a, b) =>
+          need(b) > need(a) || (need(b) === need(a) && this.wait(b) > this.wait(a))
+            ? b
+            : a,
+        );
+        const waiter = groups.reduce((a, b) => (this.wait(b) > this.wait(a) ? b : a));
+        const words = need(strongest);
+        const wait = this.wait(waiter);
+        const names = groups.map((g) => g.name).join(", ");
+        const own = new Map(
+          groups.map((g) => [g.id, { words: need(g), wait: this.wait(g) }]),
+        );
+        throw new NeedsPassage(
+          groups.length > 1 ? "Temporary access" : `Temporary access · ${names}`,
+          words,
+          wait
+            ? `Access opens ${minutesText(wait)} after you finish the passage, then lasts ${minutesText(minutes)}.`
+            : `Access lasts ${minutesText(minutes)} once the passage is accepted.`,
+          (live) => {
+            const at = Date.now();
+            for (const g of ids.map((id) => this.group(live, id))) {
+              const old = this.pauses.get(g.id);
+              const opens = at + wait * 60_000;
+              this.grant(
+                live,
+                g,
+                opens,
+                (old ? old.until : opens) + minutes * 60_000,
+                minutes,
+                command,
+              );
+            }
+            // The anchor is judged by its own requirement, never the others'.
+            const anchorOwn = own.get(strongest.id)!;
+            this.anchors = this.anchors.filter((a) => a.id !== strongest.id);
+            this.anchors.push({
+              id: strongest.id,
+              words: anchorOwn.words,
+              wait: anchorOwn.wait,
+              until: this.pauses.get(strongest.id)!.until,
+              added: [],
+            });
+            return wait
+              ? `Temporary access for ${names} opens in ${minutesText(wait)} in this preview.`
+              : `Temporary access for ${names} is open in this preview. No device settings changed.`;
+          },
+          groups.length > 1
+            ? {
+                groupIDs: ids,
+                minutes,
+                words,
+                waitMinutes: wait,
+                wordsSetBy: strongest.id,
+                ...(wait ? { waitSetBy: waiter.id } : {}),
+              }
+            : undefined,
+        );
+      }
+      case "addToTemporaryAccess": {
+        const anchor = this.anchors.find((a) => a.id === command.anchorGroupID);
+        if (!anchor || (this.pauses.get(anchor.id)?.opensAt ?? Infinity) > now)
+          throw new Error("That temporary access is no longer open.");
+        const ids = command.groupIDs;
+        if (
+          !ids.length ||
+          ids.length > batchAccessMaximumGroups ||
+          new Set(ids).size !== ids.length
+        )
+          throw new Error("Choose at least one group.");
+        const groups = ids.map((id) => this.group(state, id));
+        for (const g of groups) {
+          const v = g.batchAddable;
+          if (!v || v.anchorGroupID !== anchor.id || !v.ok)
+            throw new Error(
+              `${g.name}: ${v?.reason ?? "cannot be added to this access."}`,
+            );
+        }
+        for (const g of groups) {
+          const until = Date.parse(g.batchAddable!.untilAt);
+          this.grant(state, g, now, until, Math.ceil((until - now) / 60_000), {});
+          anchor.added.push(g.id);
+        }
+        return `${groups.map((g) => g.name).join(", ")} added in this preview. No device settings changed.`;
+      }
+      case "cancelTemporaryAccess":
+        this.group(state, command.groupID);
+        this.end(command.groupID);
+        return "Temporary access ended. Blocking is back in this preview.";
+      default:
+        throw new Error("Not a temporary-access command.");
     }
   }
 }
@@ -850,6 +1286,36 @@ export function createPreviewAdapter(reference = false): Adapter {
     revision = 1;
   const hall = reference ? null : new PreviewHallPasses();
   const peeks = reference ? null : new PreviewPeeks();
+  const access = reference ? null : new PreviewAccess(state);
+  const challenges = new Map<string, PreviewChallenge>();
+  /** Runs a fixture command; a `NeedsPassage` becomes a challenge to type. */
+  const act = (command: Command, run: () => string): Reply => {
+    if (!("revision" in command) || command.revision !== state.revision)
+      throw new Error("This view is out of date. Refresh and try again.");
+    reply();
+    try {
+      const message = run();
+      state = { ...state, revision: `preview-${++revision}` };
+      challenges.clear();
+      return { snapshot: reply(), message };
+    } catch (e) {
+      if (!(e instanceof NeedsPassage)) throw e;
+      const challenge: Challenge = {
+        id: crypto.randomUUID(),
+        title: e.title,
+        passage: passage(e.words),
+        expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+        detail: e.detail,
+        ...(e.batch ? { batch: e.batch } : {}),
+      };
+      challenges.set(challenge.id, {
+        challenge,
+        revision: state.revision,
+        run: e.run,
+      });
+      return { challenge };
+    }
+  };
   if (hall) {
     // One group says no, so the preview shows a pass that cannot pause it.
     const video = state.groups.find((g) => g.id === "video");
@@ -858,8 +1324,10 @@ export function createPreviewAdapter(reference = false): Adapter {
   const reply = () => {
     hall?.apply(state);
     peeks?.apply(state);
+    access?.apply(state);
     state = refresh(state);
     peeks?.judge(state);
+    access?.judge(state);
     return state;
   };
   return {
@@ -885,10 +1353,30 @@ export function createPreviewAdapter(reference = false): Adapter {
           command.type === "setPeekSettings" ||
           command.type === "cancelPeekChange")
       ) {
-        if (command.revision !== state.revision)
-          throw new Error("This view is out of date. Refresh and try again.");
+        return act(command, () => peeks.run(state, command));
+      }
+      if (
+        access &&
+        (command.type === "requestTemporaryAccess" ||
+          command.type === "addToTemporaryAccess" ||
+          command.type === "cancelTemporaryAccess")
+      )
+        return act(command, () => access.run(state, command));
+      if (command.type === "submitChallenge") {
+        const issued = challenges.get(command.challengeID);
+        if (
+          !issued ||
+          issued.revision !== state.revision ||
+          Date.parse(issued.challenge.expiresAt) <= Date.now()
+        ) {
+          challenges.delete(command.challengeID);
+          throw new Error("Settings changed or the passage expired.");
+        }
+        if (normalized(command.typed) !== normalized(issued.challenge.passage))
+          throw new Error("The passage does not match.");
         reply();
-        const message = peeks.run(state, command);
+        const message = issued.run(state);
+        challenges.clear();
         state = { ...state, revision: `preview-${++revision}` };
         return { snapshot: reply(), message };
       }
