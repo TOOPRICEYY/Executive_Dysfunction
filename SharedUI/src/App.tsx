@@ -41,9 +41,12 @@ import {
 /**
  * After a temporary-access passage, what actually happened, from the host's
  * own snapshot: when access opens and when it ends. Null for anything else,
- * or when the snapshot does not show the grant.
+ * or when the snapshot does not show the grant. True only up to `until`.
  */
-function accessNotice(action: Command | null, reply: Reply): string | null {
+function accessNotice(
+  action: Command | null,
+  reply: Reply,
+): { text: string; until: string } | null {
   if (
     !reply.snapshot ||
     (action?.type !== "requestTemporaryAccess" &&
@@ -72,11 +75,17 @@ function accessNotice(action: Command | null, reply: Reply): string | null {
       (a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt),
     )[0]?.endsAt;
   if (g?.accessOpensAt && !g.suspendedUntil)
-    return `Access opens ${moment(g.accessOpensAt, new Date(), true)}${ends ? ` and ends ${moment(ends, new Date(), true)}` : ""}. Blocking continues until it opens; you can cancel before then.`;
+    return {
+      until: g.accessOpensAt,
+      text: `Access opens ${moment(g.accessOpensAt, new Date(), true)}${ends ? ` and ends ${moment(ends, new Date(), true)}` : ""}. Blocking continues until it opens; you can cancel before then.`,
+    };
   // iOS: an app already open can keep drawing its block screen for minutes
   // after the shield is lifted, until it is relaunched.
   if (g?.suspendedUntil)
-    return `Access is open until ${moment(g.suspendedUntil)}. Blocking resumes on its own.${reply.snapshot.platform === "ios" ? " If the app still shows the block screen, close it in the app switcher and open it again." : ""}`;
+    return {
+      until: g.suspendedUntil,
+      text: `Access is open until ${moment(g.suspendedUntil)}. Blocking resumes on its own.${reply.snapshot.platform === "ios" ? " If the app still shows the block screen, close it in the app switcher and open it again." : ""}`,
+    };
   return null;
 }
 /**
@@ -104,6 +113,8 @@ function definition(g: Group | undefined): string {
     peekAvailableAt: _peekAvailable,
     peekUntil: _peek,
     bonusPeek: _bonusPeek,
+    // Follows whatever access is open on another group.
+    batchAddable: _batch,
     ...saved
   } = g;
   const {
@@ -177,15 +188,17 @@ export function App({ connection }: { connection: Adapter | null }) {
     revision: string;
     retreat?: Retreat;
   } | null>(null);
-  /** Opens a dialog without the last screen's error (it used to carry over). */
+  /** Opens a dialog without the last screen's messages (they used to carry over). */
   const open =
     <T,>(set: (v: T) => void) =>
     (v: T) => {
       setError("");
+      setNotice("");
       set(v);
     };
   const edit = (group: Group) => {
     setError("");
+    setNotice("");
     editorPicked.current = false;
     editorRevision.current = snapshot?.revision ?? "";
     editorBase.current = definition(
@@ -338,9 +351,24 @@ export function App({ connection }: { connection: Adapter | null }) {
     hallPassOpen ||
     peekOpen ||
     !!addTo ||
+    !!bonusFor ||
     !!retreatForm ||
     !!presetAsk ||
     !!accessRequestOpen;
+  // A dialog's error goes with it; it says nothing about the page behind.
+  const dialogOpen = modalOpen || !!challenge;
+  const dialogWasOpen = useRef(false);
+  useEffect(() => {
+    if (dialogWasOpen.current && !dialogOpen) setError("");
+    dialogWasOpen.current = dialogOpen;
+  }, [dialogOpen]);
+  // "Access is open until 5:01 PM" goes away once it is no longer true.
+  const timedNotice = useRef<{ text: string; until: string } | null>(null);
+  useEffect(() => {
+    const timed = timedNotice.current;
+    if (timed && notice === timed.text && Date.now() >= Date.parse(timed.until))
+      setNotice("");
+  }, [snapshot, notice]);
   const deviceSetup =
     supports("deviceRules") &&
     snapshot?.deviceRules?.setupPending &&
@@ -1010,7 +1038,10 @@ export function App({ connection }: { connection: Adapter | null }) {
           busy={busy}
           error={error}
           ended={host.challengeEnded}
-          onClose={() => setChallenge(null)}
+          onClose={() => {
+            setError("");
+            setChallenge(null);
+          }}
           onRequestNew={
             challengeAction.current && snapshot
               ? async () => {
@@ -1036,7 +1067,10 @@ export function App({ connection }: { connection: Adapter | null }) {
             if (reply) {
               setChallenge(null);
               const done = accessNotice(challengeAction.current, reply);
-              if (done) setNotice(done);
+              if (done) {
+                timedNotice.current = done;
+                setNotice(done.text);
+              }
               const action = challengeAction.current;
               if (action?.type === "requestRetreatUnlock")
                 keepRetreatEditing(reply);

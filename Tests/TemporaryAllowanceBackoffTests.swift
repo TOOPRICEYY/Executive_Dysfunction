@@ -253,6 +253,41 @@ final class TemporaryAllowanceBackoffTests: XCTestCase {
         XCTAssertEqual(own[added]?.requirement, need(20, 0))
     }
 
+    func testAGroupJoinsAnAnchorOncePerPassage() throws {
+        let anchor = UUID(), weak = UUID()
+        let end = batchNow.addingTimeInterval(8 * 3_600), first = batchNow.addingTimeInterval(600)
+        var anchors = Batch.recordingChallenge(in: [:], groupID: anchor, requirement: need(80, 0), policy: "p",
+                                               previousEndsAt: nil, endsAt: end)
+        XCTAssertEqual(anchors[anchor]?.hasUsed(weak), false)
+        anchors[anchor]?.recordAdd(weak, until: first)
+        // Its ten minutes end while the anchor runs on: still used up.
+        anchors = Batch.reconciled(anchors, liveEndsAt: { $0 == anchor ? end : nil }, now: first).anchors
+        let ledger = InMemoryKeyValueLedger()
+        Batch.save(anchors, defaults: ledger)
+        let stored = try XCTUnwrap(Batch.load(defaults: ledger)[anchor])
+        XCTAssertEqual(stored.added, [])
+        XCTAssertTrue(stored.hasUsed(weak))
+        let offer = Batch.addOnOffer(gate: nil, live: .none, alreadyAdded: true, requirement: need(20, 0), remainingBudgetMinutes: 10,
+                                     anchorName: "Social", anchor: stored.requirement, anchorEndsAt: end, now: first)
+        XCTAssertFalse(offer.ok)
+        // Another passage typed for the anchor buys one more join.
+        let extended = Batch.recordingChallenge(in: [anchor: stored], groupID: anchor, requirement: need(160, 0), policy: "p",
+                                                previousEndsAt: end, endsAt: end.addingTimeInterval(600))
+        XCTAssertEqual(extended[anchor]?.hasUsed(weak), false)
+        // A record written by an earlier version still reads.
+        let old = Data(#"{"groupID":"\#(anchor.uuidString)","words":80,"waitMinutes":0,"policy":"p","endsAt":0,"added":[]}"#.utf8)
+        XCTAssertFalse(try JSONDecoder().decode(Batch.Anchor.self, from: old).hasUsed(weak))
+    }
+
+    func testOtherDevicesGrantsDoNotLapseWithThisDevicesOldFirstUse() {
+        let old = TemporaryAllowanceBackoff.History(startedAt: batchNow.addingTimeInterval(-8 * 86_400), grants: 3)
+        let lapsed = TemporaryAllowanceBackoff.combined(local: old, otherDeviceGrants: 2, resetDays: 7, at: batchNow)
+        XCTAssertEqual(TemporaryAllowanceBackoff.wordCount(base: 40, history: lapsed, resetDays: 7, at: batchNow), 120)
+        let recent = TemporaryAllowanceBackoff.History(startedAt: batchNow.addingTimeInterval(-86_400), grants: 3)
+        let both = TemporaryAllowanceBackoff.combined(local: recent, otherDeviceGrants: 2, resetDays: 7, at: batchNow)
+        XCTAssertEqual(both.grants, 5)
+    }
+
     func testEndingAnAnchorEarlyEndsWhatWasAddedToItAndNothingElse() {
         let anchor = UUID(), added = UUID(), extendedSince = UUID(), other = UUID()
         let end = batchNow.addingTimeInterval(1_800)

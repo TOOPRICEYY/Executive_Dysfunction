@@ -129,13 +129,16 @@ export function downtimeWindowNote(w: PeekDowntimeWindow): string {
   if (w.start === w.end) return "24 hours.";
   return w.end < w.start ? "Ends the next day." : "";
 }
-/** The dashboard's note: "Peek downtime until 7:00 AM", or null outside downtime. */
+/** The dashboard's note: "Peek downtime until 7:00 AM", "Peek downtime all week", or null outside it. */
 export function downtimeUntilText(
   peek: Pick<Peek, "inDowntimeUntil">,
   now = new Date(),
 ): string | null {
   if (!peek.inDowntimeUntil) return null;
-  if (Date.parse(peek.inDowntimeUntil) <= now.getTime()) return null;
+  const left = Date.parse(peek.inDowntimeUntil) - now.getTime();
+  if (left <= 0) return null;
+  // The host counts at most a week ahead, which means it never ends.
+  if (left > 7 * 86_400_000 - 5 * 60_000) return "Peek downtime all week";
   return `Peek downtime until ${moment(peek.inDowntimeUntil, now)}`;
 }
 /** "Peek downtime changes to Mon–Fri 10:00 PM–6:00 AM (next day) on Sat 3:10 PM", or null. */

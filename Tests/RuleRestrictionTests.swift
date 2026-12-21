@@ -175,6 +175,18 @@ final class RuleRestrictionTests: XCTestCase {
         XCTAssertEqual(compare(existing, proposed), .strictlyMoreRestrictive)
     }
 
+    func testRaisingAMaximumWithinTheSameHourIsNotMoreRestrictive() {
+        var existing = BlockingRule()
+        existing.lockdownPolicy.allowsTimeExtensions = true
+        existing.lockdownPolicy.maximumTemporaryAccessMinutes = 10
+        var proposed = existing
+        proposed.lockdownPolicy.maximumTemporaryAccessMinutes = 59
+
+        XCTAssertNotEqual(compare(existing, proposed), .strictlyMoreRestrictive)
+        XCTAssertNotEqual(compare(existing, proposed), .equivalent)
+        XCTAssertEqual(compare(proposed, existing), .strictlyMoreRestrictive)
+    }
+
     func testRenameOnlyIsEquivalentAndStillRequiresNormalUnlockFlow() {
         let existing = BlockingRule()
         var proposed = existing

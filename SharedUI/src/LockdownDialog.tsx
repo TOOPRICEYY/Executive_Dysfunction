@@ -60,7 +60,7 @@ export function LockdownDialog({
     );
   return (
     <Modal
-      title="Start a lockdown"
+      title={snapshot.lockdown ? "Lockdowns" : "Start a lockdown"}
       onClose={onClose}
       busy={busy}
       notice={notice}

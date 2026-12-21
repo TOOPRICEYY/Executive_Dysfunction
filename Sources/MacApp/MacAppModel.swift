@@ -1459,7 +1459,7 @@ final class MacAppModel: ObservableObject {
         // caller can grant one for the price of a short one.
         if rule.lockdown.temporaryAllowanceResetDays != nil || rule.lockdown.temporaryAccessPassageWordCount != nil
             || duration.isLong,
-           verifiedWordCount != pausePassageWordCount(for: ruleID, duration: duration, at: now) {
+           (verifiedWordCount ?? 0) < pausePassageWordCount(for: ruleID, duration: duration, at: now) {
             errorMessage = "The required passage changed. Reopen temporary access and type the new passage."
             return false
         }

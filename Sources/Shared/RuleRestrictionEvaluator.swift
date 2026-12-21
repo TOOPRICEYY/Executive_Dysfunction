@@ -108,9 +108,9 @@ enum RuleRestrictionEvaluator {
             reasons.append("Temporary access would be enabled.")
         } else if existing.lockdownPolicy.allowsTimeExtensions,
                   proposed.lockdownPolicy.allowsTimeExtensions,
-                  proposed.lockdownPolicy.maximumTimeExtensionHours
-                    > existing.lockdownPolicy.maximumTimeExtensionHours {
-            reasons.append("Maximum temporary access would increase from \(existing.lockdownPolicy.maximumTimeExtensionHours) to \(proposed.lockdownPolicy.maximumTimeExtensionHours) hours.")
+                  proposed.lockdownPolicy.effectiveMaximumTemporaryAccessMinutes
+                    > existing.lockdownPolicy.effectiveMaximumTemporaryAccessMinutes {
+            reasons.append("Maximum temporary access would increase from \(existing.lockdownPolicy.effectiveMaximumTemporaryAccessMinutes) to \(proposed.lockdownPolicy.effectiveMaximumTemporaryAccessMinutes) minutes.")
         }
 
         if !existing.lockdownPolicy.effectiveAllowsHallPasses, proposed.lockdownPolicy.effectiveAllowsHallPasses {
@@ -448,7 +448,8 @@ enum RuleRestrictionEvaluator {
             }
         }
         return combine([
-            lowerIsStricter(old: old.maximumTimeExtensionHours, new: new.maximumTimeExtensionHours),
+            // Minutes, not the rounded hours: 10 and 59 minutes are both "1 hour".
+            lowerIsStricter(old: old.effectiveMaximumTemporaryAccessMinutes, new: new.effectiveMaximumTemporaryAccessMinutes),
             higherIsStricter(old: old.effectiveTemporaryAccessPassageWordCount, new: new.effectiveTemporaryAccessPassageWordCount),
             higherIsStricter(old: old.temporaryAllowanceResetDays ?? 0, new: new.temporaryAllowanceResetDays ?? 0),
             // A longer cooling-off period is stricter; shortening it weakens.

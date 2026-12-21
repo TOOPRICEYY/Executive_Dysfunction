@@ -27,6 +27,13 @@ enum TemporaryAllowanceBackoff {
         return min(maximumWords, max(sessionWordCount, min(300, max(20, base)) * (count + 1)))
     }
 
+    /// This device's grants still inside their window, plus other devices'
+    /// grants, which the caller has already limited to the window. Other
+    /// devices' grants must not lapse with this device's older first use.
+    static func combined(local: History?, otherDeviceGrants: Int, resetDays: Int, at now: Date) -> History {
+        History(startedAt: now, grants: (local?.count(at: now, resetDays: resetDays) ?? 0) + max(0, otherDeviceGrants))
+    }
+
     static func history(for id: UUID, defaults: any KeyValueLedger) -> History? {
         load(defaults: defaults)[id]
     }
@@ -194,9 +201,11 @@ enum TemporaryAccessBatch {
     /// - `requirement`: what the group would need for the time left on the
     ///   anchor (`remainingMinutes`), now.
     /// - `remainingBudgetMinutes`: what its own session maximum leaves.
+    /// - `alreadyAdded`: it has joined this anchor's passage before.
     static func addOnOffer(
         gate: String?,
         live: LiveAccess,
+        alreadyAdded: Bool = false,
         requirement: Requirement,
         remainingBudgetMinutes: Int,
         anchorName: String,
@@ -214,6 +223,7 @@ enum TemporaryAccessBatch {
         case .pending: return refused("Access is already scheduled.")
         case .none: break
         }
+        if alreadyAdded { return refused("Already added to \(anchorName) once. Open it with its own passage.") }
         guard left >= 1 else { return refused("\(anchorName) is about to end.") }
         guard minutes >= 1 else { return refused("No time is left in this group's session.") }
         if let reason = notWeakerReason(requirement, than: anchor, anchorName: anchorName) { return refused(reason) }
@@ -244,6 +254,19 @@ enum TemporaryAccessBatch {
         /// changed any other way (another device, a block page) is no anchor.
         var endsAt: Date
         var added: [Added] = []
+        /// Every group added since this challenge was performed, also ones
+        /// whose access has ended. Each can join once per passage: otherwise a
+        /// group with a short maximum could be added again and again. Nil in
+        /// records written before this was kept.
+        var used: [UUID]?
+
+        func hasUsed(_ id: UUID) -> Bool { used?.contains(id) == true || added.contains { $0.groupID == id } }
+
+        mutating func recordAdd(_ id: UUID, until: Date) {
+            used = (used ?? []).filter { $0 != id } + [id]
+            added.removeAll { $0.groupID == id }
+            added.append(Added(groupID: id, until: until))
+        }
 
         var requirement: Requirement { Requirement(words: words, waitMinutes: waitMinutes) }
     }
@@ -261,7 +284,8 @@ enum TemporaryAccessBatch {
     /// live access had just before this grant (nil: none was live). When that
     /// is the access an existing record belongs to, this is an extension of
     /// the same session: the record keeps the smaller words and wait of the
-    /// two challenges and its added groups. Otherwise it starts afresh.
+    /// two challenges and its added groups; a group whose added access has
+    /// ended may join once more for the new passage. Otherwise it starts afresh.
     static func recordingChallenge(
         in anchors: [UUID: Anchor], groupID: UUID, requirement: Requirement, policy: String,
         previousEndsAt: Date?, endsAt: Date

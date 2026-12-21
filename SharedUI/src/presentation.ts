@@ -714,8 +714,16 @@ export function moment(
   return `${date}, ${time}`;
 }
 /** An end time read against its start: the clock alone when both share a day. */
-export function endMoment(endIso: string, startIso: string): string {
-  return moment(endIso, new Date(startIso));
+export function endMoment(
+  endIso: string,
+  startIso: string,
+  now = new Date(),
+): string {
+  const start = new Date(startIso);
+  // Relative words ("tomorrow") only ever count from today.
+  return sameDay(new Date(endIso), start)
+    ? moment(endIso, start)
+    : moment(endIso, now);
 }
 /** What answering temporary access needs from a group or a retreat's copy. */
 export type AccessChoice = Pick<

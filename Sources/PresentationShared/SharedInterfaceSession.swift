@@ -1411,7 +1411,8 @@ final class SharedInterfaceSession: ObservableObject {
                 let detail = try accessDetail(id, duration)
                 return try issue(title: "Temporary access", passage: CommitmentPassage.generate(wordCount: words), detail: detail) { [weak self] _ in
                     guard let self else { throw SharedInterfaceError("The window was closed.", endsChallenge: true) }
-                    guard accessWords(id, duration) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
+                    // Fewer words needed now (the session ended meanwhile) is fine.
+                    guard accessWords(id, duration) <= words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
                     let previousEnd = livePause(id)?.expiresAt
                     try ensure(grantAccess(id, duration, words: words, intent: intent, reflection: answer))
                     // The challenge was performed here: weaker groups may join it.
@@ -1887,7 +1888,7 @@ final class SharedInterfaceSession: ObservableObject {
     private func addOnOffer(_ id: UUID, anchor: OpenAnchor, now: Date) -> TemporaryAccessBatch.AddOnOffer {
         let left = TemporaryAccessBatch.remainingMinutes(until: anchor.endsAt, now: now)
         return TemporaryAccessBatch.addOnOffer(
-            gate: accessGate(id), live: liveAccess(id, now: now),
+            gate: accessGate(id), live: liveAccess(id, now: now), alreadyAdded: anchor.record.hasUsed(id),
             requirement: .init(words: model.temporaryAccessWords(for: id, minutes: left, at: now),
                                waitMinutes: model.temporaryAccessWaitMinutes(for: id)),
             remainingBudgetMinutes: model.temporaryAccessRemainingMinutes(for: id, at: now),
@@ -2057,8 +2058,7 @@ final class SharedInterfaceSession: ObservableObject {
             }
             let until = livePause(id)?.expiresAt ?? granted.expiresAt
             var anchors = TemporaryAccessBatch.load(defaults: ledger)
-            anchors[anchorID]?.added.removeAll { $0.groupID == id }
-            anchors[anchorID]?.added.append(.init(groupID: id, until: until))
+            anchors[anchorID]?.recordAdd(id, until: until)
             TemporaryAccessBatch.save(anchors, defaults: ledger)
             added.append(name)
             latest = max(latest, until)
@@ -2208,7 +2208,7 @@ final class SharedInterfaceSession: ObservableObject {
                       model.availableTemporaryAccessDurations(for: groupID).contains(duration) else {
                     throw SharedInterfaceError("The request expired or access is no longer available.", endsChallenge: true)
                 }
-                guard model.timeAllowancePassageWordCount(for: groupID, duration: duration) == words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
+                guard model.timeAllowancePassageWordCount(for: groupID, duration: duration) <= words else { throw SharedInterfaceError("The required passage changed. Request a new passage.", endsChallenge: true) }
                 let previousEnd = livePause(groupID)?.expiresAt
                 let wait = model.temporaryAccessWaitMinutes(for: groupID)
                 try ensure(model.grantPendingTemporaryAccess(requestID: requestID, for: groupID, duration: duration,

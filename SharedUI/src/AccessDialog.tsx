@@ -4,7 +4,7 @@ import {
   reasonLabels,
   type AccessChoice,
 } from "./presentation.ts";
-import { Modal } from "./components.tsx";
+import { CancelButton, Modal } from "./components.tsx";
 import type { Group } from "./contract.ts";
 import {
   alsoOpenChoices,
@@ -106,6 +106,8 @@ export function AccessDialog({
       onClose={onClose}
       busy={busy}
       notice={notice}
+      dirty={!!reflection.trim()}
+      discard="Discard this request?"
     >
       <form
         onSubmit={(e) => {
@@ -268,9 +270,7 @@ export function AccessDialog({
           </label>
         </div>
         <div className="dialog-actions">
-          <button type="button" disabled={busy} onClick={onClose}>
-            Cancel
-          </button>
+          <CancelButton disabled={busy} />
           <button
             className="primary"
             disabled={busy || unavailable || !reason || wordCount < 4}

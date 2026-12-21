@@ -23,7 +23,7 @@ A grant longer than an hour needs twice the passage a one-hour grant would need 
 - Counts persist locally across app restarts, allowance expiry, and early cancellation. Each device records its own grants per group, and grants the person's other devices report for that group are added, so a grant taken elsewhere still lengthens the next passage here.
 - Disabling the option retains the session-only doubling. Existing saved policies decode with this option off. Removing backoff and shortening its reset interval need the saved change policy; enabling it or increasing the interval is stricter.
 - Passage generation is bounded at 38,400 words, the existing worst-case session-policy bound, to prevent overflow or unbounded allocation.
-- A stale passage sheet cannot grant a backoff allowance after the required length has changed. Current policy and duration limits are checked again on confirmation.
+- A stale passage sheet cannot grant a backoff allowance after the required length has grown; if it has become shorter meanwhile (the session ended), the longer passage typed is accepted. Current policy and duration limits are checked again on confirmation.
 - Explicit allowance/backoff settings now survive compilation for groups whose edit-lock policy is None or App default. A locked inherited policy that denies temporary access still vetoes it.
 
 ## Wait before access opens
@@ -45,6 +45,7 @@ Build 130. Temporary access only: peeks and hall passes are not part of it.
 - If the anchor's session was extended, it counts as the weakest challenge performed for it.
 - The added group ends when the anchor ends, or when its own session maximum runs out if that is sooner. It is charged the minutes it gets, rounded up, as one grant.
 - A group that already has access, open or scheduled, cannot be added (nothing is extended this way).
+- A group joins an anchor once per passage typed for it. When its added access ends first (a shorter session maximum, or ended early), opening it again takes its own passage. Extending the anchor, which costs another passage, lets it join once more. (iPhone and Mac; the Windows app does not have this limit yet.)
 - Added groups are never anchors, so nothing can be added "to" one: no chaining. Only the strongest group of a batch started together becomes an anchor.
 - An anchor stops taking adds when its policy changes, when its access is extended or replaced from elsewhere, or when it is no longer exactly the access the challenge bought.
 - Ending the anchor early ends the groups added to it that still hold that access. This is done by the app when it next handles a command; the Mac filter and the iPhone monitors hold each added group to its own end, which is never later than the anchor's original end.

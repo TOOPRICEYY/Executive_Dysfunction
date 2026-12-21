@@ -173,10 +173,8 @@ enum MacTemporaryPauseStore {
             // A grant taken on another device still cost a passage, so it
             // lengthens the next one here too.
             let local = TemporaryAllowanceBackoff.history(for: rule.id, defaults: defaults)
-            let combined = TemporaryAllowanceBackoff.History(
-                startedAt: local?.startedAt ?? now,
-                grants: (local?.grants ?? 0) + max(0, otherDeviceGrants)
-            )
+            let combined = TemporaryAllowanceBackoff.combined(
+                local: local, otherDeviceGrants: otherDeviceGrants, resetDays: days, at: now)
             return TemporaryAllowanceBackoff.wordCount(base: rule.lockdown.effectiveTemporaryAccessPassageWordCount,
                 history: combined, resetDays: days, at: now,
                 sessionWordCount: sessionWords)

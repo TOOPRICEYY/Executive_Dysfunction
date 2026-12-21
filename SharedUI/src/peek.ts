@@ -12,7 +12,7 @@ import {
 } from "./contract.ts";
 import { byNow, groupNow, moment } from "./presentation.ts";
 import { dayPhrase, deviceWord } from "./hall-pass.ts";
-import { downtimeChange, downtimeText } from "./downtime.ts";
+import { downtimeChange, downtimeText, downtimeUntilText } from "./downtime.ts";
 export { peekUntilText } from "./presentation.ts";
 
 /**
@@ -27,11 +27,12 @@ export function peeksAvailableText(count: number): string {
   return `${count} ${count === 1 ? "peek" : "peeks"} available`;
 }
 /**
- * The header action's summary: "2 peeks available", else "Next peek at
- * 9:40 PM", else the host's device-wide reason, else "No peeks available".
+ * The header action's summary: "2 peeks available", during downtime "No peeks
+ * in downtime" (its end is said beside it), else "Next peek at 9:40 PM", else the host's device-wide reason, else "No peeks available".
  */
 export function peekHeaderText(peek: Peek, now = new Date()): string {
   if (peek.availableCount > 0) return peeksAvailableText(peek.availableCount);
+  if (downtimeUntilText(peek, now)) return "No peeks in downtime";
   return (
     nextPeekText(peek, now) ?? peek.unavailableReason ?? "No peeks available"
   );
@@ -220,6 +221,9 @@ export function groupPeekState(
   if (g.peekAvailableAt && Date.parse(g.peekAvailableAt) > now.getTime()) {
     const next = `Next peek ${moment(g.peekAvailableAt, now, true)}`;
     const reason = g.peekEligible?.reason;
+    // No regular peek starts in downtime, so a time before its end is untrue.
+    if (reason && /^Peek downtime/.test(reason))
+      return { kind: "unavailable", text: reason };
     // The host's reason already says when; otherwise add it.
     return {
       kind: "waiting",

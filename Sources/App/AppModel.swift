@@ -625,10 +625,8 @@ final class AppModel: ObservableObject {
             // cheap first attempt.
             let shared = otherDeviceAllowanceGrants(for: ruleID, resetDays: days, now: now)
             let local = SharedConfiguration.allowanceBackoffHistory(for: ruleID)
-            let combined = TemporaryAllowanceBackoff.History(
-                startedAt: local?.startedAt ?? now,
-                grants: (local?.grants ?? 0) + shared
-            )
+            let combined = TemporaryAllowanceBackoff.combined(
+                local: local, otherDeviceGrants: shared, resetDays: days, at: now)
             return TemporaryAllowanceBackoff.wordCount(base: base,
                 history: combined, resetDays: days, at: now,
                 sessionWordCount: sessionWords)
@@ -740,7 +738,7 @@ final class AppModel: ObservableObject {
         // no caller can grant one for the price of a short one.
         if rule.lockdownPolicy.temporaryAllowanceResetDays != nil || rule.lockdownPolicy.temporaryAccessPassageWordCount != nil
             || duration.isLong,
-           verifiedWordCount != timeAllowancePassageWordCount(for: ruleID, duration: duration, now: now) {
+           (verifiedWordCount ?? 0) < timeAllowancePassageWordCount(for: ruleID, duration: duration, now: now) {
             errorMessage = "The required passage changed. Reopen temporary access and type the new passage."
             return false
         }

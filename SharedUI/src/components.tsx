@@ -103,6 +103,18 @@ export function CancelButton({
     </button>
   );
 }
+/** What had focus when each dialog opened. */
+const openers = new WeakMap<Element, Element>();
+/** Focus goes back there; when that was in a dialog closed since, to its opener. */
+function restoreFocus(dialog: HTMLDialogElement) {
+  let target = openers.get(dialog);
+  while (target && !target.isConnected) {
+    const closed = target.closest("dialog");
+    target = closed ? openers.get(closed) : undefined;
+  }
+  if (target instanceof HTMLElement && target !== document.body)
+    target.focus({ preventScroll: true });
+}
 export function Modal({
   title,
   children,
@@ -150,6 +162,7 @@ export function Modal({
   useEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
+    if (document.activeElement) openers.set(dialog, document.activeElement);
     dialog.showModal();
     // showModal() focuses the first control, which draws a focus ring on
     // "Close" and can leave a long editor scrolled part-way down on phones.
@@ -157,7 +170,10 @@ export function Modal({
     // every control and the title is announced through aria-labelledby.
     dialog.focus({ preventScroll: true });
     dialog.scrollTop = 0;
-    return () => dialog.close();
+    return () => {
+      dialog.close();
+      restoreFocus(dialog);
+    };
   }, []);
   return (
     <dialog

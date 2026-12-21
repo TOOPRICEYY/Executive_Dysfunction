@@ -152,7 +152,9 @@ export function ScheduleLanes({
             <div>
               {[0, 6, 12, 18].map((h) => (
                 <span key={h} style={{ left: `${(h / 24) * 100}%` }}>
-                  {String(h).padStart(2, "0")}
+                  {new Date(2001, 0, 1, h).toLocaleTimeString([], {
+                    hour: "numeric",
+                  })}
                 </span>
               ))}
             </div>

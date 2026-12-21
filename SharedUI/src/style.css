@@ -482,6 +482,10 @@
     justify-content: space-between;
     gap: 12px;
   }
+  .lockdown-session button {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
   .section-heading {
     margin: 24px 0 14px;
   }

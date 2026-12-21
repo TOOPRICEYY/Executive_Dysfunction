@@ -207,7 +207,7 @@ The passage is the one each group would need right now for that length of time, 
 | **How long** | The duration you chose, for all of them, after the one wait | Until the anchor ends, or the added group's own session maximum if that is sooner. Never longer. |
 | **Accounting** | Each group spends its own session, counts its own grant and backoff, and gets its own history entry, exactly as if opened alone | Same |
 
-Added groups are always judged against the anchor's own challenge, never against each other, so adding cannot be chained. Ending the anchor early ends what was added to it. A group held by a lockdown or a running Retreat, a Retreat's copy, or a group with temporary access off is never part of either. On iPhone each opened group needs a Screen Time monitor; if too few are free the request is refused before anything opens. The block screen and the browser block page keep the one-group flow. Details: [Docs/TemporaryAllowanceBackoff.md](Docs/TemporaryAllowanceBackoff.md#batch-access).
+Added groups are always judged against the anchor's own challenge, never against each other, so adding cannot be chained. A group can join once per passage typed for the anchor. Ending the anchor early ends what was added to it. A group held by a lockdown or a running Retreat, a Retreat's copy, or a group with temporary access off is never part of either. On iPhone each opened group needs a Screen Time monitor; if too few are free the request is refused before anything opens. The block screen and the browser block page keep the one-group flow. Details: [Docs/TemporaryAllowanceBackoff.md](Docs/TemporaryAllowanceBackoff.md#batch-access).
 
 ### Bonus peeks
 
