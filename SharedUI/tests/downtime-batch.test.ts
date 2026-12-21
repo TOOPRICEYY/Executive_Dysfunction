@@ -593,7 +593,9 @@ test("nothing new is offered without the capabilities", () => {
   assert.equal(downtimeUntilText({}), null);
   assert.ok(s.groups.every((g) => g.batchAddable === undefined));
 });
-test("preview: a batch request, then adding a weaker group that ends with its anchor", async () => {
+test("preview: a batch request, then adding a weaker group that ends with its anchor", async (t) => {
+  // Social blocks 9:00-17:00 on weekdays, so the clock has to be inside that.
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 11, 16, 14, 0) });
   const host = createPreviewAdapter();
   let s = await ok(host.send({ type: "snapshot" }));
   // Social starts open; end that so it blocks again, then make it weaker.
