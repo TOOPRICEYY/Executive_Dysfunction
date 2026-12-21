@@ -124,6 +124,21 @@ function definition(g: Group | undefined): string {
   } = g.temporaryPolicy;
   return JSON.stringify({ ...saved, temporaryPolicy: temporary });
 }
+/** When a host message about a peek, hall pass or added groups stops being true. */
+function messageEnds(action: Command | null, reply: Reply): string | undefined {
+  const s = reply.snapshot;
+  if (!s || !action) return undefined;
+  if (action.type === "usePeek" || action.type === "useBonusPeek")
+    return s.peek?.activePeeks?.find((p) => p.groupID === action.groupID)
+      ?.endsAt;
+  if (action.type === "useHallPass") return s.hallPass?.active?.endsAt;
+  if (action.type === "addToTemporaryAccess")
+    return s.groups
+      .filter((g) => action.groupIDs.includes(g.id))
+      .flatMap((g) => g.suspendedUntil ?? [])
+      .sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+  return undefined;
+}
 /** A retreat as saved, without its live state (see `definition`). */
 function retreatDefinition(r: Retreat | undefined): string {
   if (!r) return "";
@@ -144,7 +159,7 @@ export function App({ connection }: { connection: Adapter | null }) {
     snapshot,
     shown,
     supports,
-    request,
+    request: send,
     busy,
     error,
     setError,
@@ -154,6 +169,17 @@ export function App({ connection }: { connection: Adapter | null }) {
     setChallenge,
     challengeAction,
   } = host;
+  // "Access is open until 5:01 PM" goes away once it is no longer true.
+  const timedNotice = useRef<{ text: string; until: string } | null>(null);
+  const request = async (command: Command) => {
+    const action =
+      command.type === "submitChallenge" ? challengeAction.current : command;
+    const reply = await send(command);
+    const until = reply?.message ? messageEnds(action, reply) : undefined;
+    if (reply?.message && until)
+      timedNotice.current = { text: reply.message, until };
+    return reply;
+  };
   const [page, showPage] = useState<Page>("Status");
   // A notice belongs to the screen it appeared on; do not carry it to the next.
   const setPage = (next: Page) => {
@@ -362,8 +388,6 @@ export function App({ connection }: { connection: Adapter | null }) {
     if (dialogWasOpen.current && !dialogOpen) setError("");
     dialogWasOpen.current = dialogOpen;
   }, [dialogOpen]);
-  // "Access is open until 5:01 PM" goes away once it is no longer true.
-  const timedNotice = useRef<{ text: string; until: string } | null>(null);
   useEffect(() => {
     const timed = timedNotice.current;
     if (timed && notice === timed.text && Date.now() >= Date.parse(timed.until))
@@ -1006,7 +1030,10 @@ export function App({ connection }: { connection: Adapter | null }) {
           send={request}
           busy={busy}
           error={error}
-          onLater={() => setDeviceSetupLater(true)}
+          onLater={() => {
+            setError("");
+            setDeviceSetupLater(true);
+          }}
         />
       )}
       {history && snapshot && (

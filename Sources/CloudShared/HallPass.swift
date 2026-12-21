@@ -415,10 +415,12 @@ enum PeekDowntime {
             while run < minutesPerWeek, covered.contains(start + run) { run += 1 }
             let intoMinute = date.timeIntervalSince1970 - (date.timeIntervalSince1970 / 60).rounded(.down) * 60
             let length = TimeInterval(run) * 60 - intoMinute
-            // The run is in local minutes: a clock change inside it makes the
-            // real wait an hour shorter or longer.
-            let shift = reading.zone.secondsFromGMT(for: date.addingTimeInterval(length)) - reading.zone.secondsFromGMT(for: date)
-            return max(1, length - TimeInterval(shift))
+            // The run is in local minutes, so it only holds up to a clock
+            // change: go that far, and the next round reads the clock anew.
+            if let change = reading.zone.nextDaylightSavingTimeTransition(after: date), change < date.addingTimeInterval(length) {
+                return max(1, change.timeIntervalSince(date))
+            }
+            return max(1, length)
         }
         var ahead: TimeInterval = 0
         let limit = TimeInterval(minutesPerWeek) * 60
@@ -529,7 +531,8 @@ struct PeekDowntimeZones {
             // the one whose downtime is in force. Only zones telling the same
             // time as one already kept go, so at most one per UTC offset stays.
             var offsets = Set<Int>()
-            entries = entries.filter { offsets.insert($0.zone?.secondsFromGMT(for: now) ?? $0.secondsFromGMT).inserted }
+            // The most recently used of them, so its retention is not cut short.
+            entries = entries.sorted { $0.lastSeenAt > $1.lastSeenAt }.filter { offsets.insert($0.zone?.secondsFromGMT(for: now) ?? $0.secondsFromGMT).inserted }
         }
         if entries != before { storage.set(try? JSONEncoder().encode(entries), forKey: Self.key) }
         var zones = [zone]

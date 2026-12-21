@@ -112,8 +112,16 @@ function restoreFocus(dialog: HTMLDialogElement) {
     const closed = target.closest("dialog");
     target = closed ? openers.get(closed) : undefined;
   }
-  if (target instanceof HTMLElement && target !== document.body)
-    target.focus({ preventScroll: true });
+  if (target instanceof HTMLElement) {
+    if (target !== document.body) target.focus({ preventScroll: true });
+    return;
+  }
+  // The control is gone: start again at the page, not nowhere.
+  const main = document.getElementById("main");
+  if (main) {
+    main.tabIndex = -1;
+    main.focus({ preventScroll: true });
+  }
 }
 export function Modal({
   title,
@@ -186,6 +194,13 @@ export function Modal({
         // Escape on the question itself means "keep editing".
         if (confirming) setConfirming(false);
         else requestClose();
+      }}
+      // A browser closes a dialog on repeated Escape whatever onCancel says.
+      // It is still open to the app, so show it again with its text.
+      onClose={(e) => {
+        const dialog = e.currentTarget;
+        if (e.target === dialog && dialog.isConnected && !dialog.open)
+          dialog.showModal();
       }}
     >
       {/* Heading and the discard question stay in view while the body scrolls. */}

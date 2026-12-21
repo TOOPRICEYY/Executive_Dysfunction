@@ -78,6 +78,7 @@ enum RemoteWeakeningHold {
             kept.hallPassUntil = replacement?.hallPassUntil
             kept.peekStartedAt = replacement?.peekStartedAt
             kept.peekUntil = replacement?.peekUntil
+            kept.browserPausesVoidBefore = replacement?.browserPausesVoidBefore ?? old.browserPausesVoidBefore
             if let index {
                 rules[index] = kept
             } else {

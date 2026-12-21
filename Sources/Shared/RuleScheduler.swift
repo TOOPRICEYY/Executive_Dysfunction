@@ -391,7 +391,27 @@ struct RuleScheduler {
             && window.isActive(at: now)
     }
 
-    private func schedule(for window: TimeWindow) -> DeviceActivitySchedule {
+    /// Screen Time refuses an interval under 15 minutes. A shorter time block
+    /// keeps its start and is monitored for 15 minutes; the end warning, sent
+    /// this long before the monitored end, marks its real end. Nil when the
+    /// block is long enough by itself.
+    static func windowPadding(startMinutes: Int, endMinutes: Int) -> (end: DateComponents, warning: DateComponents)? {
+        let start = max(0, min(1_439, startMinutes))
+        var length = endMinutes - start
+        if length <= 0 { length += 1_440 }
+        // 23:45 to midnight is sent as 23:59:59, one second too short.
+        guard length < 15 || (length == 15 && endMinutes >= 1_440) else { return nil }
+        // At least a minute of warning; the end stays right either way.
+        let monitored = max(15, length + 1)
+        return (deviceActivityBoundary(minutes: (start + monitored) % 1_440, isEnd: false),
+                DateComponents(minute: monitored - length))
+    }
+
+    func schedule(for window: TimeWindow) -> DeviceActivitySchedule {
+        if let padded = Self.windowPadding(startMinutes: window.startMinutes, endMinutes: window.endMinutes) {
+            return DeviceActivitySchedule(intervalStart: Self.deviceActivityBoundary(minutes: window.startMinutes, isEnd: false),
+                                          intervalEnd: padded.end, repeats: true, warningTime: padded.warning)
+        }
         let start = Self.deviceActivityBoundary(
             minutes: window.startMinutes,
             isEnd: false
@@ -424,8 +444,21 @@ struct RuleScheduler {
     /// The allowance monitor runs from the grant's opening to its end, so
     /// Screen Time itself lifts the shield at the opening (intervalDidStart)
     /// and restores it at the end (intervalDidEnd) without the app.
-    private func allowanceSchedule(for allowance: RuleTimeAllowance, now: Date) -> DeviceActivitySchedule {
+    ///
+    /// Access shorter than Screen Time's 15-minute minimum: once open, the
+    /// start reaches back (see `allowanceInterval`). Still waiting, the start
+    /// must stay at the opening, so the monitored end moves later and the end
+    /// warning, at the real end, restores the shield.
+    func allowanceSchedule(for allowance: RuleTimeAllowance, now: Date) -> DeviceActivitySchedule {
         let interval = Self.allowanceInterval(for: allowance, now: now)
+        let short = Self.minimumMonitorInterval - interval.duration
+        if short > 0 {
+            // Whole seconds, rounded up: the warning is never after the end.
+            let extra = max(1, Int(short.rounded(.up)))
+            return DeviceActivitySchedule(intervalStart: Self.absoluteComponents(interval.start),
+                                          intervalEnd: Self.absoluteComponents(interval.end.addingTimeInterval(TimeInterval(extra))),
+                                          repeats: false, warningTime: DateComponents(minute: extra / 60, second: extra % 60))
+        }
         return DeviceActivitySchedule(intervalStart: Self.absoluteComponents(interval.start),
                                       intervalEnd: Self.absoluteComponents(interval.end), repeats: false)
     }
@@ -474,11 +507,16 @@ struct RuleScheduler {
                 rule.usageLimitEnabled && pass.restoreUsageRuleIDs.contains(rule.id))
     }
 
-    /// Never starts before the grant opens. `opensAt` is already a whole
-    /// second, so second-precision components cannot move it earlier.
+    /// Access still waiting never starts before the grant opens. `opensAt` is
+    /// already a whole second, so second-precision components cannot move it
+    /// earlier. Open access reaches back to Screen Time's 15-minute minimum:
+    /// it is already open, so the earlier start changes nothing.
     static func allowanceInterval(for allowance: RuleTimeAllowance, now: Date) -> DateInterval {
-        let start = max(now, allowance.opensAt ?? now)
-        return DateInterval(start: start, end: max(start, allowance.expiresAt))
+        if let opensAt = allowance.opensAt, opensAt > now {
+            return DateInterval(start: opensAt, end: max(opensAt, allowance.expiresAt))
+        }
+        let end = max(now, allowance.expiresAt)
+        return DateInterval(start: min(now, end.addingTimeInterval(-minimumMonitorInterval)), end: end)
     }
 
     private func startUsageMonitor(for rules: [BlockingRule]) throws {

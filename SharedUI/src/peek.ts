@@ -203,6 +203,8 @@ export function groupPeekState(
   g: Group,
   activePeeks: ActivePeek[] = [],
   now = new Date(),
+  /** `downtimeUntilText`: said instead of the host's own downtime reason. */
+  downtime: string | null = null,
 ):
   | { kind: "available"; text: string }
   | { kind: "running" | "waiting" | "unavailable"; text: string } {
@@ -223,7 +225,7 @@ export function groupPeekState(
     const reason = g.peekEligible?.reason;
     // No regular peek starts in downtime, so a time before its end is untrue.
     if (reason && /^Peek downtime/.test(reason))
-      return { kind: "unavailable", text: reason };
+      return { kind: "unavailable", text: downtime ?? reason };
     // The host's reason already says when; otherwise add it.
     return {
       kind: "waiting",

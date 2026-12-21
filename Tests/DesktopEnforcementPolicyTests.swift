@@ -152,6 +152,54 @@ final class DesktopEnforcementPolicyTests: XCTestCase {
         ).isEmpty)
     }
 
+    func testResumeBlockingEndsABlockPagePauseButNotALaterOne() throws {
+        var policy = makePolicy(mode: .blockList, domains: ["one.example"])
+        policy.rules[0].lockdown.allowsTimeExtensions = true
+        let id = policy.rules[0].id
+        func pause(_ offset: TimeInterval) -> BlockPageTemporaryPause {
+            BlockPageTemporaryPause(ruleID: id, policyRevision: policy.revision,
+                policyFingerprint: policy.temporaryPauseFingerprint(for: id), grantedAt: activeDate.addingTimeInterval(offset),
+                expiresAt: activeDate.addingTimeInterval(offset + 600), durationSeconds: 600, requestID: UUID())
+        }
+        let first = pause(0), later = pause(120), at = activeDate.addingTimeInterval(130)
+        let ledger = InMemoryKeyValueLedger()
+        MacTemporaryPauseStore.voidBrowserPauses(ruleID: id, at: activeDate.addingTimeInterval(60), defaults: ledger)
+        policy.rules[0].browserPausesVoidBefore = MacTemporaryPauseStore.browserPausesVoidBefore(at: at, defaults: ledger)[id]
+        let read = try JSONDecoder().decode(DesktopEnforcementPolicy.self, from: JSONEncoder().encode(policy))
+        XCTAssertTrue(read.validatedTemporaryPauseExpirations(from: [first], at: at).isEmpty)
+        XCTAssertNotNil(read.validatedTemporaryPauseExpirations(from: [later], at: at)[id])
+        XCTAssertTrue(MacTemporaryPauseStore.browserPausesVoidBefore(at: activeDate.addingTimeInterval(90_000), defaults: ledger).isEmpty)
+    }
+
+    func testABlockedApplicationIncludesItsHelpersButNotOtherProducts() {
+        var policy = makePolicy(mode: .blockList, domains: [])
+        policy.rules[0].macApplicationIdentifiers = ["com.google.chrome"]
+        let rule = policy.rules[0]
+        for id in ["com.google.Chrome", "com.google.Chrome.helper", "com.google.Chrome.helper.renderer"] {
+            XCTAssertTrue(rule.blocksApplication(id), id)
+        }
+        for id in ["com.google.Chrome.canary", "com.google.Chrome.helperx", "com.google"] {
+            XCTAssertFalse(rule.blocksApplication(id), id)
+        }
+        XCTAssertFalse(rule.matchesApplication("com.google.Chrome.helper"), "An allow list is not widened")
+    }
+
+    func testTurningOffACategoryLoosensTheGroup() {
+        var old = CloudRulePreference(name: "Social")
+        old.domains = [.init(domain: "a.example", category: "other", source: "user"), .init(domain: "b.example", category: "social", source: "user")]
+        old.websiteCategories = ["other", "social"]
+        var new = old
+        new.websiteCategories = ["social"]
+        XCTAssertFalse(DesktopPolicyRestrictionEvaluator.keepsCategorizedDomains(old: old, new: new))
+        XCTAssertTrue(DesktopPolicyRestrictionEvaluator.keepsCategorizedDomains(old: new, new: old))
+        new = old
+        new.domains[0].category = "news"
+        XCTAssertFalse(DesktopPolicyRestrictionEvaluator.keepsCategorizedDomains(old: old, new: new))
+        old.enforcementMode = "fortressAllowList"; new = old; new.websiteCategories = []
+        XCTAssertTrue(DesktopPolicyRestrictionEvaluator.keepsCategorizedDomains(old: old, new: new))
+        XCTAssertFalse(DesktopPolicyRestrictionEvaluator.keepsCategorizedDomains(old: new, new: old))
+    }
+
     func testBackoffPolicyRequiresNativePassageAndProtectsResetChanges() throws {
         var cloud = CloudRulePreference(name: "Backoff")
         cloud.isEnabled = true

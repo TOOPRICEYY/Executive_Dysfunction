@@ -1231,6 +1231,11 @@ final class PeekDowntimeTests: XCTestCase {
         let before = calendar.date(from: DateComponents(year: 2027, month: 3, day: 13, hour: 23))!
         XCTAssertEqual(PeekDowntime.activeUntil(night, readings: [.init(date: before, zone: newYork)], reference: before),
                        calendar.date(from: DateComponents(year: 2027, month: 3, day: 14, hour: 7)))
+        for end in [120, 150, 180] { // 2:00 and 2:30 do not exist that night
+            XCTAssertEqual(PeekDowntime.activeUntil([PeekDowntimeWindow(days: [7], start: 22 * 60, end: end)],
+                                                    readings: [.init(date: before, zone: newYork)], reference: before),
+                           calendar.date(from: DateComponents(year: 2027, month: 3, day: 14, hour: 3)), "\(end)")
+        }
         let autumn = calendar.date(from: DateComponents(year: 2027, month: 11, day: 6, hour: 23))!
         XCTAssertEqual(PeekDowntime.activeUntil(night, readings: [.init(date: autumn, zone: newYork)], reference: autumn),
                        calendar.date(from: DateComponents(year: 2027, month: 11, day: 7, hour: 7)))

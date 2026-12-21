@@ -18,6 +18,7 @@ extension DesktopEnforcementPolicy {
                   let rule = rules.first(where: { $0.id == pause.ruleID }),
                   rule.lockdown.allowsTimeExtensions,
                   !rule.lockdown.needsNativeTemporaryAccess,
+                  rule.browserPausesVoidBefore.map({ pause.grantedAt > $0 }) ?? true,
                   pause.policyFingerprint == temporaryPauseFingerprint(for: rule.id)
             else { continue }
 

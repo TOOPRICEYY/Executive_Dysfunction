@@ -150,6 +150,7 @@ final class DesktopPolicyDeterminismTests: XCTestCase {
         rule.pausedUntil = now; rule.pauseSessionStartedAt = now; rule.pauseAuthorizationID = "a"
         rule.activeFrom = now; rule.activeUntil = now; rule.pendingPauseOpensAt = now; rule.pendingPauseUntil = now
         rule.hallPassStartedAt = now; rule.hallPassUntil = now; rule.peekStartedAt = now; rule.peekUntil = now
+        rule.browserPausesVoidBefore = now
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(rule)) as? [String: Any])

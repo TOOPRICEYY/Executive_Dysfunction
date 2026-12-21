@@ -435,6 +435,16 @@ final class MacAppModel: ObservableObject {
                     return false
                 }
             }
+            if authorization == nil, let locked = lastPublishedPolicy?.rules.first(where: { $0.id == group.id }),
+               locked.isEnabled, locked.lockdown.severity != "none",
+               let old = previous.rules.first(where: { $0.id == group.id }),
+               let new = document.rules.first(where: { $0.id == group.id }),
+               !DesktopPolicyRestrictionEvaluator.keepsCategorizedDomains(old: old, new: new) {
+                if case .unlocked = ruleEditPhase(group.id) {} else {
+                    errorMessage = "Turning off a website category unblocks its sites on iPhone. Unlock this Blocking Group for changes first."
+                    return false
+                }
+            }
             try store.save(document)
             let previousSelection = deviceRules
             // Stage local inclusion for policy compilation, persisting it only
@@ -1588,7 +1598,14 @@ final class MacAppModel: ObservableObject {
 
     @discardableResult
     func cancelTemporaryPause(for ruleID: UUID) -> Bool {
-        guard MacTemporaryPauseStore.cancel(ruleID: ruleID, defaults: MacLockLedger.shared) else { return false }
+        let now = Date()
+        // A pause typed on the block page may be open instead of, or under,
+        // the app's own; both end.
+        let browserPaused = (FilterStatusStore.readResult().status?.browserBypassEvents ?? [])
+            .contains { $0.groupID == ruleID && $0.expiresAt > now }
+        let hadPause = MacTemporaryPauseStore.cancel(ruleID: ruleID, defaults: MacLockLedger.shared)
+        guard hadPause || browserPaused else { return false }
+        if browserPaused { MacTemporaryPauseStore.voidBrowserPauses(ruleID: ruleID, at: now, defaults: MacLockLedger.shared) }
         DesktopDiagnosticTrace.record(component: "policy", event: "temporary_pause_cancelled")
         // The minutes stop counting against the other devices; the grant that
         // bought them still cost a passage and keeps counting.
@@ -2181,7 +2198,8 @@ final class MacAppModel: ObservableObject {
                 baseline: baseline,
                 retreats: retreats
             ).scheduledRetreatRules(),
-            baselineIDs: Set(baseline.blockingGroups.map(\.id))
+            baselineIDs: Set(baseline.blockingGroups.map(\.id)),
+            browserPausesVoidBefore: MacTemporaryPauseStore.browserPausesVoidBefore(at: now, defaults: MacLockLedger.shared)
         ), now: now)
         publishedLocalPassIDs = Set(passes.map(\.id))
         // A weakening that did not pass this Mac's lock (synced from another

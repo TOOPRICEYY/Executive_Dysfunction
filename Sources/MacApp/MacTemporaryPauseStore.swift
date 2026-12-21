@@ -281,6 +281,22 @@ enum MacTemporaryPauseStore {
         return .success(granted)
     }
 
+    /// "Resume blocking" for block-page pauses. The helper owns those records
+    /// and the app cannot delete them, so the policy says which are void.
+    static let browserVoidKey = "desktop-enforcement.browser-pauses-void-before.v1"
+
+    static func voidBrowserPauses(ruleID: UUID, at now: Date, defaults: any KeyValueLedger) {
+        var stored = browserPausesVoidBefore(at: now, defaults: defaults)
+        stored[ruleID] = now
+        defaults.set(try? JSONEncoder().encode(stored), forKey: browserVoidKey)
+    }
+
+    /// Entries older than a day are dropped: no block-page pause lasts that long.
+    static func browserPausesVoidBefore(at now: Date, defaults: any KeyValueLedger) -> [UUID: Date] {
+        let stored = defaults.data(forKey: browserVoidKey).flatMap { try? JSONDecoder().decode([UUID: Date].self, from: $0) } ?? [:]
+        return stored.filter { now < $0.value.addingTimeInterval(86_400) }
+    }
+
     @discardableResult
     static func cancel(ruleID: UUID, defaults: any KeyValueLedger) -> Bool {
         var stored = load(defaults: defaults)

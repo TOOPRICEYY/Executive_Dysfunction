@@ -225,7 +225,7 @@ enum NetworkHostnameInspector {
               let hostname = pieces.first,
               !hostname.isEmpty,
               hostname.allSatisfy({ character in
-                  character == "." || character == "-" || character.isLetter || character.isNumber
+                  character == "." || character == "-" || character == "_" || character.isLetter || character.isNumber
               }) else { return nil }
         if pieces.count == 2 {
             guard !pieces[1].isEmpty, pieces[1].allSatisfy(\.isNumber) else { return nil }

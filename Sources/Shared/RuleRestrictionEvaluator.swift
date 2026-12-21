@@ -43,7 +43,7 @@ enum RuleRestrictionEvaluator {
             old: existing.lockdownPolicy.configuration(appDefault: appDefaultLockdown),
             new: proposed.lockdownPolicy.configuration(appDefault: appDefaultLockdown)
         ))
-        relations.append(timeExtensionRelation(old: existing.lockdownPolicy, new: proposed.lockdownPolicy))
+        relations.append(timeExtensionRelation(old: existing.lockdownPolicy, new: proposed.lockdownPolicy, appDefault: appDefaultLockdown))
         // Hall passes are a separate escape path: allowing them again on a
         // group that had them off needs the group's unlock.
         relations.append(hallPassRelation(old: existing.lockdownPolicy, new: proposed.lockdownPolicy))
@@ -126,8 +126,9 @@ enum RuleRestrictionEvaluator {
             reasons.append("The wait before temporary access opens would shorten from \(existing.lockdownPolicy.effectiveTemporaryAccessWaitMinutes) to \(proposed.lockdownPolicy.effectiveTemporaryAccessWaitMinutes) minutes.")
         }
         if existing.lockdownPolicy.allowsTimeExtensions, proposed.lockdownPolicy.allowsTimeExtensions,
-           proposed.lockdownPolicy.effectiveTemporaryAccessPassageWordCount < existing.lockdownPolicy.effectiveTemporaryAccessPassageWordCount {
-            reasons.append("The temporary-access passage would become shorter.")
+           temporaryAccessWords(proposed.lockdownPolicy, appDefault: appDefaultLockdown)
+            < temporaryAccessWords(existing.lockdownPolicy, appDefault: appDefaultLockdown) {
+            reasons.append("The temporary-access passage would become shorter: \(temporaryAccessWords(existing.lockdownPolicy, appDefault: appDefaultLockdown)) to \(temporaryAccessWords(proposed.lockdownPolicy, appDefault: appDefaultLockdown)) words.")
         }
         if reasons.isEmpty, existing != proposed {
             if existing.windows != proposed.windows {
@@ -432,9 +433,17 @@ enum RuleRestrictionEvaluator {
         return combine(relations)
     }
 
+    /// The words a request is really asked for (`AppModel.timeAllowancePassageWordCount`).
+    /// A group without its own length uses its lock's, which for "App default"
+    /// is the app-wide one, not the group's dormant number.
+    static func temporaryAccessWords(_ policy: RuleLockdownPolicy, appDefault: LockdownConfiguration) -> Int {
+        min(300, max(20, policy.temporaryAccessPassageWordCount ?? policy.configuration(appDefault: appDefault).passageWordCount))
+    }
+
     private static func timeExtensionRelation(
         old: RuleLockdownPolicy,
-        new: RuleLockdownPolicy
+        new: RuleLockdownPolicy,
+        appDefault: LockdownConfiguration
     ) -> ComponentRelation {
         if old.allowsTimeExtensions != new.allowsTimeExtensions {
             // Removing an escape path is stricter; adding one needs an unlock.
@@ -450,7 +459,7 @@ enum RuleRestrictionEvaluator {
         return combine([
             // Minutes, not the rounded hours: 10 and 59 minutes are both "1 hour".
             lowerIsStricter(old: old.effectiveMaximumTemporaryAccessMinutes, new: new.effectiveMaximumTemporaryAccessMinutes),
-            higherIsStricter(old: old.effectiveTemporaryAccessPassageWordCount, new: new.effectiveTemporaryAccessPassageWordCount),
+            higherIsStricter(old: temporaryAccessWords(old, appDefault: appDefault), new: temporaryAccessWords(new, appDefault: appDefault)),
             higherIsStricter(old: old.temporaryAllowanceResetDays ?? 0, new: new.temporaryAllowanceResetDays ?? 0),
             // A longer cooling-off period is stricter; shortening it weakens.
             higherIsStricter(old: old.effectiveTemporaryAccessWaitMinutes, new: new.effectiveTemporaryAccessWaitMinutes)

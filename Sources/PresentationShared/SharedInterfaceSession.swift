@@ -1088,6 +1088,11 @@ final class SharedInterfaceSession: ObservableObject {
             picker.allowsMultipleSelection = true; picker.allowedContentTypes = [.applicationBundle]
             guard await picker.begin() == .OK else { return ["message": "Selection cancelled."] }
             let identifiers = try picker.urls.map { url -> String in
+                // The filter never cuts off macOS's own processes, so choosing
+                // one (Safari, for example) would block nothing.
+                if url.resolvingSymlinksInPath().path.hasPrefix("/System/") {
+                    throw SharedInterfaceError("\(url.deletingPathExtension().lastPathComponent) is part of macOS and cannot be blocked as an application. Block its websites instead.")
+                }
                 guard let id = Bundle(url: url)?.bundleIdentifier else { throw SharedInterfaceError("That application has no bundle identifier.") }; return id
             }
             return ["applications": Array(Set(identifiers)).sorted()]
@@ -1443,8 +1448,18 @@ final class SharedInterfaceSession: ObservableObject {
     /// has started and not ended. When they disagree (offline after the device
     /// was off, or the clock was changed) it would be spent without opening.
     private func requireSettledClock(_ now: Date) throws {
-        guard abs(now.timeIntervalSince(CloudTrustedTime.now())) > TrustedClock.tolerance else { return }
-        throw SharedInterfaceError("Holdfast is still checking this \(Self.deviceName)'s clock, so nothing was used. Connect to the internet and try again in a few minutes.")
+        // Not `CloudTrustedTime`, which is the earlier of the two clocks and
+        // so hides a wall clock that is behind.
+        guard let trusted = ClockTamperGuard.shared.alternateDate(for: now),
+              abs(now.timeIntervalSince(trusted)) > TrustedClock.tolerance else { return }
+        let start = "This \(Self.deviceName)'s clock does not match the time Holdfast kept, so nothing was used. "
+        // Network time is only asked for after a restart with the clock ahead.
+        if ClockTamperGuard.shared.isAwaitingNetworkConfirmation {
+            throw SharedInterfaceError(start + "Connect to the internet and try again in a few minutes.")
+        }
+        throw SharedInterfaceError(start + (trusted > now
+            ? "Set the date and time automatically; passes and peeks work again once the clock reaches \(Self.shortTime(trusted))."
+            : "Set the date and time automatically, then restart this \(Self.deviceName) while it is online."))
     }
     private func verdictObject(_ verdict: HallPassEligibility.Verdict) -> [String: Any] {
         var value: [String: Any] = ["ok": verdict.ok]
@@ -1499,6 +1514,14 @@ final class SharedInterfaceSession: ObservableObject {
         return model.isAuthorized
         #endif
     }
+    /// A daily limit reached on this device blocks the group outside its hours too.
+    private func usageShieldUp(_ id: UUID) -> Bool {
+        #if os(macOS)
+        return false
+        #else
+        return model.rules.contains { $0.id == id && $0.usageLimitEnabled } && EnforcementEngine.usageShieldIsConfigured(ruleID: id)
+        #endif
+    }
     typealias LocalPassVerdicts = [UUID: (name: String, hallPass: HallPassEligibility.Verdict,
                                           peek: HallPassEligibility.Verdict, peekAvailableAt: Date?,
                                           bonus: HallPassEligibility.Verdict, peekMinutes: Int)]
@@ -1531,7 +1554,7 @@ final class SharedInterfaceSession: ObservableObject {
                     otherwise = .init(ok: false, reason: "Already paused by the hall pass.")
                 } else if let running {
                     otherwise = .init(ok: false, reason: isOpening(running) ? "Opening now." : "A \(running.bonus ? "bonus peek" : "peek") is running until \(Self.shortTime(running.boundedEnd)).")
-                } else if !enforcementOn || !groupState(group, now: now).isBlocking {
+                } else if !enforcementOn || !groupState(group, now: now, usageShieldActive: usageShieldUp(group.id)).isBlocking {
                     otherwise = .init(ok: false, reason: "Not blocking right now.")
                 } else if let storageProblem {
                     otherwise = .init(ok: false, reason: storageProblem)
@@ -1985,8 +2008,9 @@ final class SharedInterfaceSession: ObservableObject {
             let current: BatchPlan
             do { current = try batchPlan(ids, duration: duration, now: Date()) }
             catch let error as SharedInterfaceError { throw SharedInterfaceError(error.message, endsChallenge: true) }
-            // The passage typed must still be the strongest requirement.
-            guard current.combined == combined else {
+            // The passage typed must still cover the strongest requirement;
+            // less may be needed now that a session ended meanwhile.
+            guard current.combined.words <= combined.words, current.combined.waitMinutes == combined.waitMinutes else {
                 throw SharedInterfaceError("The required passage or wait changed. Request a new passage.", endsChallenge: true)
             }
             var opened: [String] = [], failed: [String] = []
@@ -1998,8 +2022,8 @@ final class SharedInterfaceSession: ObservableObject {
                     opened.append(member.name)
                     // Only the strongest group becomes the anchor, judged by
                     // its own requirement.
-                    if member.id == combined.anchorID {
-                        recordAnchor(member.id, requirement: combined.anchorRequirement, previousEndsAt: previousEnd)
+                    if member.id == current.combined.anchorID {
+                        recordAnchor(member.id, requirement: current.combined.anchorRequirement, previousEndsAt: previousEnd)
                     }
                 } else {
                     failed.append("\(member.name): \(model.errorMessage ?? "could not be opened.")")

@@ -73,6 +73,24 @@ final class DeviceActivityMonitorExtension: DeviceActivityMonitor {
         }
     }
 
+    /// Only sent for intervals padded to Screen Time's 15-minute minimum
+    /// (`RuleScheduler.windowPadding`, `allowanceSchedule`): the real end.
+    override func intervalWillEndWarning(for activity: DeviceActivityName) {
+        super.intervalWillEndWarning(for: activity)
+        guard let descriptor = MonitorDescriptor.parse(activity) else { return }
+        switch descriptor {
+        case let .allowance(ruleID):
+            endAllowance(ruleID: ruleID)
+        case let .window(ruleID, windowID):
+            // An early callback must not lift a block still running; the
+            // interval's own end then clears it.
+            if let window = enabledRule(id: ruleID)?.windows.first(where: { $0.id == windowID }),
+               window.isActive(at: Date()) { return }
+            EnforcementEngine.clear(storeNamed: descriptor.storeName)
+        default: break
+        }
+    }
+
     override func eventDidReachThreshold(
         _ event: DeviceActivityEvent.Name,
         activity: DeviceActivityName
@@ -86,6 +104,8 @@ final class DeviceActivityMonitorExtension: DeviceActivityMonitor {
         else { return }
         if SharedConfiguration.isLocallyPaused(rule) {
             SharedConfiguration.markLocalPassUsageRestore(ruleID: ruleID)
+            // Temporary access open under the pass may outlast it.
+            SharedConfiguration.markUsageShieldForRestore(ruleID: ruleID)
             EnforcementEngine.clear(storeNamed: MonitorDescriptor.usage(ruleID: ruleID).storeName)
             return
         }

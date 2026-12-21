@@ -101,7 +101,7 @@ struct DesktopEnforcementPolicy: Codable, Equatable {
         return activeRules(at: date).contains { rule in
             let matchesIdentifier = rule.matchesApplication(identifier)
             switch rule.enforcementMode {
-            case .blockList: return matchesIdentifier
+            case .blockList: return rule.blocksApplication(identifier)
             case .fortressAllowList: return !matchesIdentifier
             }
         }
@@ -227,6 +227,7 @@ struct DesktopEnforcementPolicy: Codable, Equatable {
             rule.hallPassUntil = nil
             rule.peekStartedAt = nil
             rule.peekUntil = nil
+            rule.browserPausesVoidBefore = nil // Compared with the grant instead.
             // An unencodable rule falls back to the revision (fails closed).
             value.append(Self.canonicalJSON(rule) ?? Data(":\(revision)".utf8))
         }
@@ -341,6 +342,9 @@ struct DesktopEnforcementRule: Codable, Equatable, Identifiable {
     /// length as `peekUntil`; the cap here holds whatever it says.
     var peekStartedAt: Date? = nil
     var peekUntil: Date? = nil
+    /// "Resume blocking" ended this rule's block-page pause at this instant:
+    /// a helper record granted at or before it no longer opens the rule.
+    var browserPausesVoidBefore: Date? = nil
 
     /// The instant the hall pass on this rule stops, or nil when it carries
     /// none it may honour.
@@ -387,6 +391,18 @@ struct DesktopEnforcementRule: Codable, Equatable, Identifiable {
             guard entry.hasSuffix(".*") else { return false }
             let prefix = String(entry.dropLast(1))
             return prefix.count > 1 && identifier.hasPrefix(prefix)
+        }
+    }
+
+    /// Whether a block list stops this process: the chosen application, or its
+    /// own helper processes. Chrome and Electron apps do their networking in
+    /// `<identifier>.helper`. Not a bare prefix, which would also catch other
+    /// products (Chrome Canary). Never used to widen an allow list.
+    func blocksApplication(_ identifier: String) -> Bool {
+        if matchesApplication(identifier) { return true }
+        let identifier = identifier.lowercased()
+        return macApplicationIdentifiers.contains { entry in
+            !entry.isEmpty && (identifier == entry + ".helper" || identifier.hasPrefix(entry + ".helper."))
         }
     }
 
@@ -440,6 +456,7 @@ extension DesktopEnforcementRule {
         try values.encodeIfPresent(hallPassUntil, forKey: .hallPassUntil)
         try values.encodeIfPresent(peekStartedAt, forKey: .peekStartedAt)
         try values.encodeIfPresent(peekUntil, forKey: .peekUntil)
+        try values.encodeIfPresent(browserPausesVoidBefore, forKey: .browserPausesVoidBefore)
     }
 }
 
@@ -717,6 +734,17 @@ enum DesktopPolicyRestrictionEvaluator {
             }
         }
         return true
+    }
+
+    /// Website categories are not part of the Mac's policy (it blocks every
+    /// listed site), but iPhone blocks a site only while its category is on.
+    /// Turning one off on the Mac would loosen the group there.
+    static func keepsCategorizedDomains(old: CloudRulePreference, new: CloudRulePreference) -> Bool {
+        func inForce(_ rule: CloudRulePreference) -> Set<String> {
+            Set(rule.domains.filter { rule.websiteCategories.contains($0.category) }.map { $0.domain.lowercased() })
+        }
+        return old.enforcementMode == DesktopEnforcementRule.Mode.fortressAllowList.rawValue
+            ? inForce(new).isSubset(of: inForce(old)) : inForce(new).isSuperset(of: inForce(old))
     }
 
     static func isSameOrStricter(old: DesktopEnforcementRule, new: DesktopEnforcementRule) -> Bool {

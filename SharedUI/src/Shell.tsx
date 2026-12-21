@@ -157,6 +157,8 @@ export function TopBar({
               className="menu-list"
               role="menu"
               aria-label="Add"
+              // A dialog an item opens hands focus back to "+": the item is gone.
+              onClickCapture={() => toggle.current?.focus()}
               onClick={() => setOpen(false)}
               onKeyDown={arrows}
             >

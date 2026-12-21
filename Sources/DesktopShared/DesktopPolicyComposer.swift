@@ -22,6 +22,8 @@ enum DesktopPolicyComposer {
         var scheduledRetreats: [CloudPreferencesDocument.ScheduledRetreatRule] = []
         /// Baseline groups never take a Retreat's planned interval.
         var baselineIDs: Set<UUID> = []
+        /// When "Resume blocking" last ended a rule's block-page pause.
+        var browserPausesVoidBefore: [UUID: Date] = [:]
     }
 
     /// The normalized rules, Retreat intervals applied.
@@ -34,6 +36,9 @@ enum DesktopPolicyComposer {
             localPasses: inputs.localPasses,
             now: now
         )
+        for index in profile.rules.indices {
+            profile.rules[index].browserPausesVoidBefore = inputs.browserPausesVoidBefore[profile.rules[index].id]
+        }
         // Give Retreat groups their planned interval, and include Retreats that
         // start soon, so the filter starts and ends them on time by itself.
         guard !inputs.scheduledRetreats.isEmpty else { return profile }

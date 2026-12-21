@@ -369,7 +369,7 @@ enum WebFilterFlowDecider {
         }
         return policy.activeRules(at: date).contains { rule in
             rule.enforcementMode == .blockList
-                && rule.matchesApplication(identifier)
+                && rule.blocksApplication(identifier)
         }
     }
 

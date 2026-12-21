@@ -768,7 +768,7 @@ final class AppModel: ObservableObject {
             return false
         }
         if existing == nil,
-           RuleScheduler.requiredActivityCount(for: rules) + 1 > RuleScheduler.maximumConcurrentActivities {
+           RuleScheduler.requiredActivityCount(for: deviceEnforcedRules) + 1 > RuleScheduler.maximumConcurrentActivities {
             errorMessage = "No Screen Time monitor slot is available for a temporary pause. Remove or combine a time block first."
             return false
         }
@@ -779,7 +779,7 @@ final class AppModel: ObservableObject {
             totalMinutesGranted: minutesGranted + duration.minutes,
             grantCount: (existing?.grantCount ?? 0) + 1,
             restoreUsageShield: (existing?.restoreUsageShield ?? false)
-                || EnforcementEngine.usageShieldIsConfigured(ruleID: ruleID),
+                || usageShieldIsUpOrHeldOff(ruleID, at: now),
             opensAt: opensAt > now ? opensAt : existing?.opensAt
         )
         var storedAllowances = SharedConfiguration.loadRuleTimeAllowances()
@@ -798,6 +798,13 @@ final class AppModel: ObservableObject {
             reflection: reflection, opensAt: opensAt > now ? opensAt : nil)],
             defaults: SharedConfiguration.bypassHistoryDefaults, at: now)
         return true
+    }
+
+    /// Whether the daily limit was reached: its shield is up, or a running
+    /// hall pass or peek is holding it off.
+    private func usageShieldIsUpOrHeldOff(_ ruleID: UUID, at now: Date) -> Bool {
+        EnforcementEngine.usageShieldIsConfigured(ruleID: ruleID)
+            || SharedConfiguration.runningLocalPasses(at: now).contains { $0.restoreUsageRuleIDs.contains(ruleID) }
     }
 
     func availableTemporaryAccessDurations(
@@ -849,7 +856,7 @@ final class AppModel: ObservableObject {
     /// Each newly opened group needs a Screen Time monitor to close it
     /// again. Why `count` more cannot be opened now, or nil when they can.
     func temporaryAccessMonitorRefusal(adding count: Int) -> String? {
-        TemporaryAccessBatch.monitorRefusal(required: RuleScheduler.requiredActivityCount(for: rules),
+        TemporaryAccessBatch.monitorRefusal(required: RuleScheduler.requiredActivityCount(for: deviceEnforcedRules),
                                             adding: count, maximum: RuleScheduler.maximumConcurrentActivities)
     }
 
@@ -890,7 +897,7 @@ final class AppModel: ObservableObject {
             expiresAt: min(until, now.addingTimeInterval(TimeInterval(minutes) * 60)),
             totalMinutesGranted: sharedMinutes + minutes,
             grantCount: 1,
-            restoreUsageShield: EnforcementEngine.usageShieldIsConfigured(ruleID: ruleID)
+            restoreUsageShield: usageShieldIsUpOrHeldOff(ruleID, at: now)
         )
         var storedAllowances = SharedConfiguration.loadRuleTimeAllowances()
         storedAllowances[ruleID] = allowance

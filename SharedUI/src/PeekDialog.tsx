@@ -191,7 +191,7 @@ export function PeekDialog({
         ) : (
           <ul className="peek-chooser" aria-label="Blocking Groups">
             {groups.map((g) => {
-              const state = groupPeekState(g, running, now);
+              const state = groupPeekState(g, running, now, downtime);
               const bonus =
                 onBonus &&
                 g.bonusPeek?.ok &&

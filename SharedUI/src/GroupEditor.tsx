@@ -670,6 +670,7 @@ export function GroupEditor({
     current.enabled &&
     current.temporaryPolicy.allowed &&
     !current.hallPassUntil &&
+    !current.peekUntil &&
     (!offer || extend);
   const access = (
     <>

@@ -187,6 +187,24 @@ final class RuleRestrictionTests: XCTestCase {
         XCTAssertEqual(compare(proposed, existing), .strictlyMoreRestrictive)
     }
 
+    func testAppDefaultGroupsPassageIsComparedWithTheAppDefault() {
+        var appDefault = LockdownConfiguration()
+        appDefault.passageWordCount = 200
+        var policy = RuleLockdownPolicy()
+        policy.severity = .appDefault
+        policy.allowsTimeExtensions = true
+        XCTAssertEqual(RuleRestrictionEvaluator.temporaryAccessWords(policy, appDefault: appDefault), 200)
+        var existing = BlockingRule(); existing.lockdownPolicy = policy
+        var proposed = existing
+        proposed.lockdownPolicy.temporaryAccessPassageWordCount = 41
+        let change = RuleRestrictionEvaluator.compare(existing: existing, proposed: proposed, appDefaultLockdown: appDefault)
+        XCTAssertNotEqual(change, .strictlyMoreRestrictive)
+        XCTAssertNotEqual(change, .equivalent)
+        proposed.lockdownPolicy.temporaryAccessPassageWordCount = 201
+        XCTAssertEqual(RuleRestrictionEvaluator.compare(existing: existing, proposed: proposed, appDefaultLockdown: appDefault),
+                       .strictlyMoreRestrictive)
+    }
+
     func testRenameOnlyIsEquivalentAndStillRequiresNormalUnlockFlow() {
         let existing = BlockingRule()
         var proposed = existing

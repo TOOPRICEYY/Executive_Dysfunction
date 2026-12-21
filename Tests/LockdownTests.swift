@@ -1,3 +1,4 @@
+import DeviceActivity
 import XCTest
 @testable import Holdfast
 
@@ -889,6 +890,60 @@ extension LockdownTests {
         let end = RuleScheduler.absoluteComponents(lateStart.addingTimeInterval(8 * 3_600), timeZone: zone)
         XCTAssertEqual([start.day, start.hour], [13, 20])
         XCTAssertEqual([end.day, end.hour], [14, 4])
+    }
+
+    /// Screen Time refuses an interval under 15 minutes, which cancelled every
+    /// shorter access, and longer ones rebuilt near their end.
+    func testShortAccessAndShortBlocksAreMonitoredForAtLeastFifteenMinutes() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func allowance(opens: TimeInterval?, ends: TimeInterval) -> RuleTimeAllowance {
+            RuleTimeAllowance(ruleID: UUID(), expiresAt: now.addingTimeInterval(ends), totalMinutesGranted: 5,
+                              grantCount: 1, restoreUsageShield: false, opensAt: opens.map { now.addingTimeInterval($0) })
+        }
+        for ends in [60.0, 300, 840] {
+            let open = RuleScheduler.allowanceInterval(for: allowance(opens: nil, ends: ends), now: now)
+            XCTAssertEqual(open.end, now.addingTimeInterval(ends), "The end stays exact")
+            XCTAssertEqual(open.duration, 900)
+        }
+        // Still waiting: opens on time, never early, and warns at the real end.
+        let waiting = RuleScheduler().allowanceSchedule(for: allowance(opens: 600, ends: 900), now: now)
+        XCTAssertEqual(waiting.intervalStart, RuleScheduler.absoluteComponents(now.addingTimeInterval(600)))
+        XCTAssertEqual(waiting.intervalEnd, RuleScheduler.absoluteComponents(now.addingTimeInterval(1_500)))
+        XCTAssertEqual(waiting.warningTime, DateComponents(minute: 10, second: 0))
+        XCTAssertNil(RuleScheduler().allowanceSchedule(for: allowance(opens: 600, ends: 1_500), now: now).warningTime)
+
+        func padding(_ start: Int, _ end: Int) -> [Int?]? {
+            RuleScheduler.windowPadding(startMinutes: start, endMinutes: end).map { [$0.end.hour, $0.end.minute, $0.warning.minute] }
+        }
+        XCTAssertEqual(padding(540, 550), [9, 15, 5])
+        XCTAssertEqual(padding(1_430, 1_440), [0, 5, 5])
+        XCTAssertEqual(padding(1_425, 1_440), [0, 1, 1])
+        XCTAssertEqual(padding(1_435, 3), [0, 10, 7])
+        XCTAssertNil(padding(540, 555))
+        XCTAssertNil(padding(0, 1_440))
+        XCTAssertNil(padding(540, 540), "Equal ends mean the whole day")
+
+        // The real framework must not call any of these too short. (It then
+        // refuses for want of permission in a simulator, which is fine.)
+        let center = DeviceActivityCenter()
+        let name = DeviceActivityName("holdfast-test-short-interval")
+        defer { center.stopMonitoring([name]) }
+        let live = Date()
+        let soon = Date(timeIntervalSince1970: (live.timeIntervalSince1970 + 600).rounded(.up))
+        var schedules = [
+            RuleScheduler().allowanceSchedule(for: RuleTimeAllowance(ruleID: UUID(), expiresAt: live.addingTimeInterval(60),
+                totalMinutesGranted: 1, grantCount: 1, restoreUsageShield: false), now: live),
+            RuleScheduler().allowanceSchedule(for: RuleTimeAllowance(ruleID: UUID(), expiresAt: soon.addingTimeInterval(300),
+                totalMinutesGranted: 5, grantCount: 1, restoreUsageShield: false, opensAt: soon), now: live)
+        ]
+        schedules += [(540, 550), (1_430, 1_440), (1_425, 1_440)].map {
+            RuleScheduler().schedule(for: TimeWindow(startMinutes: $0.0, endMinutes: $0.1))
+        }
+        for schedule in schedules {
+            do { try center.startMonitoring(name, during: schedule) }
+            catch DeviceActivityCenter.MonitoringError.intervalTooShort { XCTFail("Too short: \(schedule)") }
+            catch {}
+        }
     }
 
     func testRecordWithoutOpeningIsOpenSinceGrantAsBefore() throws {
