@@ -88,7 +88,7 @@ final class DesktopEnforcementPolicyTests: XCTestCase {
         XCTAssertEqual(effective.rules.map(\.id), [second.id])
     }
 
-    func testTemporaryPauseFingerprintIsBoundToRuleAndPolicyRevision() {
+    func testTemporaryPauseFingerprintIsBoundToTheRuleAndIgnoresPassesAndOtherGroups() {
         let policy = makePolicy(mode: .blockList, domains: ["one.example"])
         let ruleID = policy.rules[0].id
         let fingerprint = policy.temporaryPauseFingerprint(for: ruleID)
@@ -96,11 +96,20 @@ final class DesktopEnforcementPolicyTests: XCTestCase {
         newer.revision += 1
 
         XCTAssertEqual(fingerprint.count, 64)
-        XCTAssertNotEqual(fingerprint, newer.temporaryPauseFingerprint(for: ruleID))
+        newer.rules[0].peekStartedAt = activeDate
+        newer.rules[0].peekUntil = activeDate.addingTimeInterval(480)
+        newer.rules[0].pauseSessionStartedAt = activeDate
+        XCTAssertEqual(fingerprint, newer.temporaryPauseFingerprint(for: ruleID), "A pass or an edit elsewhere keeps the pause")
+        var moreTargets = policy
+        moreTargets.rules[0].domains.insert("two.example")
+        XCTAssertNotEqual(fingerprint, moreTargets.temporaryPauseFingerprint(for: ruleID))
+        var stricter = policy
+        stricter.rules[0].lockdown.maximumTemporaryAccessMinutes = 10
+        XCTAssertNotEqual(fingerprint, stricter.temporaryPauseFingerprint(for: ruleID))
         XCTAssertNotEqual(fingerprint, policy.temporaryPauseFingerprint(for: UUID()))
     }
 
-    func testTemporaryPauseValidationRequiresExactRevisionFingerprintAndOptIn() {
+    func testTemporaryPauseValidationRequiresUnchangedRuleAndOptIn() {
         var policy = makePolicy(mode: .blockList, domains: ["one.example"])
         policy.rules[0].lockdown.allowsTimeExtensions = true
         let ruleID = policy.rules[0].id
@@ -122,10 +131,17 @@ final class DesktopEnforcementPolicyTests: XCTestCase {
             pause.expiresAt
         )
 
-        var wrongRevision = pause
-        wrongRevision.policyRevision += 1
-        XCTAssertTrue(policy.validatedTemporaryPauseExpirations(
-            from: [wrongRevision],
+        var republished = policy
+        republished.revision += 1
+        XCTAssertEqual(republished.validatedTemporaryPauseExpirations(
+            from: [pause],
+            at: activeDate.addingTimeInterval(1)
+        )[ruleID], pause.expiresAt)
+
+        var edited = policy
+        edited.rules[0].domains.insert("two.example")
+        XCTAssertTrue(edited.validatedTemporaryPauseExpirations(
+            from: [pause],
             at: activeDate.addingTimeInterval(1)
         ).isEmpty)
 

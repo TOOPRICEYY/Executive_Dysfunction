@@ -295,7 +295,7 @@ enum NetworkHostnameInspector {
                             bytes: bytes[nameIndex..<(nameIndex + nameLength)],
                             encoding: .utf8
                         ), decoded.utf8.allSatisfy({ byte in
-                            byte == 45 || byte == 46 || (byte >= 48 && byte <= 57)
+                            byte == 45 || byte == 46 || byte == 95 || (byte >= 48 && byte <= 57)
                                 || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
                         }) else { return .malformed }
                         serverName = decoded.lowercased()
@@ -338,7 +338,7 @@ enum NetworkHostnameInspector {
             guard length <= 63, index + length <= bytes.count else { return nil }
             let labelBytes = bytes[index..<(index + length)]
             guard labelBytes.allSatisfy({ byte in
-                (byte >= 45 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+                (byte >= 45 && byte <= 57) || byte == 95 || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
             }) else { return nil }
             labels.append(String(decoding: labelBytes, as: UTF8.self))
             wireLength += length + 1

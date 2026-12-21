@@ -330,8 +330,33 @@ final class HallPassTests: XCTestCase {
     func testDamagedPeekUsesNeverHandOutPeeks() {
         let storage = InMemoryKeyValueLedger()
         storage.set(Data("garbage".utf8), forKey: "peek.uses.v2")
-        let uses = LocalPassLedger(storage: storage, kind: .peek).peekUses()
+        let ledger = LocalPassLedger(storage: storage, kind: .peek)
+        let uses = ledger.peekUses()
         XCTAssertNotNil(Peek.availableAt(for: UUID(), uses: uses, intervalHours: 1, now: Date()))
+        XCTAssertEqual(ledger.peekUses().map(\.startedAt.timeIntervalSinceReferenceDate), uses.map(\.startedAt.timeIntervalSinceReferenceDate),
+                       "The substitute use keeps its time, so peeks come back")
+    }
+
+    func testTighteningOnePartKeepsTheDateOfAnotherLoosening() {
+        let waiting = CloudPeekSettings(current: PeekTerms(minutes: 5, intervalHours: 8, bonusPenaltyDays: 4))
+            .setting(PeekTerms(minutes: 10, intervalHours: 8, bonusPenaltyDays: 4), at: now)
+        let later = now.addingTimeInterval(3 * day)
+        let next = waiting.setting(PeekTerms(minutes: 10, intervalHours: 8, bonusPenaltyDays: 7), at: later)
+        XCTAssertEqual(next.current.minutes, 5)
+        XCTAssertEqual(next.current.bonusPenaltyDays, 7, "The stricter part applies at once")
+        XCTAssertEqual(next.pending?.effectiveAt, now.addingTimeInterval(4 * day))
+        let looser = waiting.setting(PeekTerms(minutes: 11, intervalHours: 8, bonusPenaltyDays: 4), at: later)
+        XCTAssertEqual(looser.pending?.effectiveAt, later.addingTimeInterval(4 * day))
+    }
+
+    func testRemovingFinishedPassesReturnsThemWithWhatToRestore() {
+        let ledger = LocalPassLedger(storage: InMemoryKeyValueLedger(), kind: .peek)
+        let group = UUID()
+        ledger.start(LocalPass(kind: .peek, ruleIDs: [group], startedAt: now, endsAt: now.addingTimeInterval(480),
+                               restoreUsageRuleIDs: [group]))
+        XCTAssertTrue(ledger.removeFinished(at: now.addingTimeInterval(479)).isEmpty)
+        XCTAssertEqual(ledger.removeFinished(at: now.addingTimeInterval(480)).map(\.restoreUsageRuleIDs), [[group]])
+        XCTAssertTrue(ledger.activePasses().isEmpty)
     }
 
     // MARK: Eligibility
@@ -1184,6 +1209,31 @@ final class PeekDowntimeTests: XCTestCase {
         // Not seen for four days: forgotten, to the second.
         XCTAssertEqual(Set(zones.observe(losAngeles, at: home.addingTimeInterval(4 * day - 1))), [newYork, losAngeles])
         XCTAssertEqual(zones.observe(losAngeles, at: home.addingTimeInterval(4 * day)), [losAngeles])
+    }
+
+    func testSwitchingThroughManyZonesNeverEvictsTheOneInDowntime() {
+        let zones = PeekDowntimeZones(storage: InMemoryKeyValueLedger())
+        let home = at(6, 23, in: newYork)
+        zones.observe(newYork, at: home)
+        var judged: [TimeZone] = []
+        for (index, name) in TimeZone.knownTimeZoneIdentifiers.enumerated() {
+            judged = zones.observe(TimeZone(identifier: name)!, at: home.addingTimeInterval(Double(index)))
+        }
+        XCTAssertLessThan(judged.count, 60)
+        XCTAssertTrue(judged.contains { $0.secondsFromGMT(for: home) == newYork.secondsFromGMT(for: home) })
+        XCTAssertTrue(PeekDowntime.isActive(friday, readings: judged.map { .init(date: home, zone: $0) }))
+    }
+
+    func testDowntimeEndIsRightAcrossAClockChange() {
+        // 2027-03-14, 2:00 AM: New York's clocks go forward.
+        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = newYork
+        let night = [PeekDowntimeWindow(days: [7], start: 22 * 60, end: 7 * 60)]
+        let before = calendar.date(from: DateComponents(year: 2027, month: 3, day: 13, hour: 23))!
+        XCTAssertEqual(PeekDowntime.activeUntil(night, readings: [.init(date: before, zone: newYork)], reference: before),
+                       calendar.date(from: DateComponents(year: 2027, month: 3, day: 14, hour: 7)))
+        let autumn = calendar.date(from: DateComponents(year: 2027, month: 11, day: 6, hour: 23))!
+        XCTAssertEqual(PeekDowntime.activeUntil(night, readings: [.init(date: autumn, zone: newYork)], reference: autumn),
+                       calendar.date(from: DateComponents(year: 2027, month: 11, day: 7, hour: 7)))
     }
 
     func testMovingTheClockBackDoesNotForgetAZone() {

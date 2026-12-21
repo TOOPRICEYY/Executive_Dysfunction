@@ -617,6 +617,23 @@ final class WebFilterFlowDeciderTests: XCTestCase {
         XCTAssertEqual(decide(flow, policy), .drop)
     }
 
+    /// A group that names only apps used to block nothing at all.
+    func testApplicationOnlyRuleDropsThatApplicationAndNothingElse() {
+        var policy = makePolicy(domains: [])
+        policy.rules[0].macApplicationIdentifiers = ["com.example.timesink"]
+        func flow(_ app: String?, host: String? = "chat.example", address: String? = nil, tcp: Bool = true) -> WebFilterFlowDescriptor {
+            WebFilterFlowDescriptor(hostname: host, remoteAddress: address, remotePort: 443, isTCP: tcp,
+                                    sourceSigningIdentifier: app, sourceExecutablePath: "/Applications/X.app/Contents/MacOS/X")
+        }
+        XCTAssertEqual(decide(flow("com.example.TimeSink"), policy), .drop)
+        XCTAssertEqual(decide(flow("com.example.TimeSink", host: nil, address: "93.184.216.34", tcp: false), policy), .drop)
+        XCTAssertEqual(decide(flow("com.example.TimeSink", host: nil, address: "192.168.1.5"), policy), .allow)
+        XCTAssertEqual(decide(flow("com.example.browser"), policy), .allow)
+        XCTAssertEqual(decide(flow(nil, host: nil, address: "93.184.216.34", tcp: false), policy), .allow, "Website fail-closed handling stays off")
+        XCTAssertEqual(WebFilterFlowDecider.outcome(forOutboundBytes: Data(), flow: flow("com.example.TimeSink"), policy: policy, at: activeDate).decision, .drop)
+        XCTAssertEqual(WebFilterFlowDecider.decisionAtOutboundCompletion(for: flow("com.example.TimeSink"), policy: policy, at: activeDate).decision, .drop)
+    }
+
     func testSystemExecutablesAreExemptFromApplicationRules() {
         var policy = makePolicy(domains: ["blocked.example"])
         policy.rules[0].macApplicationIdentifiers = ["com.apple.nsurlsessiond"]

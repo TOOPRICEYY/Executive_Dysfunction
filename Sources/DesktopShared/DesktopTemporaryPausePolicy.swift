@@ -2,8 +2,9 @@ import Foundation
 
 extension DesktopEnforcementPolicy {
     /// Treats the daemon's root-owned file as an untrusted request. Only an
-    /// active, structurally valid record bound to this authenticated policy and
-    /// to a rule that explicitly opted in can affect the effective rule set.
+    /// active, structurally valid record bound to a rule of this authenticated
+    /// policy that explicitly opted in and has not changed since the grant
+    /// (`temporaryPauseFingerprint`) can affect the effective rule set.
     func validatedTemporaryPauseExpirations(
         from pauses: [BlockPageTemporaryPause],
         at now: Date = Date()
@@ -11,8 +12,7 @@ extension DesktopEnforcementPolicy {
         var result: [UUID: Date] = [:]
         let forced = sessionForcedRuleIDs(at: now)
         for pause in pauses {
-            guard pause.policyRevision == revision,
-                  !forced.contains(pause.ruleID),
+            guard !forced.contains(pause.ruleID),
                   pause.isStructurallyValid(),
                   pause.isActive(at: now),
                   let rule = rules.first(where: { $0.id == pause.ruleID }),

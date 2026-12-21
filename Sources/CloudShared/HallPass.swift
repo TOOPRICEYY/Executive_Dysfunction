@@ -303,7 +303,7 @@ enum PeekDowntime {
     /// A time zone this device used keeps counting for this long after it was
     /// last seen: as long as any other loosening of peeks waits.
     static let zoneRetention: TimeInterval = Peek.looseningDelay
-    static let maximumZones = 8
+    static let maximumZones = 8 // past this, one zone per UTC offset
 
     /// The minutes of the week (Sunday 00:00 = 0) a set of windows covers.
     struct Coverage: Equatable, Sendable {
@@ -414,7 +414,11 @@ enum PeekDowntime {
             var run = 1
             while run < minutesPerWeek, covered.contains(start + run) { run += 1 }
             let intoMinute = date.timeIntervalSince1970 - (date.timeIntervalSince1970 / 60).rounded(.down) * 60
-            return TimeInterval(run) * 60 - intoMinute
+            let length = TimeInterval(run) * 60 - intoMinute
+            // The run is in local minutes: a clock change inside it makes the
+            // real wait an hour shorter or longer.
+            let shift = reading.zone.secondsFromGMT(for: date.addingTimeInterval(length)) - reading.zone.secondsFromGMT(for: date)
+            return max(1, length - TimeInterval(shift))
         }
         var ahead: TimeInterval = 0
         let limit = TimeInterval(minutesPerWeek) * 60
@@ -521,7 +525,11 @@ struct PeekDowntimeZones {
             entries.append(Seen(identifier: zone.identifier, secondsFromGMT: zone.secondsFromGMT(for: now), lastSeenAt: now))
         }
         if entries.count > PeekDowntime.maximumZones {
-            entries = Array(entries.sorted { $0.lastSeenAt > $1.lastSeenAt }.prefix(PeekDowntime.maximumZones))
+            // Never evict by age: switching through enough zones would drop
+            // the one whose downtime is in force. Only zones telling the same
+            // time as one already kept go, so at most one per UTC offset stays.
+            var offsets = Set<Int>()
+            entries = entries.filter { offsets.insert($0.zone?.secondsFromGMT(for: now) ?? $0.secondsFromGMT).inserted }
         }
         if entries != before { storage.set(try? JSONEncoder().encode(entries), forKey: Self.key) }
         var zones = [zone]
@@ -575,15 +583,16 @@ struct DelayedLooseningSetting<Value: DelayedLooseningValue>: Codable, Equatable
     }
 
     /// The person asked for `requested`. Every tightening applies at once;
-    /// what loosens waits `Value.looseningDelay` from now. Asking again for
-    /// the value already waiting keeps its date, so a change recorded under an
-    /// earlier, longer delay keeps the date it was given.
+    /// what loosens waits `Value.looseningDelay` from now. Asking for the
+    /// value already waiting, or for one no looser than it, keeps its date: a
+    /// change recorded under an earlier, longer delay keeps the date it was
+    /// given, and tightening one part never restarts the wait of another.
     func setting(_ requested: Value, at now: Date) -> Self {
         let base = normalized(at: now)
         let immediate = base.current.tightened(toward: requested)
         if immediate == requested { return Self(current: requested) }
-        if let waiting = base.pending, waiting.value == requested {
-            return Self(current: immediate, pending: waiting)
+        if let waiting = base.pending, waiting.value.tightened(toward: requested) == requested {
+            return Self(current: immediate, pending: Pending(value: requested, effectiveAt: waiting.effectiveAt))
         }
         return Self(current: immediate, pending: Pending(value: requested, effectiveAt: now.addingTimeInterval(Value.looseningDelay)))
     }
@@ -1063,7 +1072,14 @@ struct LocalPassLedger {
     /// groups of the legacy running peek it started, or against every group.
     func peekUses() -> [PeekUse] {
         if let data = storage.data(forKey: usesKey) {
-            guard let stored = try? JSONDecoder().decode([PeekUse].self, from: data) else { return Self.unreadablePeekUses(data) }
+            guard let stored = try? JSONDecoder().decode([PeekUse].self, from: data) else {
+                // Damaged peek uses must not hand every group a peek: they
+                // count as one use covering every group, now. Written back, so
+                // "now" does not move and peeks do return.
+                let substitute = [PeekUse(startedAt: Date(), ruleIDs: nil)]
+                storage.set(try? JSONEncoder().encode(substitute), forKey: usesKey)
+                return substitute
+            }
             // The one-off amnesty (`peekAmnestyCutoff`): earlier uses never
             // count, and are dropped from the store the first time they are read.
             let kept = stored.filter { $0.startedAt >= peekAmnestyCutoff }
@@ -1079,10 +1095,6 @@ struct LocalPassLedger {
         }
         return result.filter { $0.startedAt >= peekAmnestyCutoff }
     }
-
-    /// Damaged peek uses must not hand every group a peek: read them as one
-    /// use covering every group, now.
-    private static func unreadablePeekUses(_ data: Data) -> [PeekUse] { [PeekUse(startedAt: Date(), ruleIDs: nil)] }
 
     var lastStartedAt: Date? { uses().max() }
 
@@ -1198,17 +1210,19 @@ struct LocalPassLedger {
 
     /// The ones in force now, clearing those that have finished.
     func currentPasses(at wall: Date, trusted: Date? = nil) -> [LocalPass] {
-        var running: [LocalPass] = []
-        for pass in activePasses() {
-            if pass.isActive(at: wall, trusted: trusted) {
-                running.append(pass)
-            } else if max(wall, trusted ?? wall) >= pass.boundedEnd {
-                // Not yet started at one clock (it was moved back) keeps the
-                // record; anything past its end is finished for good.
-                remove(id: pass.id)
-            }
-        }
-        return running
+        removeFinished(at: wall, trusted: trusted)
+        return activePasses().filter { $0.isActive(at: wall, trusted: trusted) }
+    }
+
+    /// Removes and returns the finished ones. On iPhone the record is what
+    /// brings the shields back, so whoever removes it must restore them.
+    @discardableResult
+    func removeFinished(at wall: Date, trusted: Date? = nil) -> [LocalPass] {
+        // Not yet started at one clock (it was moved back) keeps the record;
+        // anything past its end is finished for good.
+        let finished = activePasses().filter { max(wall, trusted ?? wall) >= $0.boundedEnd }
+        for pass in finished { remove(id: pass.id) }
+        return finished
     }
 
     /// The one in force now (a hall pass; the first peek).

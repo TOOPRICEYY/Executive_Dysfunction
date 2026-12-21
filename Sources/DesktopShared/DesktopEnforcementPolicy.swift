@@ -143,18 +143,22 @@ struct DesktopEnforcementPolicy: Codable, Equatable {
 
     /// The content as bytes: sorted keys and sets, dates as whole milliseconds.
     private func contentFingerprint() -> Data? {
+        Self.canonicalJSON(Content(
+            rules: rules,
+            lockdownSessions: lockdownSessions ?? [],
+            weakeningAuthorizationExpiresAt: weakeningAuthorizationExpiresAt,
+            lockdownCancellationAuthorization: lockdownCancellationAuthorization
+        ))
+    }
+
+    private static func canonicalJSON(_ value: some Encodable) -> Data? {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .custom { date, encoder in
             var value = encoder.singleValueContainer()
             try value.encode(Int64((date.timeIntervalSince1970 * 1_000).rounded()))
         }
-        return try? encoder.encode(Content(
-            rules: rules,
-            lockdownSessions: lockdownSessions ?? [],
-            weakeningAuthorizationExpiresAt: weakeningAuthorizationExpiresAt,
-            lockdownCancellationAuthorization: lockdownCancellationAuthorization
-        ))
+        return try? encoder.encode(value)
     }
 
     /// Rules in force at `date`. When the filter's clock guard has detected a
@@ -206,12 +210,27 @@ struct DesktopEnforcementPolicy: Codable, Equatable {
         return effective
     }
 
-    /// Binds a block-page authorization to both the accepted policy revision
-    /// and one exact rule. A policy edit changes the revision and therefore
-    /// invalidates every outstanding pause, even if a rule ID is reused.
+    /// Binds a block-page authorization to one exact rule as it stands: its
+    /// targets, schedule and lock. Editing the rule invalidates its pause.
+    /// The policy revision and the runtime state of passes, peeks and pauses
+    /// are left out: a peek on another group publishes a new revision, and
+    /// used to cancel a pause whose passage was already typed.
     func temporaryPauseFingerprint(for ruleID: UUID) -> String {
-        let value = "\(revision):\(ruleID.uuidString.lowercased())"
-        let digest = SHA256.hash(data: Data(value.utf8))
+        var value = Data(ruleID.uuidString.lowercased().utf8)
+        if var rule = rules.first(where: { $0.id == ruleID }) {
+            rule.pausedUntil = nil
+            rule.pauseSessionStartedAt = nil
+            rule.pauseAuthorizationID = nil
+            rule.pendingPauseOpensAt = nil
+            rule.pendingPauseUntil = nil
+            rule.hallPassStartedAt = nil
+            rule.hallPassUntil = nil
+            rule.peekStartedAt = nil
+            rule.peekUntil = nil
+            // An unencodable rule falls back to the revision (fails closed).
+            value.append(Self.canonicalJSON(rule) ?? Data(":\(revision)".utf8))
+        }
+        let digest = SHA256.hash(data: value)
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 

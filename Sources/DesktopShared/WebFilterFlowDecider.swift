@@ -184,13 +184,16 @@ enum WebFilterFlowDecider {
         matchesRecentlyBlockedEndpoint: Bool = false,
         inspectUnnamedWebFlows: Bool = false
     ) -> WebFilterFlowOutcome {
-        // 1. Idle is free. With no active web rule the filter is a pass-through,
-        //    so a scheduling bug or a stale policy can never cost connectivity.
+        // 1. Idle is free. With no active web rule the filter is a pass-through
+        //    for everything but the apps a rule names, so a scheduling bug or a
+        //    stale policy can never cost connectivity.
         //
         //    Note that a block-list rule naming no domains is not an active web
         //    restriction: it has nothing to block, so it must not switch on any
         //    fail-closed handling. See `hasActiveWebRestrictions`.
-        guard policy.hasActiveWebRestrictions(at: date) else { return .allow(.policyInactive) }
+        guard policy.hasActiveWebRestrictions(at: date) else {
+            return applicationOnlyOutcome(for: flow, policy: policy, at: date)
+        }
 
         // 2. The controlling app and its extension must always reach the network.
         if isEnforcementStack(flow.sourceSigningIdentifier) { return .allow(.enforcementStackExempt) }
@@ -300,7 +303,9 @@ enum WebFilterFlowDecider {
         policy: DesktopEnforcementPolicy,
         at date: Date = Date()
     ) -> WebFilterFlowOutcome {
-        guard policy.hasActiveWebRestrictions(at: date) else { return .allow(.policyInactive) }
+        guard policy.hasActiveWebRestrictions(at: date) else {
+            return applicationOnlyOutcome(for: flow, policy: policy, at: date)
+        }
         if isEnforcementStack(flow.sourceSigningIdentifier) { return .allow(.enforcementStackExempt) }
         if let address = flow.remoteAddress, isLocalScope(address) { return .allow(.localScopeExempt) }
 
@@ -327,6 +332,23 @@ enum WebFilterFlowDecider {
         return fortress
             ? .drop(.unidentified, reason: .completionUnclassifiedFortressBlocked)
             : .allow(.completionUnclassifiedAllowed)
+    }
+
+    /// No active rule names a website, so only flows of an app a rule names are
+    /// touched; none of the website fail-closed handling applies. The same
+    /// exemptions as for website rules come first.
+    private static func applicationOnlyOutcome(
+        for flow: WebFilterFlowDescriptor,
+        policy: DesktopEnforcementPolicy,
+        at date: Date
+    ) -> WebFilterFlowOutcome {
+        guard policy.hasActiveMacApplicationRestrictions(at: date) else { return .allow(.policyInactive) }
+        if isEnforcementStack(flow.sourceSigningIdentifier) { return .allow(.enforcementStackExempt) }
+        if let address = flow.remoteAddress, isLocalScope(address) { return .allow(.localScopeExempt) }
+        if let reason = captivePortalAllowance(for: flow, policy: policy, at: date) { return .allow(reason) }
+        return blocksSourceApplication(flow, policy: policy, at: date)
+            ? .drop(.named, reason: .sourceApplicationBlocked)
+            : .allow(.policyInactive)
     }
 
     /// Block-list application rules only. Returns false whenever the source is
@@ -367,7 +389,9 @@ enum WebFilterFlowDecider {
         policy: DesktopEnforcementPolicy,
         at date: Date = Date()
     ) -> WebFilterFlowOutcome {
-        guard policy.hasActiveWebRestrictions(at: date) else { return .allow(.policyInactive) }
+        guard policy.hasActiveWebRestrictions(at: date) else {
+            return applicationOnlyOutcome(for: flow, policy: policy, at: date)
+        }
         if isEnforcementStack(flow.sourceSigningIdentifier) { return .allow(.enforcementStackExempt) }
 
         if let reason = captivePortalAllowance(for: flow, policy: policy, at: date) {

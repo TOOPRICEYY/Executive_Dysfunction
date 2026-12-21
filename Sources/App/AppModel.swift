@@ -1031,6 +1031,7 @@ final class AppModel: ObservableObject {
 
     func synchronize() {
         guard isAuthorized else { return }
+        clearFinishedLocalPasses()
         let now = CloudTrustedTime.now()
         let report = scheduler.rebuildMonitoringReport(for: deviceEnforcedRules, appDefault: lockdownConfiguration, lockdownNow: now)
         let failures = report.errors
@@ -1876,7 +1877,38 @@ extension AppModel {
     /// The passes of `kind` in force now (the hall pass; one peek per peeked
     /// group), judged by wall and trusted time both.
     func runningLocalPasses(_ kind: LocalPassKind, at wall: Date = Date()) -> [LocalPass] {
-        localPassLedger(kind).currentPasses(at: wall, trusted: ClockTamperGuard.shared.alternateDate(for: wall))
+        // Reading never clears a finished pass: the monitor extension needs
+        // the record to put the shields back (see `settleFinishedLocalPasses`).
+        let trusted = ClockTamperGuard.shared.alternateDate(for: wall)
+        return localPassLedger(kind).activePasses().filter { $0.isActive(at: wall, trusted: trusted) }
+    }
+
+    /// Clears passes that have ended and puts back the usage shields they
+    /// held off; the caller rebuilds, which restores the time blocks. The
+    /// monitor extension does the same with the app closed; whichever comes
+    /// first removes the record, and the other then finds nothing to do.
+    @discardableResult
+    private func clearFinishedLocalPasses(at wall: Date = Date()) -> Bool {
+        let trusted = ClockTamperGuard.shared.alternateDate(for: wall)
+        let finished = LocalPassKind.allCases.flatMap { localPassLedger($0).removeFinished(at: wall, trusted: trusted) }
+        for pass in finished {
+            for rule in deviceEnforcedRules where rule.isEnabled && rule.usageLimitEnabled && pass.restoreUsageRuleIDs.contains(rule.id) {
+                if SharedConfiguration.isLocallyPaused(rule, at: wall) {
+                    SharedConfiguration.markLocalPassUsageRestore(ruleID: rule.id, at: wall)
+                } else {
+                    EnforcementEngine.apply(rule, to: ManagedSettingsStore(named: MonitorDescriptor.usage(ruleID: rule.id).storeName))
+                }
+            }
+        }
+        return !finished.isEmpty
+    }
+
+    /// Called on every screen refresh: a pass that ended while Holdfast is
+    /// open gets its shields back now.
+    func settleFinishedLocalPasses() {
+        guard clearFinishedLocalPasses() else { return }
+        synchronize()
+        objectWillChange.send()
     }
 
     /// The hall pass in force now (for peeks, the first; use `runningLocalPasses`).

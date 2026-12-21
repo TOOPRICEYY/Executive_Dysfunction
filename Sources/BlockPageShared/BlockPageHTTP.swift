@@ -159,7 +159,10 @@ enum BlockPageHTTPRequestParser {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty,
                   name.utf8.allSatisfy({ byte in
-                      (byte >= 0x61 && byte <= 0x7a) || byte == 0x2d
+                      // Any HTTP token character: Chrome sends names with
+                      // digits ("sec-ch-ua-wow64").
+                      (byte >= 0x61 && byte <= 0x7a) || (byte >= 0x30 && byte <= 0x39)
+                          || "!#$%&'*+-.^_`|~".utf8.contains(byte)
                   }),
                   result[name] == nil else {
                 throw BlockPageHTTPRequestError.malformed

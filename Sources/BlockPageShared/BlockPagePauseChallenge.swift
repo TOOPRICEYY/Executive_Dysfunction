@@ -187,7 +187,8 @@ final class BlockPagePauseChallengeStore: @unchecked Sendable {
             return .failure(.invalidRule)
         }
         guard let currentRule,
-              currentPolicyRevision == challenge.policyRevision,
+              // The rule's own fingerprint, not the policy revision: passes and
+              // edits on other groups publish new revisions all the time.
               currentRule.id == challenge.rule.id,
               currentRule.policyFingerprint == challenge.rule.policyFingerprint,
               BlockPageRuleMatcher.eligibleRules(host: host, among: [currentRule]).count == 1 else {

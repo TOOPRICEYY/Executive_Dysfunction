@@ -954,6 +954,9 @@ final class SharedInterfaceSession: ObservableObject {
     private func perform(_ type: String, _ c: [String: Any]) async throws -> [String: Any] {
         // An anchor that ended early takes the groups added to it with it.
         reconcileBatches()
+        #if os(iOS)
+        model.settleFinishedLocalPasses()
+        #endif
         if type == "snapshot" { return ["snapshot": try snapshot()] }
         if type == "dismissError" {
             model.errorMessage = nil
@@ -1428,11 +1431,19 @@ final class SharedInterfaceSession: ObservableObject {
 
     // MARK: Hall passes and peeks
 
-    /// "Thu 3:10 PM": the weekday matters for anything up to a week away.
+    /// "Thu 3:10 PM", or "Thu, Jan 7, 3:10 PM" once the weekday alone could
+    /// mean two different days.
     static func shortTime(_ date: Date) -> String {
-        Calendar.current.isDateInToday(date)
-            ? date.formatted(date: .omitted, time: .shortened)
-            : date.formatted(.dateTime.weekday(.abbreviated).hour().minute())
+        if Calendar.current.isDateInToday(date) { return date.formatted(date: .omitted, time: .shortened) }
+        let style = Date.FormatStyle.dateTime.weekday(.abbreviated).hour().minute()
+        return date.formatted(date.timeIntervalSinceNow > 6 * 86_400 ? style.month(.abbreviated).day() : style)
+    }
+    /// A pass opens only while the wall clock and trusted time both say it
+    /// has started and not ended. When they disagree (offline after the device
+    /// was off, or the clock was changed) it would be spent without opening.
+    private func requireSettledClock(_ now: Date) throws {
+        guard abs(now.timeIntervalSince(CloudTrustedTime.now())) > TrustedClock.tolerance else { return }
+        throw SharedInterfaceError("Holdfast is still checking this \(Self.deviceName)'s clock, so nothing was used. Connect to the internet and try again in a few minutes.")
     }
     private func verdictObject(_ verdict: HallPassEligibility.Verdict) -> [String: Any] {
         var value: [String: Any] = ["ok": verdict.ok]
@@ -1633,6 +1644,7 @@ final class SharedInterfaceSession: ObservableObject {
             guard let minutes = c["minutes"] as? Int, let reason = c["reason"] as? String else {
                 throw SharedInterfaceError("Choose how long, and explain what you are doing and why.")
             }
+            try requireSettledClock(now)
             let verdicts = localPassVerdicts(now: now, penalties: model.peekPenalties(), downtimeUntil: nil)
             let ledger = model.localPassLedger(.hallPass)
             let pass: LocalPass
@@ -1663,6 +1675,7 @@ final class SharedInterfaceSession: ObservableObject {
             message = "The change was cancelled."
         case "usePeek":
             if let problem = model.localPassStorageProblem { throw SharedInterfaceError(problem) }
+            try requireSettledClock(now)
             let penalties = model.peekPenalties()
             // During peek downtime no regular peek starts, on any group.
             let downtimeUntil = peekDowntimeUntil(now: now)
@@ -1782,6 +1795,7 @@ final class SharedInterfaceSession: ObservableObject {
     /// the refusal. Nothing is started or charged.
     private func validatedBonusPeek(_ groupID: UUID) throws -> BonusPeekOffer {
         let now = Date(), trusted = CloudTrustedTime.now()
+        try requireSettledClock(now)
         let penalties = model.peekPenalties()
         let verdicts = localPassVerdicts(now: now, penalties: penalties, downtimeUntil: peekDowntimeUntil(now: now))
         let terms = model.peekSettings.effective(at: trusted)

@@ -366,6 +366,21 @@ final class BlockPageRendererTests: XCTestCase {
         )
     }
 
+    func testHTTPParserAcceptsHeaderNamesWithDigits() throws {
+        // Chrome adds this on sites that ask for it.
+        let data = Data("GET / HTTP/1.1\r\nHost: twitter.com\r\nsec-ch-ua-wow64: ?0\r\nX_Custom: 1\r\n\r\n".utf8)
+        XCTAssertEqual(try BlockPageHTTPRequestParser.parse(data).host, "twitter.com")
+        XCTAssertThrowsError(try BlockPageHTTPRequestParser.parse(Data("GET / HTTP/1.1\r\nHost: a.com\r\nbad name: 1\r\n\r\n".utf8)))
+    }
+
+    func testChallengeSurvivesARevisionThatLeavesItsRuleAlone() throws {
+        let rule = pauseRule(domains: ["twitter.com"])
+        let store = BlockPagePauseChallengeStore(tokenGenerator: { String(repeating: "r", count: 43) }, passageGenerator: { _ in "deliberate words" })
+        let challenge = try store.issue(host: "twitter.com", rule: rule, policyRevision: 4, at: now).get()
+        XCTAssertNoThrow(try store.redeem(token: challenge.token, host: "twitter.com", ruleID: rule.id, durationSeconds: 600,
+                                          typedPassage: "deliberate words", currentRule: rule, currentPolicyRevision: 5, at: now).get())
+    }
+
     func testHTTPParserWaitsForCompleteBodyAndEnforcesSameOrigin() throws {
         let ruleID = UUID()
         let body = "challenge=abc&ruleID=\(ruleID.uuidString)&passage=typed+words&durationSeconds=600"
