@@ -12,6 +12,7 @@ import { createPreviewAdapter, previewSnapshot } from "../src/preview.ts";
 import {
   accessOffer,
   devicePause,
+  endMoment,
   groupNow,
   moment,
   reasonLabels,
@@ -48,6 +49,7 @@ import {
   peekSummary,
   runningPeeks,
 } from "../src/peek.ts";
+import { downtimeUntilText } from "../src/downtime.ts";
 
 const inMinutes = (m: number, from = Date.now()) =>
   new Date(from + m * 60_000).toISOString();
@@ -956,4 +958,26 @@ test("a peek that is not open yet says so and shows no countdown", () => {
     ),
     false,
   );
+});
+
+test("during downtime no next peek time is promised, and endless downtime says so", () => {
+  const now = new Date(2026, 6, 8, 23, 0);
+  const p = peek({
+    availableCount: 0,
+    nextPeekAt: inMinutes(30, now.getTime()),
+    inDowntimeUntil: inMinutes(480, now.getTime()),
+  });
+  assert.equal(peekHeaderText(p, now), "No peeks in downtime");
+  assert.equal(
+    downtimeUntilText({ inDowntimeUntil: inMinutes(7 * 1440, now.getTime()) }, now),
+    "Peek downtime all week",
+  );
+});
+
+test("an end on another day than its start never reads as a bare or relative time", () => {
+  const now = new Date(2026, 6, 8, 12, 0);
+  const at = (d: number, h: number) => new Date(2026, 6, d, h).toISOString();
+  assert.equal(endMoment(at(20, 17), at(20, 9), now), moment(at(20, 17), new Date(2026, 6, 20, 9)));
+  assert.equal(endMoment(at(21, 9), at(20, 9), now), moment(at(21, 9), now));
+  assert.doesNotMatch(endMoment(at(21, 9), at(20, 9), now), /tomorrow/);
 });
