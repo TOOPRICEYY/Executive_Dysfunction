@@ -4,7 +4,7 @@ import {
   reasonLabels,
   type AccessChoice,
 } from "./presentation.ts";
-import { CancelButton, Modal } from "./components.tsx";
+import { DialogError, CancelButton, Modal } from "./components.tsx";
 import type { Group } from "./contract.ts";
 import {
   alsoOpenChoices,
@@ -126,9 +126,7 @@ export function AccessDialog({
       >
         <div className="dialog-content">
           {error && (
-            <div className="banner error" role="alert">
-              {error}
-            </div>
+            <DialogError>{error}</DialogError>
           )}
           <p>
             {intro ??

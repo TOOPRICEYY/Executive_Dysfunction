@@ -592,6 +592,13 @@ export const websiteSupport = (snapshot: Pick<Snapshot, "platform">) =>
  * or the host's own app summary. Counts of zero are left out, and websites are
  * not mentioned at all on a host that cannot block them.
  */
+/** A device's own count with its empty parts left out: "2 apps · 1 category". */
+export function applicationSummaryText(summary: string): string {
+  return summary
+    .split(" · ")
+    .filter((part) => !part.startsWith("0 "))
+    .join(" · ");
+}
 export function targetSummary(
   g: Pick<Group, "domains" | "applications" | "applicationSummary">,
   websites = true,
@@ -601,7 +608,9 @@ export function targetSummary(
   return (
     [
       websites ? count(g.domains.length, "website") : "",
-      g.applicationSummary ?? count(g.applications.length, "app"),
+      g.applicationSummary === undefined
+        ? count(g.applications.length, "app")
+        : applicationSummaryText(g.applicationSummary),
     ]
       .filter(Boolean)
       .join(" · ") ||

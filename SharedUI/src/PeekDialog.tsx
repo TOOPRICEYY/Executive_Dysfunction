@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Group, Snapshot } from "./contract.ts";
-import { CancelButton, Modal } from "./components.tsx";
+import { DialogError, CancelButton, Modal } from "./components.tsx";
 import { useNow } from "./hooks.ts";
 import {
   bonusPeekConfirmText,
@@ -12,6 +12,7 @@ import {
   peekHeaderText,
   peekRowLabel,
   peekRuleText,
+  peekUnavailableNote,
   runningPeeks,
 } from "./peek.ts";
 import { bonusPassageText, downtimeUntilText } from "./downtime.ts";
@@ -93,9 +94,7 @@ export function BonusPeekDialog({
     <Modal title="Bonus peek" onClose={onClose} busy={busy}>
       <div className="dialog-content peek-dialog">
         {error && (
-          <div className="banner error" role="alert">
-            {error}
-          </div>
+          <DialogError>{error}</DialogError>
         )}
         {group?.bonusPeek?.ok ? (
           <>
@@ -158,9 +157,7 @@ export function PeekDialog({
     <Modal title="Peeks" onClose={onClose} busy={busy}>
       <div className="dialog-content peek-dialog">
         {error && (
-          <div className="banner error" role="alert">
-            {error}
-          </div>
+          <DialogError>{error}</DialogError>
         )}
         <p className="quiet-note" data-peek-rule>
           {peekRuleText(peek)}
@@ -172,9 +169,12 @@ export function PeekDialog({
               {effectiveLengthText(peek, now)}
             </p>
           )}
-        <p className="peek-chooser-summary" data-peek-chooser-summary>
-          {downtime ?? peekHeaderText(peek, now)}
-        </p>
+        {/* The banner below gives the reason; it is not said twice. */}
+        {!peekUnavailableNote(peek, now) && (
+          <p className="peek-chooser-summary" data-peek-chooser-summary>
+            {downtime ?? peekHeaderText(peek, now)}
+          </p>
+        )}
         {downtime && (
           <p className="quiet-note" data-peek-downtime-note>
             No regular peeks during downtime. A bonus peek still works, at its

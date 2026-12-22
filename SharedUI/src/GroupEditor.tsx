@@ -8,10 +8,12 @@ import {
   moment,
   policyName,
   policyWarning,
+  applicationSummaryText,
   targetSummary,
   unlockRequirement,
 } from "./presentation.ts";
 import {
+  DialogError,
   CancelButton,
   Modal,
   NumberField,
@@ -342,8 +344,10 @@ export function GroupEditor({
       )}
       <div className="list-row">
         <span>
-          {draft.applicationSummary ??
-            plural(draft.applications.length, "application")}
+          {draft.applicationSummary === undefined
+            ? plural(draft.applications.length, "application")
+            : applicationSummaryText(draft.applicationSummary) ||
+              "No apps chosen"}
         </span>
         {canPick && (
           <button
@@ -853,9 +857,7 @@ export function GroupEditor({
       >
         <div className="dialog-content">
           {error && (
-            <div className="banner error" role="alert">
-              {error}
-            </div>
+            <DialogError>{error}</DialogError>
           )}
           {!canSave && (
             <div className="banner">

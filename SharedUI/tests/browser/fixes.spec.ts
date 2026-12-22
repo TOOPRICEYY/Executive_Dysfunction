@@ -345,3 +345,80 @@ test("the bottom tab bar has one column per tab", async ({ page }) => {
   const bar = await page.locator(".tab-bar nav").evaluate((v) => v.clientWidth);
   expect(Math.abs(widths[0] * 3 - bar)).toBeLessThan(3);
 });
+
+// Found by hand on an iPhone simulator, where the keyboard halves the page.
+test("the passage stays in view, at the typed line, with a phone keyboard up", async ({
+  page,
+}) => {
+  test.skip(!isCompact(page));
+  await host(page, phone());
+  await page.goto("/");
+  const passage = Array.from({ length: 70 }, (_, i) => `word${i}`).join(" ");
+  await page.evaluate((text) => {
+    (window as any).respond = (c: any) =>
+      c.type === "requestTemporaryAccess"
+        ? {
+            challenge: {
+              id: "long",
+              title: "Temporary access",
+              passage: text,
+              detail: "Type it.",
+              expiresAt: new Date(Date.now() + 600_000).toISOString(),
+            },
+          }
+        : undefined;
+  }, passage);
+  await askForAccess(page, "News & opinion");
+  const dialog = page.getByRole("dialog", { name: "Temporary access" });
+  const width = page.viewportSize()!.width;
+  await page.setViewportSize({ width, height: 505 });
+  const field = dialog.locator("textarea");
+  const view = dialog.locator(".passage-view");
+  await field.fill(passage.split(" ").slice(0, 45).join(" "));
+  await dialog.evaluate((d) => (d.scrollTop = d.scrollHeight));
+  await expect
+    .poll(() =>
+      dialog.evaluate((d) => {
+        const strip = d.querySelector(".passage-view")!.getBoundingClientRect();
+        const top = d.querySelector(".dialog-top")!.getBoundingClientRect();
+        return strip.top >= top.bottom - 1 && strip.height > 60;
+      }),
+    )
+    .toBe(true);
+  expect(await view.evaluate((v) => v.scrollTop)).toBeGreaterThan(0);
+  await field.fill("");
+  await expect.poll(() => view.evaluate((v) => v.scrollTop)).toBe(0);
+});
+
+test("a refused save scrolls up to its reason", async ({ page }) => {
+  await host(page, phone());
+  await page.goto("/");
+  await page.evaluate(() => {
+    (window as any).respond = (c: any) =>
+      c.type === "saveGroup" ? { error: "Invalid website: not" } : undefined;
+  });
+  await page.getByRole("button", { name: "Edit News & opinion" }).click();
+  const dialog = page.getByRole("dialog");
+  await page.setViewportSize({
+    width: page.viewportSize()!.width,
+    height: 505,
+  });
+  while (await dialog.locator('.section-toggle[aria-expanded="false"]').count())
+    await dialog.locator('.section-toggle[aria-expanded="false"]').first().click();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await dialog.evaluate((d) => (d.scrollTop = d.scrollHeight));
+    await dialog.getByRole("button", { name: "Save group" }).click();
+    await expect(dialog.getByText("Invalid website: not")).toBeInViewport({
+      ratio: 1,
+    });
+    await expect
+      .poll(() =>
+        dialog.evaluate(
+          (d) =>
+            d.querySelector(".banner.error")!.getBoundingClientRect().top >=
+            d.querySelector(".dialog-top")!.getBoundingClientRect().bottom - 1,
+        ),
+      )
+      .toBe(true);
+  }
+});

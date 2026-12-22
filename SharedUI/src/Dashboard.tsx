@@ -51,6 +51,7 @@ import {
   peekPenaltySummaryText,
   peekRowLabel,
   peekTermsText,
+  peekUnavailableNote,
   runningPeeks,
 } from "./peek.ts";
 import { downtimeUntilText } from "./downtime.ts";
@@ -210,6 +211,8 @@ export function Dashboard({
   // tooltip and in Settings.
   const peekPenalties = peeks ? peekPenaltySummaryText(peeks) : null;
   const peekPenaltyList = peeks ? peekPenaltiesText(peeks) : null;
+  // A reason is not a button's name: it goes under it, as for a hall pass.
+  const peekUnavailable = peeks ? peekUnavailableNote(peeks) : null;
   const peekDowntime = peeks ? downtimeUntilText(peeks) : null;
   // Every group with temporary access open, and the anchors that can take more.
   const accessOpen = onAddGroups ? openAccess(snapshot) : null;
@@ -222,9 +225,14 @@ export function Dashboard({
         aria-label={`Peeks: ${peekHeaderText(peeks)}`}
       >
         <Eye size={15} aria-hidden="true" />
-        <span data-peek-summary>{peekHeaderText(peeks)}</span>
+        <span data-peek-summary>
+          {peekUnavailable ? "Peeks" : peekHeaderText(peeks)}
+        </span>
       </button>
       <p className="action-note">
+        {peekUnavailable && (
+          <span data-peek-unavailable>{peekUnavailable}</span>
+        )}
         {peekDowntime && (
           <span
             data-peek-downtime

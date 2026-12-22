@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { LockdownLock, Snapshot } from "./contract.ts";
-import { CancelButton, Modal, NumberField } from "./components.tsx";
+import { DialogError, CancelButton, Modal, NumberField } from "./components.tsx";
 import { lockdownLock, lockdownLockProblem } from "./controls.ts";
 import { when } from "./view-format.ts";
 import { policyName, targetSummary, websiteSupport } from "./presentation.ts";
@@ -78,9 +78,7 @@ export function LockdownDialog({
       >
         <div className="dialog-content">
           {error && (
-            <div className="banner error" role="alert">
-              {error}
-            </div>
+            <DialogError>{error}</DialogError>
           )}
           {snapshot.lockdown && (
             <fieldset>

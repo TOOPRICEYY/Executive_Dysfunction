@@ -37,6 +37,14 @@ export function peekHeaderText(peek: Peek, now = new Date()): string {
     nextPeekText(peek, now) ?? peek.unavailableReason ?? "No peeks available"
   );
 }
+/** Why there are no peeks at all, when it is not a matter of waiting. */
+export function peekUnavailableNote(
+  peek: Peek,
+  now = new Date(),
+): string | null {
+  if (peek.availableCount > 0 || downtimeUntilText(peek, now)) return null;
+  return nextPeekText(peek, now) ? null : (peek.unavailableReason ?? null);
+}
 /** "Next peek at 9:40 PM", "Next peek tomorrow 7:00 AM", or null. */
 export function nextPeekText(peek: Peek, now = new Date()): string | null {
   return peek.nextAvailableAt

@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { Challenge } from "./contract.ts";
-import { CancelButton, Modal } from "./components.tsx";
+import { CancelButton, DialogError, Modal } from "./components.tsx";
 import { passageDiff, type DiffToken } from "./passage-diff.ts";
 import { challengeBatchText } from "./batch-access.ts";
 
@@ -9,8 +9,19 @@ const words = (text: string) => text.trim().split(/\s+/).filter(Boolean);
 // Render one manageable page at a time, including very long backoff passages.
 // This prevents direct selection/copy, not screenshots or determined automation.
 // Memoised: typing in the dialog must not redraw a passage of up to 38,400 words.
-const Passage = memo(function Passage({ passage }: { passage: string }) {
+const LINE = 29;
+const Passage = memo(function Passage({
+  passage,
+  position,
+}: {
+  passage: string;
+  /** How many words have been typed, to keep that line in view. */
+  position: number;
+}) {
   const canvas = useRef<HTMLCanvasElement>(null);
+  const view = useRef<HTMLDivElement>(null);
+  /** Words on this page up to the end of each drawn line. */
+  const lineEnds = useRef<number[]>([]);
   const [page, setPage] = useState(0);
   const all = useMemo(() => passage.split(/\s+/), [passage]);
   const pages = Math.ceil(all.length / 80);
@@ -26,34 +37,48 @@ const Passage = memo(function Passage({ passage }: { passage: string }) {
       context.font = "16px ui-monospace, monospace";
       const lines: string[] = [];
       let line = "";
-      for (const word of shown) {
+      const ends: number[] = [];
+      for (const [i, word] of shown.entries()) {
         if (context.measureText(`${line} ${word}`).width > width - 32 && line) {
           lines.push(line);
+          ends.push(i);
           line = word;
         } else line += (line ? " " : "") + word;
       }
       if (line) lines.push(line);
-      const height = Math.max(80, lines.length * 29 + 32);
+      lineEnds.current = [...ends, shown.length];
+      const height = Math.max(80, lines.length * LINE + 32);
       element.width = width * scale;
       element.height = height * scale;
       element.style.height = `${height}px`;
       context.scale(scale, scale);
       context.font = "16px ui-monospace, monospace";
       context.fillStyle = getComputedStyle(element).color;
-      lines.forEach((text, i) => context.fillText(text, 16, 30 + i * 29));
+      lines.forEach((text, i) => context.fillText(text, 16, 30 + i * LINE));
     };
     const observer = new ResizeObserver(draw);
     observer.observe(element);
     draw();
     return () => observer.disconnect();
   }, [passage, page]);
+  // With a phone keyboard up only a few lines fit: follow the typing, one line
+  // behind. This counts words, it never says whether they are right.
+  useEffect(() => {
+    if (!view.current) return;
+    const at = position - page * 80;
+    const line = lineEnds.current.findIndex((end) => at < end);
+    view.current.scrollTop =
+      (line < 0 ? lineEnds.current.length : Math.max(0, line - 1)) * LINE;
+  }, [position, page]);
   return (
     <div className="passage">
-      <canvas
-        ref={canvas}
-        role="img"
-        aria-label={`Confirmation passage, page ${page + 1}: ${shown.join(" ")}`}
-      />
+      <div className="passage-view" ref={view}>
+        <canvas
+          ref={canvas}
+          role="img"
+          aria-label={`Confirmation passage, page ${page + 1}: ${shown.join(" ")}`}
+        />
+      </div>
       {pages > 1 && (
         <div className="actions">
           <button
@@ -219,13 +244,18 @@ export function ChallengeDialog({
             </div>
           ) : (
             error && (
-              <div role="alert" className="banner error">
-                {error}
-              </div>
+              <DialogError>{error}</DialogError>
             )
           )}
           {/* A new passage starts on its first page, however short it is. */}
-          <Passage key={challenge.id} passage={challenge.passage} />
+          <Passage
+            key={challenge.id}
+            passage={challenge.passage}
+            position={Math.max(
+              0,
+              words(typed).length - (/\s$/.test(typed) ? 0 : 1),
+            )}
+          />
           <small>Confirmation passage: {length} words.</small>
           <label>
             Type the confirmation passage

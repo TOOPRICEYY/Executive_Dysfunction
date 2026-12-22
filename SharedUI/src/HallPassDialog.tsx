@@ -1,7 +1,7 @@
 import { useId, useState } from "react";
 import type { Snapshot } from "./contract.ts";
 import { hallPassMinimumReason, hallPassReasonLength } from "./contract.ts";
-import { CancelButton, Modal } from "./components.tsx";
+import { DialogError, CancelButton, Modal } from "./components.tsx";
 import { groupNow } from "./presentation.ts";
 import { useNow } from "./hooks.ts";
 import {
@@ -79,9 +79,7 @@ export function HallPassDialog({
       >
         <div className="dialog-content hall-pass-dialog">
           {error && (
-            <div className="banner error" role="alert">
-              {error}
-            </div>
+            <DialogError>{error}</DialogError>
           )}
           <p>
             Pause chosen groups on this {deviceWord(snapshot.platform)} only,

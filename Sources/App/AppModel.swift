@@ -51,7 +51,9 @@ final class AppModel: ObservableObject {
     @discardableResult
     func startTimedLockdown(ruleIDs: Set<UUID>, hours: Int) -> Bool {
         guard isAuthorized, !ruleIDs.isEmpty, (1...168).contains(hours) else {
-            errorMessage = "Connect Screen Time, select groups, and choose a duration between one hour and seven days."
+            errorMessage = isAuthorized
+                ? "Select groups, and choose a duration between one hour and seven days."
+                : "Allow Screen Time access before starting a lockdown."
             return false
         }
         let selected = rules.filter { ruleIDs.contains($0.id) }

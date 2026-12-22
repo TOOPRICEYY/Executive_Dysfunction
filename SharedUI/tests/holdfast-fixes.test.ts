@@ -7,6 +7,7 @@ import { previewSnapshot } from "../src/preview.ts";
 import { mergeRanges, rangeText, weeklyMinutes } from "../src/schedule.ts";
 import { groupUnlock, lockTitle } from "../src/controls.ts";
 import {
+  applicationSummaryText,
   canExtendAccess,
   nextLine,
   nowHeadline,
@@ -145,4 +146,27 @@ test("the app bundle never imports the preview fixture; it is its own script", (
   const main = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(main, /^import[^;]*["']\.\/preview\.ts["']/m);
   assert.match(main, /preview\.js/);
+});
+
+test("a device's target count leaves out its empty parts", () => {
+  assert.equal(
+    applicationSummaryText("2 apps · 0 categories · 1 Screen Time websites"),
+    "2 apps · 1 Screen Time websites",
+  );
+  assert.equal(
+    targetSummary({
+      domains: ["a.com"],
+      applications: [],
+      applicationSummary: "0 apps · 0 categories · 0 Screen Time websites",
+    }),
+    "1 website",
+  );
+  assert.equal(
+    targetSummary({
+      domains: [],
+      applications: [],
+      applicationSummary: "0 apps · 0 categories · 0 Screen Time websites",
+    }),
+    "No apps or websites on this device",
+  );
 });

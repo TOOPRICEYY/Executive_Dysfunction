@@ -5,7 +5,7 @@ import type {
   Snapshot,
   UnlockState,
 } from "./contract.ts";
-import { CancelButton, Modal, NumberField, UnlockCard } from "./components.tsx";
+import { DialogError, CancelButton, Modal, NumberField, UnlockCard } from "./components.tsx";
 import {
   fromLocalInput,
   retreatDraft,
@@ -89,9 +89,7 @@ export function RetreatDialog({
       >
         <div className="dialog-content">
           {error && (
-            <div className="banner error" role="alert">
-              {error}
-            </div>
+            <DialogError>{error}</DialogError>
           )}
           <p>
             The groups you choose are copied into this retreat, with their

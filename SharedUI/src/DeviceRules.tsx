@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Command, DeviceRules, Reply, Snapshot } from "./contract.ts";
-import { ConfirmDialog, Modal } from "./components.tsx";
+import { DialogError, ConfirmDialog, Modal } from "./components.tsx";
 
 type Send = (command: Command) => Promise<Reply | null>;
 
@@ -183,9 +183,7 @@ export function DeviceSetupDialog({
       >
         <div className="dialog-content">
           {error && (
-            <div className="banner error" role="alert">
-              {error}
-            </div>
+            <DialogError>{error}</DialogError>
           )}
           <p>
             These groups are synced from your other devices. Choose the ones

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { Snapshot } from "./contract.ts";
 import { batchAccessMaximumGroups } from "./contract.ts";
-import { CancelButton, Modal } from "./components.tsx";
+import { DialogError, CancelButton, Modal } from "./components.tsx";
 import { useNow } from "./hooks.ts";
 import { addableChoices } from "./batch-access.ts";
 import { moment } from "./presentation.ts";
@@ -49,9 +49,7 @@ export function AddGroupsDialog({
       >
         <div className="dialog-content">
           {error && (
-            <div className="banner error" role="alert">
-              {error}
-            </div>
+            <DialogError>{error}</DialogError>
           )}
           {!batch ? (
             <div className="banner warning" role="status" data-add-groups-over>

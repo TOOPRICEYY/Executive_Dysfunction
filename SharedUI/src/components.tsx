@@ -103,6 +103,22 @@ export function CancelButton({
     </button>
   );
 }
+/**
+ * Why a dialog's action was refused. It sits at the top of the body while the
+ * button is at the bottom, so a long form scrolls up to it: otherwise the
+ * button looks as if it did nothing.
+ */
+export function DialogError({ children }: { children: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    ref.current?.scrollIntoView({ block: "nearest" });
+  }, [children]);
+  return (
+    <div className="banner error" role="alert" ref={ref}>
+      {children}
+    </div>
+  );
+}
 /** What had focus when each dialog opened. */
 const openers = new WeakMap<Element, Element>();
 /** Focus goes back there; when that was in a dialog closed since, to its opener. */
@@ -178,7 +194,15 @@ export function Modal({
     // every control and the title is announced through aria-labelledby.
     dialog.focus({ preventScroll: true });
     dialog.scrollTop = 0;
+    // What the sticky heading covers, for scrolling and for sticking below it.
+    const top = dialog.querySelector(".dialog-top");
+    const measure = new ResizeObserver(() => {
+      if (top instanceof HTMLElement)
+        dialog.style.setProperty("--dialog-top", `${top.offsetHeight}px`);
+    });
+    if (top) measure.observe(top);
     return () => {
+      measure.disconnect();
       dialog.close();
       restoreFocus(dialog);
     };
